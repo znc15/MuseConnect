@@ -1,0 +1,141 @@
+"""Application configuration via environment variables."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from muse_connect.models import VoiceMode
+
+
+def _parse_csv_set(raw: str) -> set[str]:
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _parse_csv_list(raw: str) -> list[str]:
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # Server & runtime
+    muse_connect_host: str = Field(default="0.0.0.0", alias="MUSE_CONNECT_HOST")
+    muse_connect_port: int = Field(default=8080, alias="MUSE_CONNECT_PORT")
+    muse_connect_data_dir: Path = Field(default=Path("./data"), alias="MUSE_CONNECT_DATA_DIR")
+    muse_connect_mock: bool = Field(default=False, alias="MUSE_CONNECT_MOCK")
+    muse_connect_log_level: str = Field(default="INFO", alias="MUSE_CONNECT_LOG_LEVEL")
+
+    # Web Admin security
+    admin_token: str = Field(default="", alias="ADMIN_TOKEN")
+
+    # Proxy settings
+    http_proxy: str = Field(default="", alias="HTTP_PROXY")
+    https_proxy: str = Field(default="", alias="HTTPS_PROXY")
+    muse_proxy: str = Field(default="", alias="MUSE_PROXY")
+
+    # Muse upstream
+    muse_cookie: str = Field(default="", alias="MUSE_COOKIE")
+    muse_watch_interval_sec: float = Field(default=2.5, alias="MUSE_WATCH_INTERVAL_SEC")
+    muse_reply_timeout_sec: float = Field(default=240.0, alias="MUSE_REPLY_TIMEOUT_SEC")
+    muse_reply_quiet_sec: float = Field(default=8.0, alias="MUSE_REPLY_QUIET_SEC")
+    muse_media_quiet_sec: float = Field(default=15.0, alias="MUSE_MEDIA_QUIET_SEC")
+
+    # Proactive push
+    proactive_push_targets: str = Field(default="qq,telegram", alias="PROACTIVE_PUSH_TARGETS")
+
+    # QQ OneBot v11
+    onebot_enabled: bool = Field(default=False, alias="ONEBOT_ENABLED")
+    onebot_mode: str = Field(default="reverse", alias="ONEBOT_MODE")  # reverse | forward
+    onebot_forward_ws_url: str = Field(
+        default="ws://127.0.0.1:3001", alias="ONEBOT_FORWARD_WS_URL"
+    )
+    onebot_access_token: str = Field(default="", alias="ONEBOT_ACCESS_TOKEN")
+    qq_admin_users: str = Field(default="", alias="QQ_ADMIN_USERS")
+    qq_allowed_users: str = Field(default="", alias="QQ_ALLOWED_USERS")
+    qq_allowed_groups: str = Field(default="", alias="QQ_ALLOWED_GROUPS")
+
+    # Telegram Bot API
+    telegram_enabled: bool = Field(default=False, alias="TELEGRAM_ENABLED")
+    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
+    telegram_admin_users: str = Field(default="", alias="TELEGRAM_ADMIN_USERS")
+    telegram_allowed_users: str = Field(default="", alias="TELEGRAM_ALLOWED_USERS")
+    telegram_allowed_groups: str = Field(default="", alias="TELEGRAM_ALLOWED_GROUPS")
+
+    # Speech-to-Text (OpenAI compatible)
+    stt_api_base_url: str = Field(default="", alias="STT_API_BASE_URL")
+    stt_api_key: str = Field(default="", alias="STT_API_KEY")
+    stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
+    stt_language: str = Field(default="zh", alias="STT_LANGUAGE")
+
+    # Text-to-Speech (edge-tts)
+    tts_voice: str = Field(default="zh-CN-XiaoxiaoNeural", alias="TTS_VOICE")
+    tts_rate: str = Field(default="+0%", alias="TTS_RATE")
+    tts_default_mode: VoiceMode = Field(default=VoiceMode.AUTO, alias="TTS_DEFAULT_MODE")
+
+    @property
+    def data_dir(self) -> Path:
+        return self.muse_connect_data_dir.expanduser().resolve()
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "muse_connect.db"
+
+    @property
+    def muse_config_dir(self) -> Path:
+        return self.data_dir / "muse-cli"
+
+    @property
+    def cookies_file(self) -> Path:
+        return self.muse_config_dir / "cookies.txt"
+
+    @property
+    def media_dir(self) -> Path:
+        return self.data_dir / "media"
+
+    @property
+    def effective_proxy(self) -> str | None:
+        for candidate in (self.muse_proxy, self.https_proxy, self.http_proxy):
+            if candidate and candidate.strip():
+                return candidate.strip()
+        return None
+
+    @property
+    def push_targets(self) -> list[str]:
+        return [t.lower() for t in _parse_csv_list(self.proactive_push_targets)]
+
+    @property
+    def qq_admins(self) -> set[str]:
+        return _parse_csv_set(self.qq_admin_users)
+
+    @property
+    def qq_users(self) -> set[str]:
+        return self.qq_admins | _parse_csv_set(self.qq_allowed_users)
+
+    @property
+    def qq_groups(self) -> set[str]:
+        return _parse_csv_set(self.qq_allowed_groups)
+
+    @property
+    def telegram_admins(self) -> set[str]:
+        return _parse_csv_set(self.telegram_admin_users)
+
+    @property
+    def telegram_users(self) -> set[str]:
+        return self.telegram_admins | _parse_csv_set(self.telegram_allowed_users)
+
+    @property
+    def telegram_groups(self) -> set[str]:
+        return _parse_csv_set(self.telegram_allowed_groups)
+
+    def ensure_dirs(self) -> None:
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.muse_config_dir.mkdir(parents=True, exist_ok=True)
+        self.media_dir.mkdir(parents=True, exist_ok=True)

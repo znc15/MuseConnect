@@ -1,0 +1,168 @@
+"""Shared domain models for MuseConnect."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class ChannelType(StrEnum):
+    QQ = "qq"
+    TELEGRAM = "telegram"
+    WEB = "web"
+
+
+class ChatScope(StrEnum):
+    PRIVATE = "private"
+    GROUP = "group"
+
+
+class AttachmentKind(StrEnum):
+    IMAGE = "image"
+    FILE = "file"
+    VOICE = "voice"
+    AUDIO = "audio"
+    VIDEO = "video"
+
+
+class VoiceMode(StrEnum):
+    AUTO = "auto"  # Reply with voice only when user sent voice
+    ON = "on"  # Always attach voice reply
+    OFF = "off"  # Never send voice reply
+
+
+class Attachment(BaseModel):
+    kind: AttachmentKind
+    filename: str = "attachment"
+    mime_type: str = "application/octet-stream"
+    local_path: str | None = None
+    url: str | None = None
+    data_b64: str | None = None
+    size_bytes: int | None = None
+    duration_sec: float | None = None
+    source_ref: str | None = None  # e.g. sandbox:// path or platform file_id
+
+
+class InboundMessage(BaseModel):
+    channel: ChannelType
+    chat_id: str  # QQ user_id/group_id, TG chat_id, or "web"
+    user_id: str  # Sender platform ID
+    user_name: str = ""
+    scope: ChatScope = ChatScope.PRIVATE
+    message_id: str = ""
+    text: str = ""
+    attachments: list[Attachment] = Field(default_factory=list)
+    mentioned_bot: bool = False
+    is_voice_input: bool = False
+    raw: dict[str, Any] = Field(default_factory=dict)
+    received_at: datetime = Field(default_factory=utc_now)
+
+
+class OutboundMessage(BaseModel):
+    channel: ChannelType
+    chat_id: str
+    scope: ChatScope = ChatScope.PRIVATE
+    text: str = ""
+    attachments: list[Attachment] = Field(default_factory=list)
+    reply_to_message_id: str | None = None
+    progress_message_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class MuseSession(BaseModel):
+    session_id: str | None = None  # None represents Main Chat
+    title: str = "Main Chat"
+    is_main: bool = False
+    updated_at_ms: int = 0
+    pinned: bool = False
+    archived: bool = False
+
+
+class MuseMessage(BaseModel):
+    seq: int = 0
+    message_id: str = ""
+    session_id: str | None = None
+    role: Literal["user", "assistant", "system"] = "assistant"
+    text: str = ""
+    attachments: list[Attachment] = Field(default_factory=list)
+    is_commentary: bool = False
+    created_at: datetime = Field(default_factory=utc_now)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class MuseReply(BaseModel):
+    session_id: str | None = None
+    text: str = ""
+    messages: list[MuseMessage] = Field(default_factory=list)
+    attachments: list[Attachment] = Field(default_factory=list)
+    commentaries: list[str] = Field(default_factory=list)
+    last_seq: int = 0
+    timed_out: bool = False
+
+
+class ApprovalChoice(BaseModel):
+    id: str
+    label: str
+    style: Literal["primary", "danger", "default"] = "default"
+
+
+class ApprovalRequest(BaseModel):
+    approval_id: str
+    title: str
+    description: str = ""
+    category: str = "action"
+    status: Literal["pending", "approved", "denied", "expired"] = "pending"
+    choices: list[ApprovalChoice] = Field(default_factory=list)
+    session_id: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    decided_at: datetime | None = None
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class ChannelStatus(BaseModel):
+    channel: ChannelType
+    enabled: bool = False
+    connected: bool = False
+    detail: str = ""
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class GatewayStatus(BaseModel):
+    connected: bool = False
+    authenticated: bool = False
+    mock_mode: bool = False
+    vm_id: str = ""
+    identity: str = ""
+    last_error: str | None = None
+    cookie_present: bool = False
+    last_checked_at: datetime | None = None
+
+
+class ActivityEvent(BaseModel):
+    id: int | None = None
+    level: Literal["info", "warn", "error", "success"] = "info"
+    kind: str = "system"  # system | message | push | approval | auth | channel | media
+    title: str
+    detail: str = ""
+    channel: str | None = None
+    session_id: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SessionBinding(BaseModel):
+    conversation_key: str  # e.g. "qq:private:12345" or "qq:group:67890"
+    channel: ChannelType
+    chat_id: str
+    scope: ChatScope
+    muse_session_id: str | None = None  # None => Main Chat
+    muse_session_title: str = "Main Chat"
+    voice_mode: VoiceMode = VoiceMode.AUTO
+    updated_at: datetime = Field(default_factory=utc_now)

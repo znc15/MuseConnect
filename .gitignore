@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Web
+web/node_modules/
+web/.vite/
+src/muse_connect/web/static/
+
+# Local secrets & runtime state
+.env
+data/
+*.db
+*.sqlite3
+cookies.txt
+tokens.json
+
+# OS / Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
