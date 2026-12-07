@@ -1,0 +1,118 @@
+import type {
+  ActivityEvent, ApprovalRequest, GatewayStatus, Health, MuseMessage, MuseReply,
+  MuseSession, SessionId, Status,
+} from "./contracts";
+
+export const TOKEN_KEY = "muse_connect_admin_token";
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+export function errorText(error: unknown, fallback = "请求失败，请重试。") {
+  return error instanceof ApiError ? error.message : fallback;
+}
+
+async function request<T>(url: string, token: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  headers.set("Accept", "application/json");
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  let response: Response;
+  try {
+    response = await fetch(url, { ...options, headers, cache: "no-store" });
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    throw new ApiError(0, "连接服务失败，请稍后重试。");
+  }
+  const payload: unknown = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    const detail = payload && typeof payload === "object" && "detail" in payload ? payload.detail : null;
+    throw new ApiError(
+      response.status,
+      typeof detail === "string" && detail ? detail : `请求失败（HTTP ${response.status}）。`,
+    );
+  }
+  if (payload === undefined) throw new ApiError(response.status, "服务返回了无效的响应。");
+  return payload as T;
+}
+
+function json(body: object, signal?: AbortSignal): RequestInit {
+  return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal };
+}
+
+export const health = (signal?: AbortSignal) => request<Health>("/healthz", "", { signal });
+export const verify = (token: string, signal?: AbortSignal) =>
+  request<{ ok: boolean; auth_required: boolean }>("/api/auth/verify", "", json({ token }, signal));
+
+function withToken(url: URL, token: string) {
+  if (token) url.searchParams.set("token", token);
+  return url.pathname + url.search;
+}
+
+export function createApi(token: string) {
+  const get = <T>(path: string, signal?: AbortSignal) => request<T>(path, token, { signal });
+  const post = <T>(path: string, body: object) => request<T>(path, token, json(body));
+  function mediaUrl(path: string | null | undefined) {
+    if (!path) return undefined;
+    try {
+      const url = new URL(path, location.origin);
+      // Only forward the administrator token to the local media endpoint.
+      if (url.origin !== location.origin || !url.pathname.startsWith("/api/media/")) return undefined;
+      return withToken(url, token);
+    } catch {
+      return undefined;
+    }
+  }
+
+  return {
+    status: (signal?: AbortSignal) => get<Status>("/api/status", signal),
+    updateCookie: (cookie: string) => post<{ ok: boolean; gateway: GatewayStatus }>("/api/cookie", { cookie }),
+    chats: async (signal?: AbortSignal) => (await get<{ sessions: MuseSession[] }>("/api/chats", signal)).sessions,
+    createChat: (title: string) => post<{ session: MuseSession }>("/api/chats", { title }),
+    messages: async (session_id: SessionId, signal?: AbortSignal) => {
+      const query = new URLSearchParams({ limit: "50" });
+      if (session_id !== null) query.set("session_id", session_id);
+      return (await get<{ session_id: SessionId; messages: MuseMessage[] }>(`/api/chats/messages?${query}`, signal)).messages;
+    },
+    send: (text: string, session_id: SessionId, files: File[]) => {
+      if (!files.length) return post<{ reply: MuseReply }>("/api/chat/send", { text, session_id });
+      const body = new FormData();
+      body.set("text", text);
+      body.set("session_id", session_id ?? "");
+      for (const file of files) body.append("files", file);
+      return request<{ reply: MuseReply }>("/api/chat/send", token, { method: "POST", body });
+    },
+    approvals: async (signal?: AbortSignal) => (await get<{ approvals: ApprovalRequest[] }>("/api/approvals", signal)).approvals,
+    decide: (id: string, decision: string) =>
+      post<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}/decide`, { decision }),
+    activities: async (signal?: AbortSignal) =>
+      (await get<{ activities: ActivityEvent[] }>("/api/activities?limit=100", signal)).activities,
+    eventsUrl: () => withToken(new URL("/api/events", location.origin), token),
+    mediaUrl,
+    downloadMedia: async (path: string, filename: string) => {
+      const url = mediaUrl(path);
+      if (!url) throw new ApiError(0, "附件地址无效。");
+      const response = await fetch(url, {
+        cache: "no-store",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!response.ok) throw new ApiError(response.status, `下载失败（HTTP ${response.status}）。`);
+      const blobUrl = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    },
+    mock: (kind: "proactive" | "approval") => post<{ ok: boolean }>("/api/mock/trigger", {
+      kind,
+      title: kind === "approval" ? "模拟审批请求" : "模拟主动推送",
+      text: kind === "approval" ? "确认是否允许 Muse 执行这项测试操作。" : "这是一条来自 Muse 的模拟主动推送。",
+    }),
+  };
+}
+
+export type ConsoleApi = ReturnType<typeof createApi>;

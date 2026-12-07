@@ -1,0 +1,866 @@
+"""Async interface to the muse-cli 0.3.25 gateway and chat protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import secrets
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
+from typing import Any, Literal, TypeVar
+from urllib.parse import quote
+from weakref import WeakValueDictionary
+
+from muse_cli import cli as sdk_cli
+from muse_cli import gateway as sdk
+from muse_cli.bridge import approval_row
+
+from muse_connect.config import Settings
+from muse_connect.models import (
+    ApprovalChoice,
+    ApprovalRequest,
+    Attachment,
+    GatewayStatus,
+    MuseMessage,
+    MuseReply,
+    MuseSession,
+    utc_now,
+)
+from muse_connect.muse.base import (
+    MuseAuthError,
+    MuseClient,
+    MuseError,
+    MuseGatewayError,
+    ProgressCallback,
+)
+from muse_connect.muse.media import (
+    attachment_resources,
+    extract_attachments_from_event,
+    prepare_outbound_items,
+)
+
+_LOG = logging.getLogger(__name__)
+_COOKIE_NAME = re.compile(r"[!#$%&'*+.\^_`|~0-9a-zA-Z-]+")
+_COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
+_BARE_TOKEN = re.compile(r"[^=;\s]+={0,2}")
+_COOKIE_HINT = "请提供包含有效 hatch_sess 的 Muse Cookie。"
+_AUTH_EXPIRED = "Muse 登录已失效，请更新 hatch_sess。"
+_PROXY_LOCK = Lock()
+_POLL_INTERVAL = sdk_cli.POLL
+_PAGE_SIZE = 50
+_T = TypeVar("_T")
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _int(value: Any) -> int:
+    return value if type(value) is int else 0
+
+
+def parse_cookie_input(raw: str) -> dict[str, str]:
+    """Normalize the four accepted formats without echoing credential material."""
+    raw = raw.strip().removeprefix("\ufeff").strip()
+    if raw.startswith(("{", "[")):
+        try:
+            data = _object(json.loads(raw))
+        except ValueError:
+            raise MuseAuthError(_COOKIE_HINT) from None
+        candidates = _object(data.get("cookies", data))
+    else:
+        jar = False
+        candidates = {}
+        for line in raw.splitlines():
+            line = line.strip(" \r\n").removeprefix("#HttpOnly_")
+            if line.startswith("#"):
+                continue
+            columns = line.split("\t")
+            if len(columns) >= 7:
+                jar = True
+                if columns[0].lower() in {"muse.ai", ".muse.ai"}:
+                    candidates[columns[5]] = columns[6]
+        if not jar:
+            explicit_header = raw[:7].lower() == "cookie:"
+            if explicit_header:
+                raw = raw[7:].strip()
+            if (
+                not explicit_header
+                and not raw.startswith("hatch_sess=")
+                and _BARE_TOKEN.fullmatch(raw)
+            ):
+                candidates = {"hatch_sess": raw}
+            else:
+                for part in raw.split(";"):
+                    if part.strip():
+                        key, separator, value = part.partition("=")
+                        if not separator:
+                            raise MuseAuthError(_COOKIE_HINT)
+                        candidates[key.strip()] = value.strip()
+
+    cookies: dict[str, str] = {}
+    for name, value in candidates.items():
+        if not _COOKIE_NAME.fullmatch(name) or not isinstance(value, str):
+            raise MuseAuthError(_COOKIE_HINT)
+        value = value.strip()
+        if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+            value = value[1:-1]
+        if not _COOKIE_VALUE.fullmatch(value):
+            raise MuseAuthError(_COOKIE_HINT)
+        cookies[name] = value
+    if not cookies.get("hatch_sess"):
+        raise MuseAuthError(_COOKIE_HINT)
+    return cookies
+
+
+def _cookie_header(cookies: dict[str, str]) -> str:
+    return "; ".join(f"{key}={value}" for key, value in cookies.items())
+
+
+@contextmanager
+def _proxy_environment(proxy: str | None) -> Iterator[None]:
+    # SDK auth and WebSocket constructors both use curl's environment proxy.
+    # Scope the override to the handshake (including wake/retry), not all clients.
+    with _PROXY_LOCK:
+        if not proxy:
+            yield
+            return
+        names = [f"{scheme}_proxy" for scheme in ("http", "https", "wss", "all")]
+        previous = {key: os.environ.get(key) for key in (*names, *(n.upper() for n in names))}
+        try:
+            for key in previous:
+                os.environ[key] = proxy
+            yield
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+
+def _upstream_error(operation: str, exc: Exception, *, opening: bool = False) -> MuseError:
+    # SDK exceptions may embed HTTP bodies or URLs with credentials. Expose only
+    # the operation and numeric status, including in exception chains and logs.
+    status = 0
+    if isinstance(exc, sdk.AuthError):
+        match = re.match(r"(?:api/session|auth/check|hatch/token) -> (\d{3})", str(exc))
+        status = int(match[1]) if match else 0
+        if (
+            status != 429
+            and status < 500
+            and not str(exc).startswith("api/session returned non-JSON")
+        ):
+            return MuseAuthError(_AUTH_EXPIRED)
+    elif isinstance(exc, sdk.GatewayError):
+        status = _int(exc.status)
+        if status == 401 or (opening and status == 403):
+            return MuseAuthError(_AUTH_EXPIRED)
+    detail = f"（HTTP {status}）" if status > 0 else ""
+    result = "超时" if isinstance(exc, TimeoutError) else "失败"
+    return MuseGatewayError(f"Muse {operation}{result}{detail}。")
+
+
+def _seq(event: dict[str, Any]) -> int:
+    return _int(event.get("seq"))
+
+
+def _time_ms(value: Any) -> datetime | None:
+    if _int(value) > 0:
+        with suppress(ValueError, OverflowError, OSError):
+            return datetime.fromtimestamp(value / 1000, tz=UTC)
+    return None
+
+
+def _role(event: dict[str, Any]) -> Literal["user", "assistant", "system"] | None:
+    match event.get("event_name"):
+        case "message.user":
+            return "user"
+        case "message.assistant":
+            return "assistant"
+        case "message.system":
+            return "system"
+        case "delta.presentation":
+            return "user" if _object(event.get("payload")).get("role") == "user" else "assistant"
+        case _:
+            return None
+
+
+def _event_text(event: dict[str, Any]) -> str:
+    # Presentations supply files or widgets; their labels aren't another text reply.
+    return (
+        ""
+        if event.get("event_name") == "delta.presentation"
+        else _text(sdk_cli.fmt_event(event)["text"])
+    )
+
+
+def _explicit_commentary(event: dict[str, Any]) -> bool:
+    payload = _object(event.get("payload"))
+    return payload.get("is_commentary") is True or payload.get("channel") == "commentary"
+
+
+def _commentary(event: dict[str, Any]) -> bool:
+    return event.get("event_name") == "message.assistant" and (
+        _explicit_commentary(event) or not _object(event.get("payload")).get("status")
+    )
+
+
+def _history_page(
+    gw: sdk.Gateway,
+    session_id: str | None,
+    limit: int,
+    *,
+    before_seq: int | None = None,
+    timeout: float | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    body: dict[str, Any] = {"limit": limit}
+    if session_id:
+        body["session_id"] = session_id
+    if before_seq is not None:
+        body["before_seq"] = before_seq
+    data = _object(gw.call_json("chat.history", body=body, timeout=timeout))
+    events = data.get("chat_events")
+    rows = (
+        [event for event in events if isinstance(event, dict)] if isinstance(events, list) else []
+    )
+    return sorted(rows, key=_seq), data.get("has_more") is True
+
+
+def _approval_choices(row: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    choices = {}
+    for option in row["options"]:
+        choice_id = option["kind"]
+        if option.get("scope"):
+            choice_id += ":" + quote(option["scope"], safe="")
+        if row["revision"] is not None:
+            choice_id += f"@{row['revision']}"
+        choices[choice_id] = option
+    return choices
+
+
+def _denies(decision: str) -> bool:
+    return decision.startswith(("deny", "reject", "block")) or decision == "no"
+
+
+def _parse_approval(value: Any, now_ms: int) -> tuple[ApprovalRequest, dict[str, Any]] | None:
+    raw = _object(value)
+    try:
+        row = approval_row(raw, now_ms)
+    except TypeError:
+        return None  # malformed sentinel display payload
+    if row is None:
+        return None
+    choices = _approval_choices(row)
+    details = [f"{detail['label']}：{detail['value']}" for detail in row["details"]]
+    description = "\n".join(
+        part for part in (row["summary"] or _text(raw.get("description")), *details) if part
+    )
+    approval = ApprovalRequest(
+        approval_id=row["id"],
+        title=_text(raw.get("title")) or row["title"],
+        description=description,
+        category=_text(raw.get("category")) or _text(raw.get("kind")) or "action",
+        session_id=row["session_id"],
+        created_at=_time_ms(raw.get("requested_at_ms")) or utc_now(),
+        raw=raw,
+        choices=[
+            ApprovalChoice(
+                id=choice_id,
+                label=option["label"],
+                style="danger"
+                if _denies(option["kind"])
+                else "primary"
+                if option["kind"].startswith("allow")
+                else "default",
+            )
+            for choice_id, option in choices.items()
+        ],
+    )
+    return approval, row
+
+
+class MuseGateway(MuseClient):
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._lock = asyncio.Lock()
+        self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
+        self._gateway: sdk.Gateway | None = None
+        self._status = GatewayStatus(
+            cookie_present=bool(settings.muse_cookie.strip() or settings.cookies_file.is_file())
+        )
+        self._node_id = os.environ.get("MUSE_NODE_ID") or secrets.token_hex(8)
+        self._media_cache: OrderedDict[tuple, tuple[list[dict[str, Any]], list[Attachment]]] = (
+            OrderedDict()
+        )
+
+    async def _serialized(self, work: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
+        await self._lock.acquire()
+
+        async def run() -> _T:
+            try:
+                return await work()
+            finally:
+                self._lock.release()
+
+        # Cancellation stops the caller, not the blocking SDK operation. The
+        # operation keeps the lock until it really has finished with the socket.
+        task = asyncio.create_task(run())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
+
+    async def _work(self, fn: Callable[[], _T]) -> _T:
+        return await self._serialized(lambda: asyncio.to_thread(fn))
+
+    def _close_sync(self) -> None:
+        gw, self._gateway = self._gateway, None
+        if gw is not None:
+            gw.close()
+        self._status = self._status.model_copy(update={"connected": False, "authenticated": False})
+
+    def _auth_candidate(self, path: Path) -> tuple[sdk.Gateway, str]:
+        try:
+            cookies = _cookie_header(
+                parse_cookie_input("Cookie: " + sdk.load_cookies(os.fspath(path)))
+            )
+            with _proxy_environment(self.settings.effective_proxy):
+                gw = sdk.Gateway(cookies, vm_id=os.environ.get("MUSE_VM_ID") or None)
+        except MuseError:
+            raise
+        except Exception as exc:
+            raise _upstream_error("连接", exc, opening=True) from None
+
+        try:
+            identity = self._identity(gw)
+        except Exception as exc:
+            error = _upstream_error("读取身份", exc)
+            if isinstance(error, MuseAuthError):
+                gw.close()
+                raise error from None
+            # The handshake has already authenticated; identity is display data.
+            identity = ""
+        return gw, identity
+
+    @staticmethod
+    def _identity(gw: sdk.Gateway) -> str:
+        value = gw.call_json("identity", timeout=5)
+        data = _object(value)
+        return (
+            _text(value)
+            or _text(data.get("email"))
+            or _text(data.get("name"))
+            or _text(data.get("muse_id"))
+        )
+
+    def _stage_cookie(self, cookies: dict[str, str]) -> tuple[sdk.Gateway, str]:
+        dest = self.settings.cookies_file
+        candidate: Path | None = None
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=dest.parent, prefix=".cookies-", delete=False
+            ) as file:
+                candidate = Path(file.name)
+                if os.name == "posix":
+                    os.fchmod(file.fileno(), 0o600)
+                file.write(_cookie_header(cookies) + "\n")
+            gw, identity = self._auth_candidate(candidate)
+            try:
+                os.replace(candidate, dest)
+            except OSError:
+                gw.close()
+                raise
+            candidate = None
+            return gw, identity
+        except OSError:
+            raise MuseGatewayError("Muse Cookie 保存失败，请检查数据目录权限。") from None
+        finally:
+            if candidate is not None:
+                with suppress(OSError):
+                    candidate.unlink(missing_ok=True)
+
+    def _activate(self, gw: sdk.Gateway, identity: str) -> GatewayStatus:
+        self._close_sync()
+        self._gateway = gw
+        self._status = GatewayStatus(
+            connected=True,
+            authenticated=True,
+            cookie_present=True,
+            vm_id=gw.vm_id,
+            identity=identity,
+            last_checked_at=utc_now(),
+        )
+        return self._status.model_copy()
+
+    def _ensure_gateway(self) -> sdk.Gateway:
+        if self._gateway is None:
+            path = self.settings.cookies_file
+            try:
+                if path.is_file():
+                    gw, identity = self._auth_candidate(path)
+                elif self.settings.muse_cookie.strip():
+                    gw, identity = self._stage_cookie(parse_cookie_input(self.settings.muse_cookie))
+                else:
+                    raise MuseAuthError("请先配置 Muse Cookie（hatch_sess）。")
+            except MuseError as exc:
+                self._status = GatewayStatus(
+                    cookie_present=path.is_file() or bool(self.settings.muse_cookie.strip()),
+                    last_error=str(exc),
+                    last_checked_at=utc_now(),
+                )
+                raise
+            self._activate(gw, identity)
+        return self._gateway
+
+    def _rpc_failed(self, operation: str, exc: Exception) -> MuseError:
+        error = _upstream_error(operation, exc)
+        if isinstance(error, MuseAuthError) or not isinstance(
+            exc, (sdk.GatewayError, TimeoutError)
+        ):
+            self._close_sync()  # The next read reconnects; don't replay a possibly delivered write.
+        self._status = self._status.model_copy(
+            update={"last_error": str(error), "last_checked_at": utc_now()}
+        )
+        return error
+
+    def _on_gateway(self, operation: str, fn: Callable[[sdk.Gateway], _T]) -> _T:
+        gw = self._ensure_gateway()
+        try:
+            return fn(gw)
+        except MuseError:
+            raise
+        except Exception as exc:
+            raise self._rpc_failed(operation, exc) from None
+
+    async def _rpc(self, operation: str, fn: Callable[[sdk.Gateway], _T]) -> _T:
+        return await self._work(lambda: self._on_gateway(operation, fn))
+
+    async def connect(self) -> GatewayStatus:
+        with suppress(MuseError):
+            await self._work(self._ensure_gateway)
+        return self._status.model_copy()
+
+    async def close(self) -> None:
+        await self._work(self._close_sync)
+
+    async def get_status(self, refresh: bool = False) -> GatewayStatus:
+        if not refresh:
+            return self._status.model_copy()
+
+        def check() -> GatewayStatus:
+            with suppress(MuseError):
+                if self._gateway is None:
+                    self._ensure_gateway()
+                else:
+                    identity = self._on_gateway("读取身份", self._identity)
+                    self._status = self._status.model_copy(
+                        update={
+                            "identity": identity,
+                            "last_error": None,
+                            "last_checked_at": utc_now(),
+                        }
+                    )
+            return self._status.model_copy()
+
+        return await self._work(check)
+
+    async def update_cookie(self, raw_cookie: str) -> GatewayStatus:
+        cookies = parse_cookie_input(raw_cookie)
+
+        def update() -> GatewayStatus:
+            gw, identity = self._stage_cookie(cookies)
+            self._media_cache.clear()
+            return self._activate(gw, identity)
+
+        return await self._work(update)
+
+    async def list_sessions(self) -> list[MuseSession]:
+        data = _object(await self._rpc("读取对话", lambda gw: gw.call_json("sessions.list")))
+        sessions = data.get("sessions")
+        mains: list[MuseSession] = []
+        side: list[MuseSession] = []
+        for row in sessions if isinstance(sessions, list) else []:
+            if not isinstance(row, dict) or row.get("archived"):
+                continue
+            sid = _text(row.get("session_id"))
+            main = (
+                bool(row["is_primary"])
+                if "is_primary" in row
+                else not row.get("is_thread", bool(sid))
+            )
+            if not main and not sid:
+                continue
+            session = MuseSession(
+                session_id=None if main else sid,
+                is_main=main,
+                title=_text(row.get("title")) or ("Main Chat" if main else "未命名对话"),
+                updated_at_ms=_int(row.get("updated_at_ms")),
+                pinned=bool(row.get("pinned")),
+            )
+            (mains if main else side).append(session)
+        main = (
+            max(mains, key=lambda row: row.updated_at_ms)
+            if mains
+            else MuseSession(is_main=True, pinned=True)
+        )
+        return [main, *sorted(side, key=lambda row: (not row.pinned, -row.updated_at_ms))]
+
+    async def create_session(self, title: str = "") -> MuseSession:
+        title = title.strip()
+
+        def start(gw: sdk.Gateway) -> MuseSession:
+            data = _object(
+                gw.call_json(
+                    "session.start",
+                    body={
+                        "method": "/api/session/start",
+                        "params": {"origin": "fresh", "lifecycle": "persistent"},
+                    },
+                )
+            )
+            sid = _text(data.get("session_id")) or _text(data.get("id"))
+            if not sid:
+                raise MuseGatewayError("Muse 创建对话后未返回会话 ID。")
+            saved_title = _text(data.get("title"))
+            if title:
+                try:
+                    gw.call_json("session.rename", body={"session_id": sid, "title": title})
+                    saved_title = title
+                except (sdk.GatewayError, TimeoutError) as exc:
+                    # Like cli.start_session, keep the already-created chat accessible.
+                    self._rpc_failed("命名对话", exc)
+                    _LOG.warning("Muse session created, but renaming failed")
+            return MuseSession(
+                session_id=sid,
+                title=saved_title or "新对话",
+                updated_at_ms=_int(data.get("updated_at_ms")),
+                pinned=bool(data.get("pinned")),
+            )
+
+        return await self._rpc("创建对话", start)
+
+    async def _attachments(self, event: dict[str, Any], session_id: str | None) -> list[Attachment]:
+        resources = attachment_resources(event)
+        if not resources:
+            return []
+
+        async def load() -> list[Attachment]:
+            gw = await asyncio.to_thread(self._ensure_gateway)
+            key = (gw.vm_id, session_id, _seq(event), _text(sdk_cli.fmt_event(event)["message_id"]))
+            cached = self._media_cache.get(key)
+            if cached is not None and cached[0] == resources:
+                self._media_cache.move_to_end(key)
+                return [attachment.model_copy() for attachment in cached[1]]
+            try:
+                result = await extract_attachments_from_event(gw, event, self.settings.media_dir)
+            except (sdk.GatewayError, sdk.AuthError) as exc:
+                raise self._rpc_failed("下载附件", exc) from None
+            if len(result) == len(resources):
+                self._media_cache[key] = (
+                    resources,
+                    [attachment.model_copy() for attachment in result],
+                )
+                self._media_cache.move_to_end(key)
+                if len(self._media_cache) > 128:
+                    self._media_cache.popitem(last=False)
+            return result
+
+        return await self._serialized(load)
+
+    async def _message(self, event: dict[str, Any], session_id: str | None) -> MuseMessage | None:
+        role = _role(event)
+        if role is None:
+            return None
+        payload = _object(event.get("payload"))
+        text = _event_text(event)
+        attachments = await self._attachments(event, session_id)
+        if not text and not attachments:
+            return None
+        return MuseMessage(
+            seq=_seq(event),
+            message_id=_text(sdk_cli.fmt_event(event)["message_id"]),
+            session_id=session_id,
+            role=role,
+            text=text,
+            attachments=attachments,
+            is_commentary=_commentary(event),
+            created_at=_time_ms(
+                event.get("occurred_at_ms")
+                or event.get("display_text_updated_at_ms")
+                or payload.get("display_text_updated_at_ms")
+            )
+            or utc_now(),
+            raw=event,
+        )
+
+    async def get_history(
+        self, session_id: str | None = None, limit: int = 20
+    ) -> list[MuseMessage]:
+        session_id = session_id or None
+        messages: list[MuseMessage] = []
+        before = None
+        while len(messages) < limit:
+            events, more = await self._rpc(
+                "读取历史",
+                lambda gw, page=before: _history_page(gw, session_id, limit, before_seq=page),
+            )
+            for event in reversed(events):
+                message = await self._message(event, session_id)
+                if message is not None:
+                    messages.append(message)
+                    if len(messages) == limit:
+                        break
+            oldest = _seq(events[0]) if events else 0
+            if not more or oldest <= 0 or (before is not None and oldest >= before):
+                break
+            before = oldest
+        return list(reversed(messages))
+
+    async def send_message(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        attachments: list[Attachment] | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> MuseReply:
+        session_id = session_id or None
+        lock = self._send_locks.get(session_id)
+        if lock is None:
+            lock = self._send_locks[session_id] = asyncio.Lock()
+        async with lock:
+            items = await prepare_outbound_items(self, text, attachments)
+
+            def send(gw: sdk.Gateway) -> int:
+                events, _ = _history_page(gw, session_id, 1)
+                body = {"items": items, "node_id": self._node_id, "capabilities": {}}
+                if session_id is not None:
+                    body["session_id"] = session_id
+                gw._open("chat.stream", body=body)
+                return max(map(_seq, events), default=0)
+
+            baseline = await self._rpc("发送消息", send)
+            return await self._wait_for_reply(session_id, baseline, items[0]["text"], on_progress)
+
+    async def _wait_for_reply(
+        self,
+        session_id: str | None,
+        baseline: int,
+        prompt: str,
+        on_progress: ProgressCallback | None,
+    ) -> MuseReply:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.settings.muse_reply_timeout_sec
+        last_text = last_activity = loop.time()
+        progress: list[str] = []
+        found: dict[int, dict[str, Any]] = {}
+        own_message_ids: set[str] = set()
+        settled = False
+
+        def read(gw: sdk.Gateway) -> tuple[list[dict[str, Any]], bool]:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError
+            return _history_page(gw, session_id, _PAGE_SIZE, timeout=min(remaining, 10.0))
+
+        while loop.time() < deadline:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    events, _ = await self._rpc("读取回复", read)
+            except TimeoutError:
+                break
+            except MuseGatewayError:
+                await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, deadline - loop.time())))
+                continue
+
+            for event in events:
+                seq = _seq(event)
+                if seq <= baseline or found.get(seq) == event:
+                    continue
+                payload = _object(event.get("payload"))
+                role, text = _role(event), _event_text(event)
+                mid = _text(sdk_cli.fmt_event(event)["message_id"])
+                if role == "user" and text == prompt.strip() and mid:
+                    own_message_ids.add(mid)
+                if role != "assistant":
+                    continue
+                target, push = sdk_cli.reply_relation(event, payload)
+                if push or (target and _text(target) not in own_message_ids):
+                    continue
+                if not text and not attachment_resources(event):
+                    continue
+                if mid:
+                    own_message_ids.add(mid)
+                previous = found.get(seq)
+                found[seq] = event
+                last_activity = loop.time()
+                if event.get("event_name") == "message.assistant":
+                    last_text = last_activity
+                if (
+                    _commentary(event)
+                    and text
+                    and (previous is None or _event_text(previous) != text)
+                ):
+                    progress.append(text)
+                    if on_progress is not None:
+                        try:
+                            async with asyncio.timeout_at(deadline):
+                                await on_progress(text)
+                        except TimeoutError:
+                            break
+
+            now = loop.time()
+            if (
+                any(not _commentary(event) for event in found.values())
+                and now - last_text >= self.settings.muse_reply_quiet_sec
+                and now - last_activity >= self.settings.muse_media_quiet_sec
+            ):
+                settled = True
+                break
+            await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, deadline - now)))
+
+        messages = []
+        for _, event in sorted(found.items()):
+            if (
+                not _commentary(event)
+                and (message := await self._message(event, session_id)) is not None
+            ):
+                messages.append(message)
+        if settled and not messages:
+            raise MuseGatewayError("Muse 返回了附件，但下载失败。")
+        unique_files = {
+            sdk.media_path(file.source_ref): file for msg in messages for file in msg.attachments
+        }
+        return MuseReply(
+            session_id=session_id,
+            text="\n\n".join(msg.text for msg in messages if msg.text),
+            messages=messages,
+            attachments=list(unique_files.values()),
+            commentaries=progress,
+            # The router uses this as a dedup key. Neither the previous turn's
+            # baseline nor a draft that may complete later belongs to this reply.
+            last_seq=max((msg.seq for msg in messages), default=0),
+            timed_out=not settled,
+        )
+
+    async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
+        before = None
+        pending: dict[int, dict[str, Any]] = {}
+        while True:
+            events, more = await self._rpc(
+                "读取主动消息",
+                lambda gw, page=before: _history_page(gw, None, _PAGE_SIZE, before_seq=page),
+            )
+            pending.update((_seq(event), event) for event in events if _seq(event) > after_seq)
+            oldest = _seq(events[0]) if events else 0
+            if not more or oldest <= after_seq or (before is not None and oldest >= before):
+                break
+            before = oldest
+
+        messages = []
+        for _, event in sorted(pending.items()):
+            if _role(event) != "assistant":
+                continue
+            target, _ = sdk_cli.reply_relation(event, _object(event.get("payload")))
+            if target or _commentary(event):
+                continue
+            # The SDK distinguishes a proactive event (target == its own id)
+            # from a background update referencing another event.
+            if (message := await self._message(event, None)) is not None:
+                messages.append(message)
+        return messages
+
+    async def list_pending_approvals(self) -> list[ApprovalRequest]:
+        data = _object(
+            await self._rpc(
+                "读取审批", lambda gw: gw.call_json("egress.approvals", body={}, timeout=5)
+            )
+        )
+        entries = next(
+            (
+                data[key]
+                for key in ("pending_approvals", "pending", "approvals")
+                if isinstance(data.get(key), list)
+            ),
+            [],
+        )
+        latest: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            raw = _object(entry)
+            aid = _text(raw.get("approval_id"))
+            if aid and (
+                aid not in latest
+                or _int(raw.get("requested_at_ms")) >= _int(latest[aid].get("requested_at_ms"))
+            ):
+                latest[aid] = raw
+        now = int(time.time() * 1000)
+        parsed = [
+            _parse_approval(row, now)
+            for row in sorted(latest.values(), key=lambda v: _int(v.get("requested_at_ms")))
+        ]
+        return [entry[0] for entry in parsed if entry is not None]
+
+    async def decide_approval(self, approval_id: str, decision: str) -> ApprovalRequest:
+        approval_id, decision = approval_id.strip(), decision.strip()
+        if not approval_id or not decision:
+            raise MuseGatewayError("请指定审批及其选项。")
+
+        def decide(gw: sdk.Gateway) -> ApprovalRequest:
+            params = {"approval_id": approval_id}
+            response = _object(gw.call_json("egress.approval", path_params=params))
+            detail = _object(response.get("approval", response))
+            parsed = _parse_approval(detail, int(time.time() * 1000))
+            if parsed is None or parsed[0].approval_id != approval_id:
+                raise MuseGatewayError("该审批已结束或不存在。")
+            approval, row = parsed
+            option = _approval_choices(row).get(decision)
+            if option is None:
+                alias = {"approve": "allow_once", "yes": "allow_once", "no": "deny"}.get(
+                    decision.lower(), decision
+                )
+                option = next(
+                    (o for o in row["options"] if o["kind"] == alias and not o.get("scope")), None
+                )
+            if option is None:
+                raise MuseGatewayError("审批选项已变化，请刷新后重新选择。")
+
+            kind, scope = option["kind"], option.get("scope")
+            body = {"approval_id": approval_id, "decision": kind, "notification_channel": "ui"}
+            if row["revision"] is not None:
+                body["expected_message_revision"] = row["revision"]
+            if scope:
+                body["always_scope"] = scope
+                if kind == "allow_always":
+                    body["allow_always_scope"] = scope
+            result = _object(gw.call_json("egress.approval.decide", path_params=params, body=body))
+            resolved = _object(result.get("approval", result))
+            status = resolved.get("status")
+            if status not in ("approved", "denied", "expired", "pending"):
+                status = "denied" if _denies(kind) else "approved"
+            return approval.model_copy(
+                update={
+                    "status": status,
+                    "decided_at": None
+                    if status == "pending"
+                    else _time_ms(resolved.get("decided_at_ms")) or utc_now(),
+                    "raw": detail | resolved,
+                }
+            )
+
+        return await self._rpc("提交审批", decide)

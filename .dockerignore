@@ -1,0 +1,13 @@
+.git
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+data
+.env
+web/node_modules
+web/.vite
+web/.verification
+web/dist
+src/muse_connect/web/static

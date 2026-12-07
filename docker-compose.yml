@@ -1,0 +1,19 @@
+services:
+  muse-connect:
+    build: .
+    env_file: .env
+    environment:
+      MUSE_CONNECT_HOST: "0.0.0.0"
+      MUSE_CONNECT_PORT: "8080"
+      MUSE_CONNECT_DATA_DIR: /app/data
+      HTTP_PROXY: "${HTTP_PROXY:-}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      MUSE_PROXY: "${MUSE_PROXY:-}"
+      NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1}"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

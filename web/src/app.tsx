@@ -1,0 +1,229 @@
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { ArrowRight, KeyRound, LoaderCircle, RefreshCw } from "lucide-react";
+import { MotionConfig } from "motion/react";
+import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
+import { Button } from "@/components/motion/button/base";
+import { Busy, GateCard, Trouble } from "@/components/console/primitives";
+import { Shell, usePage } from "@/components/console/shell";
+import { useLiveActivity } from "@/hooks/use-live-activity";
+import { useResource } from "@/hooks/use-resource";
+import { useTheme } from "@/hooks/use-theme";
+import { ApiError, createApi, errorText, health, TOKEN_KEY, verify } from "@/lib/api";
+import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
+import { OverviewPage } from "@/pages/overview";
+
+const ActivityPage = lazy(() => import("@/pages/activity").then(({ ActivityPage }) => ({ default: ActivityPage })));
+const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
+const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ default: ChatPage })));
+const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => ({ default: CookiePage })));
+
+function Console({
+  healthInfo, token, onLogout, onExpired, appearance,
+}: {
+  healthInfo: Health;
+  token: string;
+  onLogout: () => void;
+  onExpired: () => void;
+  appearance: ReturnType<typeof useTheme>;
+}) {
+  const { toasts, showToast: notify, dismissToast, pause, resume } = useAnimatedToastStack({ limit: 4 });
+  const api = useMemo(() => createApi(token), [token]);
+  const status = useResource(api.status);
+  const approvals = useResource(api.approvals);
+  const [decisions, setDecisions] = useState(() => new Map<string, ApprovalRequest>());
+  const { page, go } = usePage();
+  const [chatVisited, setChatVisited] = useState(page === "chat");
+  const refreshStatus = status.refresh;
+  const refreshApprovals = approvals.refresh;
+
+  useEffect(() => {
+    if (page === "chat") setChatVisited(true);
+  }, [page]);
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden) void refreshStatus();
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!healthInfo.auth_required || !(status.error instanceof ApiError) || status.error.status !== 401) return;
+    const controller = new AbortController();
+    // A protected endpoint can also return 401 when Muse's upstream Cookie
+    // expires. Verify the administrator token independently before signing out.
+    void verify(token, controller.signal).then(
+      (result) => { if (!controller.signal.aborted && !result.ok) onExpired(); },
+      (error: unknown) => {
+        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) onExpired();
+      },
+    );
+    return () => controller.abort();
+  }, [status.error, healthInfo.auth_required, token, onExpired]);
+
+  const handleActivity = useCallback((event: ActivityEvent) => {
+    if (event.kind === "approval") void refreshApprovals();
+    if (event.kind === "auth" || event.kind === "channel") void refreshStatus();
+  }, [refreshApprovals, refreshStatus]);
+  const handleReconnect = useCallback(() => {
+    void refreshStatus();
+    void refreshApprovals();
+  }, [refreshStatus, refreshApprovals]);
+  const live = useLiveActivity(api, handleActivity, handleReconnect);
+  // The gateway can return pending requests only. Keep the decisions confirmed
+  // by this console visible when subsequent stream-triggered reads arrive.
+  const visibleApprovals = useMemo(() => {
+    if (!approvals.data) return undefined;
+    const entries = new Map(decisions);
+    for (const approval of approvals.data) {
+      if (approval.status !== "pending" || !entries.has(approval.approval_id)) entries.set(approval.approval_id, approval);
+    }
+    return [...entries.values()];
+  }, [decisions, approvals.data]);
+  const pending = visibleApprovals
+    ? visibleApprovals.filter((approval) => approval.status === "pending").length
+    : status.data?.pending_approvals_count;
+
+  return <>
+    <Shell page={page} go={go} pending={pending} stream={live.state}
+      version={status.data?.version ?? healthInfo.version} {...appearance}
+      onLogout={healthInfo.auth_required ? onLogout : undefined}>
+      {page === "overview" && <OverviewPage status={status} api={api} notify={notify} />}
+      <Suspense fallback={<Busy>正在载入页面</Busy>}>
+        {page === "cookie" && <CookiePage status={status} api={api} notify={notify} />}
+        {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
+          onDecided={(saved) => {
+            if (saved.status !== "pending") setDecisions((current) => new Map(current).set(saved.approval_id, saved));
+            void refreshApprovals();
+          }} />}
+        {page === "activity" && <ActivityPage live={live} />}
+        {(chatVisited || page === "chat") && (
+          <div className="chat-route" hidden={page !== "chat"}>
+            <ChatPage api={api} live={live} active={page === "chat"} notify={notify} />
+          </div>
+        )}
+      </Suspense>
+    </Shell>
+    <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-right" fixed
+      onPause={pause} onResume={resume}
+      labels={{ dismiss: "关闭通知", region: "通知", more: "另有 {count} 条通知" }} />
+  </>;
+}
+
+function SignIn({ onSignIn, initialError }: { onSignIn: (token: string) => void; initialError: string }) {
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(initialError);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    const candidate = token.trim();
+    if (!candidate || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await verify(candidate);
+      if (!result.ok) throw new ApiError(401, "管理员 Token 无效。");
+      onSignIn(candidate);
+    } catch (failure) {
+      setError(failure instanceof ApiError && failure.status === 401
+        ? "管理员 Token 无效，请检查后重试。"
+        : errorText(failure, "验证失败，请重试。"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <GateCard>
+      <form className="gate-form" onSubmit={submit}>
+        <label htmlFor="admin-token">管理员 Token</label>
+        <div className="token-field"><KeyRound size={18} aria-hidden="true" />
+          <input id="admin-token" type="password" autoComplete="current-password" autoCapitalize="off"
+            spellCheck={false} required value={token} readOnly={busy} autoFocus
+            aria-invalid={!!error} aria-describedby={error ? "token-error" : undefined}
+            onChange={(event) => { setToken(event.target.value); setError(""); }} />
+        </div>
+        {error && <p className="field-error" id="token-error" role="alert">{error}</p>}
+        <Button type="submit" disabled={!token.trim() || busy} className="gate-submit">
+          {busy ? <>正在验证<LoaderCircle className="motion-safe:animate-spin" size={16} /></>
+            : <>进入控制台<ArrowRight size={17} /></>}
+        </Button>
+      </form>
+    </GateCard>
+  );
+}
+
+export function App() {
+  const appearance = useTheme();
+  const [info, setInfo] = useState<Health>();
+  const [token, setToken] = useState<string | null>(null);
+  const [bootError, setBootError] = useState("");
+  const [signInError, setSignInError] = useState("");
+  const [bootAttempt, setBootAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setBootError("");
+    void (async () => {
+      try {
+        const result = await health(signal);
+        if (signal.aborted) return;
+        if (!result.ok) throw new ApiError(503, "MuseConnect 服务尚未就绪。");
+        const saved = result.auth_required ? localStorage.getItem(TOKEN_KEY) : null;
+        let verified: string | null = result.auth_required ? null : "";
+        if (saved) {
+          try {
+            if (!(await verify(saved, signal)).ok) throw new ApiError(401, "管理员 Token 无效。");
+            verified = saved;
+          } catch (error) {
+            if (signal.aborted) return;
+            if (!(error instanceof ApiError) || error.status !== 401) throw error;
+            localStorage.removeItem(TOKEN_KEY);
+            setSignInError("已保存的 Token 已失效，请重新登录。");
+          }
+        }
+        if (signal.aborted) return;
+        setInfo(result);
+        setToken(verified);
+      } catch (error) {
+        if (!signal.aborted) setBootError(errorText(error, "检查服务状态失败。"));
+      }
+    })();
+    return () => controller.abort();
+  }, [bootAttempt]);
+
+  const signIn = (verified: string) => {
+    localStorage.setItem(TOKEN_KEY, verified);
+    setSignInError("");
+    setToken(verified);
+  };
+  const logout = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    setSignInError("");
+    setToken(null);
+  }, []);
+  const expire = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    setSignInError("管理员 Token 已失效，请重新登录。");
+    setToken(null);
+  }, []);
+
+  return (
+    <MotionConfig reducedMotion="user">
+      {!info ? (
+        <GateCard>
+          {bootError ? <>
+            <Trouble>{bootError}</Trouble>
+            <Button variant="outline" onClick={() => setBootAttempt((count) => count + 1)}><RefreshCw size={16} />重试</Button>
+          </> : <Busy>正在检查服务状态</Busy>}
+        </GateCard>
+      ) : token === null ? (
+        <SignIn onSignIn={signIn} initialError={signInError} />
+      ) : (
+        <Console healthInfo={info} token={token} onLogout={logout} onExpired={expire} appearance={appearance} />
+      )}
+    </MotionConfig>
+  );
+}

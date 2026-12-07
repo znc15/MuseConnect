@@ -1,0 +1,196 @@
+import { useState, type ReactNode } from "react";
+import {
+  AudioLines, CircleAlert, FlaskConical, MessagesSquare, RadioTower,
+  RefreshCw, Send, Server, ShieldCheck, Waypoints,
+} from "lucide-react";
+import { Button } from "@/components/motion/button/base";
+import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
+import type { Resource } from "@/hooks/use-resource";
+import { errorText, type ConsoleApi } from "@/lib/api";
+import type { Channel, ChannelStatus, GatewayStatus, Status } from "@/lib/contracts";
+import { channelLabel, cookieStatus, stampLabel, timeLabel } from "@/lib/presentation";
+
+function SignalMap({ connected, qq, telegram }: { connected: boolean; qq: boolean; telegram: boolean }) {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 216 156" className="gateway-map" fill="none">
+      <g className="map-guides">
+        <path d="M8 26h200M8 52h200M8 78h200M8 104h200M8 130h200M30 12v132M56 12v132M82 12v132M108 12v132M134 12v132M160 12v132M186 12v132" />
+        <circle cx="108" cy="78" r="43" />
+        <circle cx="108" cy="78" r="64" strokeDasharray="2 6" />
+      </g>
+      <path className="map-signal" data-online={connected} d="M31 78h53" />
+      <path className="map-signal map-branch" data-online={connected && qq} d="M131 78h12a12 12 0 0 0 12-12V50a12 12 0 0 1 12-12h19" />
+      <path className="map-signal map-branch" data-online={connected && telegram} d="M131 78h12a12 12 0 0 1 12 12v16a12 12 0 0 0 12 12h19" />
+      <rect className="map-node" x="84" y="54" width="47" height="48" rx="13" />
+      <path className="map-glyph" d="M94 78h10m0 0 9-9h7m-16 9 9 9h7" />
+      <circle className="map-port" data-online={connected} cx="31" cy="78" r="3.5" />
+      <circle className="map-port" data-online={connected && qq} cx="186" cy="38" r="4" />
+      <circle className="map-port" data-online={connected && telegram} cx="186" cy="118" r="4" />
+    </svg>
+  );
+}
+
+function Gateway({ gateway, qq, telegram }: { gateway: GatewayStatus; qq: boolean; telegram: boolean }) {
+  const cookie = cookieStatus(gateway);
+  return (
+    <section className="gateway-panel" aria-labelledby="gateway-title">
+      <div className="gateway-head">
+        <span className="gateway-icon"><Server size={20} aria-hidden="true" /></span>
+        <div>
+          <h2 id="gateway-title">Muse 上游网关</h2>
+          <div className="gateway-status-line">
+            <span className="gateway-led" data-online={gateway.connected} />
+            <span>{gateway.connected ? "已连接" : "未连接"}</span>
+            {gateway.mock_mode && <span className="gateway-mode">Mock</span>}
+          </div>
+        </div>
+      </div>
+      <div className="gateway-main">
+        <dl className="gateway-data">
+          <div><dt>认证状态</dt><dd>{gateway.authenticated ? "已认证" : "未认证"}</dd></div>
+          <div><dt>Cookie</dt><dd>{cookie.label}</dd></div>
+          <div><dt>VM ID</dt><dd className="technical">{gateway.vm_id || "—"}</dd></div>
+          <div><dt>账号</dt><dd className="technical">{gateway.identity || "—"}</dd></div>
+        </dl>
+        <SignalMap connected={gateway.connected} qq={qq} telegram={telegram} />
+      </div>
+      {gateway.last_error && <div className="gateway-error" role="alert"><CircleAlert size={16} />{gateway.last_error}</div>}
+      <div className="gateway-foot">
+        <span>上次检查</span>
+        {gateway.last_checked_at
+          ? <time dateTime={gateway.last_checked_at} title={stampLabel(gateway.last_checked_at)}>{timeLabel(gateway.last_checked_at)}</time>
+          : <span>尚未检查</span>}
+      </div>
+    </section>
+  );
+}
+
+function channelMode(key: "qq" | "telegram", status: ChannelStatus | undefined) {
+  if (!status) return key === "qq" ? "OneBot v11" : "Bot API";
+  if (key === "telegram") return status.enabled ? "Bot API · 长轮询" : "Bot API";
+  const configuredMode = typeof status.extra.mode === "string" ? status.extra.mode : status.detail;
+  return /reverse|反向/i.test(configuredMode) ? "OneBot v11 · 反向 WebSocket"
+    : /forward|正向/i.test(configuredMode) ? "OneBot v11 · 正向 WebSocket" : "OneBot v11";
+}
+
+function readableDetail(detail: string) {
+  return detail.replace(/^disabled$/i, "").replace(/^reverse ws listening on\b/i, "监听")
+    .replace(/^forward ws connected to\b/i, "已连接到");
+}
+
+function ChannelCard({ channel, status }: { channel: "qq" | "telegram"; status?: ChannelStatus }) {
+  const Icon = channel === "qq" ? MessagesSquare : Send;
+  return (
+    <section className="channel-panel panel">
+      <div className="channel-line">
+        <span className="icon-tile"><Icon size={19} aria-hidden="true" /></span>
+        <div className="channel-identity"><h2>{channelLabel(channel)}</h2><span>{channelMode(channel, status)}</span></div>
+        <Badge tone={status?.enabled ? status.connected ? "success" : "warning" : "neutral"}>
+          {!status ? "未报告" : !status.enabled ? "未启用" : status.connected ? "在线" : "离线"}
+        </Badge>
+      </div>
+      {status?.detail && readableDetail(status.detail) && <p className="channel-detail">{readableDetail(status.detail)}</p>}
+    </section>
+  );
+}
+
+function DataRow({ name, children }: { name: string; children: ReactNode }) {
+  return <div className="data-row"><dt>{name}</dt><dd>{children}</dd></div>;
+}
+
+const voiceMode = { auto: "跟随语音输入", on: "始终发送语音", off: "仅发送文字" };
+
+function Capabilities({ status }: { status: Status }) {
+  const { media } = status;
+  const channelList = (targets: Channel[]) => targets.map(channelLabel).join("、") || "未配置";
+  return (
+    <div className="overview-lower">
+      <section className="panel data-panel" aria-labelledby="multimodal-title">
+        <div className="section-heading"><AudioLines size={19} /><h2 id="multimodal-title">多模态</h2></div>
+        <dl>
+          <DataRow name="语音识别">
+            {media.stt_model && <span className="technical">{media.stt_model}</span>}
+            <Badge tone={media.stt_configured ? "success" : "neutral"}>{media.stt_configured ? "已就绪" : "未配置"}</Badge>
+          </DataRow>
+          <DataRow name="语音合成">
+            <span className="technical">{media.tts_voice || "—"}</span>
+            <span className="data-subtle">{voiceMode[media.tts_default_mode] ?? media.tts_default_mode}</span>
+          </DataRow>
+          <DataRow name="FFmpeg"><Badge tone={media.ffmpeg_available ? "success" : "neutral"}>
+            {media.ffmpeg_available ? "可用" : "未就绪"}
+          </Badge></DataRow>
+        </dl>
+      </section>
+      <section className="panel data-panel" aria-labelledby="push-title">
+        <div className="section-heading"><Waypoints size={19} /><h2 id="push-title">路由与推送</h2></div>
+        <dl>
+          <DataRow name="主动推送目标"><span>{channelList(status.push_targets)}</span></DataRow>
+          <DataRow name="网络代理"><Badge tone={status.proxy_configured ? "info" : "neutral"}>
+            {status.proxy_configured ? "已配置" : "未配置"}
+          </Badge></DataRow>
+          <DataRow name="会话绑定"><span className="technical">{status.active_bindings_count}</span></DataRow>
+        </dl>
+      </section>
+    </div>
+  );
+}
+
+export function OverviewPage({ status, api, notify }: { status: Resource<Status>; api: ConsoleApi; notify: Notify }) {
+  const [triggering, setTriggering] = useState<"proactive" | "approval" | null>(null);
+  const data = status.data;
+  const qq = data?.channels.find(({ channel }) => channel === "qq");
+  const telegram = data?.channels.find(({ channel }) => channel === "telegram");
+
+  async function trigger(kind: "proactive" | "approval") {
+    if (triggering) return;
+    setTriggering(kind);
+    try {
+      await api.mock(kind);
+      notify({ title: kind === "proactive" ? "已触发模拟主动推送" : "已触发模拟人工审批", status: "success" });
+    } catch (error) {
+      notify({ title: "触发失败", description: errorText(error), status: "error" });
+    } finally {
+      setTriggering(null);
+    }
+  }
+
+  return (
+    <div className="page overview-page">
+      <PageHeading title="总览">
+        {status.updatedAt && <span className="refreshed" title={stampLabel(status.updatedAt)}>
+          更新于 <time dateTime={new Date(status.updatedAt).toISOString()}>{timeLabel(status.updatedAt)}</time>
+        </span>}
+        <Button variant="outline" size="sm" className="action-button" onClick={() => void status.refresh()} disabled={status.loading}>
+          <RefreshCw size={15} className={status.loading ? "motion-safe:animate-spin" : ""} />刷新
+        </Button>
+      </PageHeading>
+      {!!status.error && <Trouble retry={() => void status.refresh()}>{errorText(status.error, "读取网关状态失败。")}</Trouble>}
+      {!data && status.loading && <Busy>正在读取网关状态</Busy>}
+      {data && <>
+        <div className="overview-upper">
+          <Gateway gateway={data.gateway} qq={!!qq?.enabled && qq.connected} telegram={!!telegram?.enabled && telegram.connected} />
+          <div className="channel-stack" aria-label="消息渠道">
+            <ChannelCard channel="qq" status={qq} />
+            <ChannelCard channel="telegram" status={telegram} />
+          </div>
+        </div>
+        <Capabilities status={data} />
+        {data.mock_mode && (
+          <section className="mock-tools" aria-labelledby="mock-title">
+            <div className="mock-title"><FlaskConical size={18} /><h2 id="mock-title">Mock 调试工具</h2></div>
+            <div className="mock-actions">
+              <Button variant="outline" size="sm" className="action-button"
+                disabled={triggering !== null} onClick={() => void trigger("proactive")}>
+                <RadioTower size={15} />{triggering === "proactive" ? "正在触发…" : "触发模拟主动推送"}
+              </Button>
+              <Button variant="outline" size="sm" className="action-button"
+                disabled={triggering !== null} onClick={() => void trigger("approval")}>
+                <ShieldCheck size={15} />{triggering === "approval" ? "正在触发…" : "触发模拟人工审批"}
+              </Button>
+            </div>
+          </section>
+        )}
+      </>}
+    </div>
+  );
+}
