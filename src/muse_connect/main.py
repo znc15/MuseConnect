@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from typing import Any, cast
 from urllib.parse import urlsplit
 
@@ -24,18 +25,25 @@ from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
 from muse_connect.models import GatewayStatus, MuseMessage
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
+from muse_connect.proxy import (
+    ProxyManager,
+    ProxyRequiredError,
+    ProxyValidationError,
+    mask_proxy_url,
+    validate_proxy_url,
+)
 from muse_connect.store import StateStore
 from muse_connect.web.app import AppContext, create_app
 
 
-def _build_gateway(settings: Settings) -> MuseClient:
+def _build_gateway(settings: Settings, *, proxy_manager: ProxyManager) -> MuseClient:
     if settings.muse_connect_mock:
         from muse_connect.muse.mock import MockMuseGateway
 
         return MockMuseGateway(settings)
     from muse_connect.muse.gateway import MuseGateway
 
-    return MuseGateway(settings)
+    return MuseGateway(settings, proxy_manager=proxy_manager)
 
 
 class _WatcherGateway:
@@ -72,22 +80,30 @@ def build_runtime(settings: Settings) -> FastAPI:
     # Mock sessions and sequences start over on each run, so their bindings and
     # watcher cursor must start over with them and stay out of the live database.
     store = StateStore(Path(":memory:") if settings.muse_connect_mock else settings.db_path)
-    muse = _build_gateway(settings)
-    stt = STTClient(settings)
-    tts = TTSClient(settings)
+    proxy_manager = ProxyManager(settings)
+    muse = _build_gateway(settings, proxy_manager=proxy_manager)
+    stt = STTClient(settings, proxy_manager=proxy_manager)
+    tts = TTSClient(settings, proxy_manager=proxy_manager)
     channels = ChannelRegistry()
     onebot = None
     if settings.onebot_enabled:
         from muse_connect.channels.onebot_v11 import OneBotV11Adapter
 
-        onebot = OneBotV11Adapter(settings)
+        onebot = OneBotV11Adapter(settings, proxy_manager=proxy_manager)
         channels.register(onebot)
+        if settings.onebot_mode == "forward":
+            proxy_manager.add_change_listener(onebot.reload_proxy)
     if settings.telegram_enabled:
         from muse_connect.channels.telegram import TelegramAdapter
 
-        channels.register(TelegramAdapter(settings))
+        telegram = TelegramAdapter(settings, proxy_manager=proxy_manager)
+        channels.register(telegram)
+        if (reload_telegram := getattr(telegram, "reload_proxy", None)) is not None:
+            proxy_manager.add_change_listener(reload_telegram)
+    if (reload_muse := getattr(muse, "reload_proxy", None)) is not None:
+        proxy_manager.add_change_listener(reload_muse)
 
-    router = MessageRouter(settings, muse, store, channels, stt=stt, tts=tts)
+    router = MessageRouter(settings, muse, store, channels, stt=stt, tts=tts, proxy_manager=proxy_manager)
     watcher = MuseWatcher(
         cast(MuseClient, _WatcherGateway(router)),
         store,
@@ -105,6 +121,7 @@ def build_runtime(settings: Settings) -> FastAPI:
         async with AsyncExitStack() as stack:
             stack.push_async_callback(store.close)
             await store.initialize()
+            await proxy_manager.load_from_store(store)
             stack.push_async_callback(muse.close)
             await muse.connect()
             for adapter in channels.all():
@@ -115,12 +132,29 @@ def build_runtime(settings: Settings) -> FastAPI:
             yield
 
     return create_app(
-        AppContext(settings, store, muse, channels, router, watcher, stt, tts, onebot), lifespan
+        AppContext(
+            settings, store, muse, channels, router, watcher, stt, tts, onebot,
+            proxy_manager=proxy_manager,
+        ),
+        lifespan,
     )
 
 
+async def _load_proxy_policy(settings: Settings) -> ProxyManager:
+    proxy_manager = ProxyManager(settings)
+    if not settings.muse_connect_mock and settings.db_path.is_file():
+        store = StateStore(settings.db_path)
+        try:
+            await store.initialize(read_only=True)
+            await proxy_manager.load_from_store(store)
+        finally:
+            await store.close()
+    return proxy_manager
+
+
 async def _check_gateway(settings: Settings, *, cookie: str | None = None) -> GatewayStatus:
-    muse = _build_gateway(settings)
+    proxy_manager = await _load_proxy_policy(settings)
+    muse = _build_gateway(settings, proxy_manager=proxy_manager)
     try:
         if cookie is not None:
             return await muse.update_cookie(cookie)
@@ -175,13 +209,41 @@ def _doctor(settings: Settings) -> int:
             else "请运行 muse-connect login。",
         )
 
-    proxy = settings.effective_proxy
-    proxy_ok = proxy is None or _url_configured(proxy, {"http", "https", "socks5", "socks5h"})
-    check(
-        proxy_ok,
-        "代理",
-        "未配置" if proxy is None else ("已配置" if proxy_ok else "请检查代理 URL。"),
-    )
+    def check_proxy_url(name: str, url: str, *, required: bool = False) -> None:
+        try:
+            valid = validate_proxy_url(url)
+        except ProxyValidationError as exc:
+            check(False, name, str(exc))
+        else:
+            check(bool(valid) or not required, name, mask_proxy_url(valid) or "未配置")
+
+    try:
+        proxy_manager = asyncio.run(_load_proxy_policy(settings))
+    except (OSError, SQLiteError):
+        check(False, "代理策略", "读取已保存的代理设置失败，请检查 SQLite 数据库。")
+    else:
+        view = proxy_manager.to_view()
+        mode = "仅走代理" if view.proxy_only else ("已启用" if view.enabled else "直连")
+        source = "运行时" if view.source == "runtime" else "环境变量"
+        check(
+            view.enabled or not view.proxy_only,
+            "代理策略",
+            f"{mode} · 总开关{'启用' if view.enabled else '关闭'} · {source}",
+        )
+        check_proxy_url("全局代理", proxy_manager.config.default_proxy)
+        for scope, rule in proxy_manager.config.services.items():
+            if rule.mode == "custom":
+                check_proxy_url(f"{scope} 自定义代理", rule.url, required=True)
+        active = {"muse", "tts"}
+        if settings.telegram_enabled:
+            active.add("telegram")
+        if settings.stt_api_base_url.strip() and settings.stt_api_key.strip():
+            active.add("stt")
+        if settings.onebot_enabled:
+            active.add("onebot_media")
+        for scope, route in view.services.items():
+            if view.proxy_only and route.effective_action == "blocked":
+                check(False, f"{scope} 代理路由", route.note, required=scope in active)
     if settings.onebot_enabled:
         mode_ok = settings.onebot_mode in {"reverse", "forward"}
         if settings.onebot_mode == "forward":
@@ -284,8 +346,16 @@ def cli() -> int:
     except MuseAuthError:
         print("Muse Cookie 无效或已过期。请重新登录 muse.ai 并复制 hatch_sess。", file=sys.stderr)
         return 1
-    except MuseError:
-        print("Muse 网关请求失败，请检查网络或代理设置。", file=sys.stderr)
+    except MuseError as exc:
+        detail = (
+            str(exc.__cause__)
+            if isinstance(exc.__cause__, ProxyRequiredError)
+            else "Muse 网关请求失败，请检查网络或代理设置。"
+        )
+        print(detail, file=sys.stderr)
+        return 1
+    except (OSError, SQLiteError):
+        print("读取已保存的代理设置失败，请检查 SQLite 数据库。", file=sys.stderr)
         return 1
     except (EOFError, KeyboardInterrupt):
         return 130

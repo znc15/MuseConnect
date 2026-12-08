@@ -52,7 +52,8 @@ def _mock_http(monkeypatch, handler):
 
     def client(**kwargs):
         kwargs.pop("proxy", None)
-        return real_client(transport=httpx.MockTransport(handler), trust_env=False, **kwargs)
+        kwargs.setdefault("trust_env", False)
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
 
     factory = Mock(side_effect=client)
     monkeypatch.setattr(httpx, "AsyncClient", factory)
@@ -503,8 +504,9 @@ async def test_onebot_forward_connects_reconnects_and_stops(tmp_path, monkeypatc
     sockets = iter((first, second))
 
     @asynccontextmanager
-    async def connecting(url, *, additional_headers):
+    async def connecting(url, *, additional_headers, host, proxy=None):
         assert url == "ws://relay.example:3001"
+        assert host == "relay.example" and proxy is None
         assert additional_headers == {"Authorization": "Bearer forward-token"}
         socket = next(sockets)
         opened.put_nowait(socket)
@@ -692,7 +694,12 @@ async def test_telegram_polls_with_proxy_and_normalizes_messages_and_attachments
         await adapter.stop()
     assert cancelled.is_set() and not adapter.status().connected
     assert factory.call_args_list and all(
-        call.kwargs == {"proxy": settings.effective_proxy, "timeout": 45.0}
+        call.kwargs == {
+            "proxy": settings.effective_proxy,
+            "timeout": 45.0,
+            "trust_env": False,
+            "follow_redirects": False,
+        }
         for call in factory.call_args_list
     )
     assert token not in caplog.text

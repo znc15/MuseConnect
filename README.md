@@ -93,7 +93,19 @@ ONEBOT_ACCESS_TOKEN=替换成协议端配置的令牌
 2. 设置 `TELEGRAM_ENABLED=true`，将操作者的数字 User ID 填入 `TELEGRAM_ADMIN_USERS`。其他私聊用户加入 `TELEGRAM_ALLOWED_USERS`，群组加入 `TELEGRAM_ALLOWED_GROUPS`，均支持逗号分隔。可从自己的机器人更新中读取 `message.from.id` 和 `message.chat.id`；群组 Chat ID 保留负号。
 3. 执行 `docker compose up -d`，打开与机器人的私聊，发送 `/help`。群内优先试 `/help@你的机器人用户名`。长轮询与已有 webhook 需二选一；如果机器人曾接入 webhook，在切换时先按 [Bot API 文档](https://core.telegram.org/bots/api#getting-updates)解除旧 webhook。
 
-按网络环境配置 `MUSE_PROXY` 或 `HTTPS_PROXY` / `HTTP_PROXY`，如 `http://host.docker.internal:7890`。MuseConnect 按上述顺序选取已配置的代理。主动消息推送用 `PROACTIVE_PUSH_TARGETS=qq,telegram` 选择频道，接收人为对应频道内的管理员；Web 控制台可查看活动记录。
+Telegram 访问受限时，在[出站代理](#出站代理)中为 Telegram 设置独立代理或使用全局代理。主动消息推送用 `PROACTIVE_PUSH_TARGETS=qq,telegram` 选择频道，接收人为对应频道内的管理员；Web 控制台可查看活动记录。
+
+## 出站代理
+
+如果 Muse 和 Telegram 需要代理、国内 STT 可以直连，在 Web 控制台打开 **网络代理**，填入全局代理，将 Muse 和 Telegram 设为 **跟随全局**、STT 设为 **直连**，保持 **仅走代理** 关闭。也可以为任一服务选择 **独立代理**。OneBot 媒体默认直连。
+
+**仅走代理（严格禁止外部直连）**开启后，外部请求按独立代理或全局代理发送，服务的直连规则会改为使用全局代理。地址缺失、无效或总开关关闭时，请求会在连接前被拦截；代理连不上时，连接失败会直接返回。Loopback 和 `NO_PROXY` 中明确列出的内网地址仍可直连，外网域名和通配符无法放行外部直连。NapCat 本地正向 WebSocket 保持直连；外部正向 WebSocket 采用 OneBot 媒体的代理策略。使用 Docker 服务名提供媒体时，把该名称（如 `napcat`）加入 `NO_PROXY`。
+
+在控制台先做 **连通性探测**，检查 Muse、Telegram 和出口 IP，再保存配置。探测可使用未保存的地址；当前启用仅走代理时，探测也会拦截直连。保存后运行时配置写入 SQLite，Muse 网关和 Telegram 客户端热更新，语音与媒体的新请求立即读取新策略。**恢复环境变量配置**可撤销运行时覆盖；模拟模式的配置随进程重启重置。
+
+首次部署可在 `.env` 中设置 `HTTPS_PROXY=http://host.docker.internal:7890`（容器访问宿主机代理的示例）。全局地址优先使用 `HTTPS_PROXY`，其次 `HTTP_PROXY`；仅填写 `MUSE_PROXY` 时沿用旧版的全局代理行为。`PROXY_ENABLED` 留空会按代理配置自动判断，也可显式设为 `true` 或 `false`；`PROXY_ONLY=true` 从启动起启用严格模式。独立地址分别用 `MUSE_PROXY`、`TELEGRAM_PROXY`、`STT_PROXY`、`TTS_PROXY`、`ONEBOT_MEDIA_PROXY`。全局地址支持 HTTP(S) 和 SOCKS5(H)；Edge TTS 和外部 OneBot 正向 WebSocket 使用 HTTP(S) 代理。全局使用 SOCKS 时，可为这两项配置独立的 HTTP(S) 代理，并选择 `socks5h://` 让 Muse 的域名解析也经由代理。
+
+管理员可在 QQ 或 Telegram 发送 `/proxy` 查看来源和各服务路由，或用 `/proxy only on` / `/proxy only off` 切换严格模式。用命令开启前先配置全局代理。如果 Telegram 本身被拦截，请从 Web 控制台或仍在线的 QQ 调整。`muse-connect doctor` 可检查生效策略和自定义地址格式。界面、命令回复和活动记录均遮盖代理密码；请保管好包含实际配置的 `.env` 和 SQLite 文件。
 
 ## 语音转写与语音回复
 
@@ -110,7 +122,8 @@ TTS 使用 Edge TTS，`TTS_VOICE` 和 `TTS_RATE` 控制音色及语速。会话�
 | `/help` | 查看命令、当前会话和语音模式 | 白名单私聊或群聊 |
 | `/new [标题]` | 新建侧边对话并绑定当前聊天 | 白名单私聊或群聊 |
 | `/voice [auto\|on\|off]` | 查看或更改当前聊天的语音模式 | 白名单私聊或群聊 |
-| `/status` | 查看 Muse 网关、在线频道和语音配置 | 管理员 |
+| `/status` | 查看 Muse 网关、在线频道、语音和代理模式 | 管理员 |
+| `/proxy`、`/proxy only on`、`/proxy only off` | 查看代理路由或切换仅走代理 | 管理员 |
 | `/main` | 回到主对话 | 管理员私聊 |
 | `/chats` | 按序号列出会话 | 管理员私聊 |
 | `/thread <序号或ID>`、`/open <序号或ID>` | 切换会话，如 `/chats` 后发送 `/thread 2` | 管理员私聊 |

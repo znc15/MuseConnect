@@ -12,6 +12,7 @@ import re
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from datetime import datetime
+from inspect import signature
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -35,10 +36,17 @@ from muse_connect.models import (
     OutboundMessage,
     utc_now,
 )
+from muse_connect.proxy import (
+    ProxyManager,
+    ProxyRequiredError,
+    _is_local_service_name,
+    _is_loopback_or_private,
+)
 
 logger = logging.getLogger(__name__)
 
 _ACTION_TIMEOUT = 15.0
+_WS_SUPPORTS_PROXY = "proxy" in signature(websockets.connect).parameters
 _CQ_SEGMENT = re.compile(r"\[CQ:([\w-]+)(,[^\]]*)?\]")
 _ATTACHMENT_KINDS = {
     "image": AttachmentKind.IMAGE,
@@ -97,9 +105,10 @@ async def _base64_file(path: Path) -> str:
 class OneBotV11Adapter(ChannelAdapter):
     channel_type = ChannelType.QQ
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         super().__init__()
         self._settings = settings
+        self._proxy_manager = proxy_manager or ProxyManager(settings)
         self.self_id: str | None = None
         self.last_heartbeat: datetime | None = None
         self._websocket: Any = None
@@ -119,11 +128,11 @@ class OneBotV11Adapter(ChannelAdapter):
             self._forward_task = asyncio.create_task(self._connect_forward())
 
     async def stop(self) -> None:
-        if self._forward_task is not None:
-            self._forward_task.cancel()
+        forward_task, self._forward_task = self._forward_task, None
+        if forward_task is not None:
+            forward_task.cancel()
             with suppress(asyncio.CancelledError):
-                await self._forward_task
-            self._forward_task = None
+                await forward_task
 
         async with self._reverse_handshake:
             websocket = self._websocket
@@ -178,18 +187,56 @@ class OneBotV11Adapter(ChannelAdapter):
         finally:
             self._detach(websocket)
 
+    @staticmethod
+    def _local_forward_host(host: str) -> bool:
+        # A configured single-label relay (e.g. napcat) is a Docker/LAN endpoint.
+        return _is_loopback_or_private(host) or _is_local_service_name(host)
+
+    def _forward_proxy(self, host: str) -> str | None:
+        if self._local_forward_host(host):
+            return None
+        return self._proxy_manager.resolve(
+            "onebot_media", target_url=self._settings.onebot_forward_ws_url
+        )
+
+    async def reload_proxy(self, _config: Any = None) -> None:
+        task = self._forward_task
+        if task is None:
+            return
+        host = urlsplit(self._settings.onebot_forward_ws_url).hostname or ""
+        if self._local_forward_host(host):
+            return
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        if self._forward_task is task:
+            await self.start()
+
     async def _connect_forward(self) -> None:
+        url = self._settings.onebot_forward_ws_url
         token = self._settings.onebot_access_token
         headers = {"Authorization": f"Bearer {token}"} if token else None
         delay = 1.0
         while True:
             try:
-                async with websockets.connect(
-                    self._settings.onebot_forward_ws_url, additional_headers=headers
-                ) as websocket:
+                host = urlsplit(url).hostname or ""
+                proxy = self._forward_proxy(host)
+                kwargs: dict[str, Any] = {"additional_headers": headers}
+                if _WS_SUPPORTS_PROXY:
+                    kwargs["proxy"] = proxy
+                elif proxy is not None:
+                    raise ProxyRequiredError("当前 WebSocket 版本不支持代理，已拦截 OneBot 连接。")
+                if proxy is None and host:
+                    # websockets rejects cross-origin redirects with an explicit host.
+                    kwargs["host"] = host
+                async with websockets.connect(url, **kwargs) as websocket:
 
-                    async def send_frame(frame: dict[str, Any]) -> None:
-                        await websocket.send(json.dumps(frame, ensure_ascii=False))
+                    async def send_frame(
+                        frame: dict[str, Any], *, socket=websocket, peer=host, route=proxy
+                    ) -> None:
+                        if self._forward_proxy(peer) != route:
+                            raise ConnectionError("OneBot forward proxy changed; reconnecting")
+                        await socket.send(json.dumps(frame, ensure_ascii=False))
 
                     delay = 1.0
                     self._attach(websocket, send_frame)
@@ -197,7 +244,9 @@ class OneBotV11Adapter(ChannelAdapter):
                         await self._read_frames(websocket, websocket.recv, allow_local=True)
                     finally:
                         self._detach(websocket)
-            except (OSError, WebSocketException, ValueError) as exc:
+            except ProxyRequiredError as exc:
+                self._last_error = str(exc)
+            except (OSError, WebSocketException, ValueError, ImportError) as exc:
                 self._last_error = f"Forward WS connection failed ({type(exc).__name__})"
             await asyncio.sleep(delay)
             delay = min(delay * 2, 30.0)
@@ -335,15 +384,36 @@ class OneBotV11Adapter(ChannelAdapter):
         except Exception:
             logger.exception("Error processing OneBot message")
 
+    async def _download_url(self, url: str) -> httpx.Response:
+        request: httpx.Request | None = None
+        cookies: httpx.Cookies | None = None
+        for _ in range(21):  # Initial request and HTTPX's default limit of 20 redirects.
+            target = str(request.url) if request is not None else url
+            kwargs = self._proxy_manager.httpx_client_kwargs(
+                "onebot_media", target_url=target, timeout=45.0, follow_redirects=True
+            )
+            async with httpx.AsyncClient(**kwargs) as client:
+                if cookies is not None:
+                    client.cookies = cookies
+                if request is None:
+                    request = client.build_request("GET", target)
+                # A local relay may redirect to an external CDN. Resolve each hop
+                # before sending, so the CDN never inherits the relay's direct route.
+                response = await client.send(request, follow_redirects=False)
+                cookies = client.cookies
+            request = response.next_request
+            if request is None:
+                response.raise_for_status()
+                return response
+        raise httpx.TooManyRedirects("OneBot media redirect limit exceeded", request=request)
+
     async def _read_attachment_source(
         self, reference: str, allow_local: bool
     ) -> tuple[bytes, str, str] | None:
         if reference.startswith("base64://"):
             return base64.b64decode(reference.removeprefix("base64://"), validate=True), "", ""
         if reference.startswith(("http://", "https://")):
-            async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
-                response = await client.get(reference)
-                response.raise_for_status()
+            response = await self._download_url(reference)
             name = _basename(unquote(urlsplit(reference).path))
             return (
                 response.content,
@@ -373,6 +443,9 @@ class OneBotV11Adapter(ChannelAdapter):
                 continue
             try:
                 loaded = await self._read_attachment_source(reference, allow_local)
+            except ProxyRequiredError as exc:
+                logger.warning("%s", exc)
+                continue
             except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError):
                 continue
             if loaded is not None:

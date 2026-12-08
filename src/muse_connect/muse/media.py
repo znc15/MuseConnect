@@ -6,6 +6,7 @@ import asyncio
 import logging
 import mimetypes
 import re
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
@@ -117,7 +118,11 @@ def _kind(mime: str, resource_kind: str) -> AttachmentKind:
 
 
 async def extract_attachments_from_event(
-    gw: Any, event: dict[str, Any], media_dir: Path
+    gw: Any,
+    event: dict[str, Any],
+    media_dir: Path,
+    *,
+    download: Callable[[str], bytes] | None = None,
 ) -> list[Attachment]:
     """Download files using the SDK's Noise-tunnel media helper."""
     attachments: list[Attachment] = []
@@ -127,7 +132,7 @@ async def extract_attachments_from_event(
         if not PurePosixPath(_basename(name)).suffix:
             name += mimetypes.guess_extension(mime) or ""
         try:
-            data = await asyncio.to_thread(gw.download_file, resource["canonical"])
+            data = await asyncio.to_thread(download or gw.download_file, resource["canonical"])
             path = await asyncio.to_thread(_save_media, media_dir, name, data)
         except GatewayError as exc:
             if exc.status == 401:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from muse_connect.models import VoiceMode
@@ -37,9 +37,23 @@ class Settings(BaseSettings):
     admin_token: str = Field(default="", alias="ADMIN_TOKEN")
 
     # Proxy settings
+    proxy_enabled: bool | None = Field(default=None, alias="PROXY_ENABLED")
+    proxy_only: bool = Field(default=False, alias="PROXY_ONLY")
     http_proxy: str = Field(default="", alias="HTTP_PROXY")
     https_proxy: str = Field(default="", alias="HTTPS_PROXY")
     muse_proxy: str = Field(default="", alias="MUSE_PROXY")
+    telegram_proxy: str = Field(default="", alias="TELEGRAM_PROXY")
+    stt_proxy: str = Field(default="", alias="STT_PROXY")
+    tts_proxy: str = Field(default="", alias="TTS_PROXY")
+    onebot_media_proxy: str = Field(default="", alias="ONEBOT_MEDIA_PROXY")
+    no_proxy: str = Field(
+        default="localhost,127.0.0.1,::1,host.docker.internal", alias="NO_PROXY"
+    )
+
+    @field_validator("proxy_enabled", mode="before")
+    @classmethod
+    def _auto_proxy_when_empty(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
 
     # Muse upstream
     muse_cookie: str = Field(default="", alias="MUSE_COOKIE")

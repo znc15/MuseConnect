@@ -29,6 +29,7 @@ from muse_connect.models import (
     InboundMessage,
     OutboundMessage,
 )
+from muse_connect.proxy import ProxyManager, ProxyRequiredError
 
 logger = logging.getLogger(__name__)
 
@@ -90,15 +91,17 @@ def _reply_params(message_id: str | None) -> dict[str, Any]:
 class TelegramAdapter(ChannelAdapter):
     channel_type = ChannelType.TELEGRAM
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         super().__init__()
         self._settings = settings
+        self._proxy_manager = proxy_manager or ProxyManager(settings)
         self.bot_id: int | None = None
         self.bot_username: str | None = None
         self._connected = False
         self._last_error: str | None = None
         self._offset = 0
         self._client: httpx.AsyncClient | None = None
+        self._client_config = self._proxy_manager.config
         self._poll_task: asyncio.Task[None] | None = None
         self._inbound_tasks: set[asyncio.Task[None]] = set()
         if settings.telegram_bot_token:
@@ -106,13 +109,45 @@ class TelegramAdapter(ChannelAdapter):
 
     def _new_client(self) -> httpx.AsyncClient:
         try:
-            return httpx.AsyncClient(proxy=self._settings.effective_proxy, timeout=45.0)
-        except (ImportError, ValueError):
-            raise _TelegramAPIError("Telegram proxy configuration is invalid") from None
+            kwargs = self._proxy_manager.httpx_client_kwargs(
+                "telegram", target_url=_API_ROOT, timeout=45.0
+            )
+            return httpx.AsyncClient(**kwargs)
+        except ProxyRequiredError as exc:
+            error = _TelegramAPIError(str(exc))
+            self._connection_error(error)
+            raise error from exc
+        except (ImportError, ValueError, httpx.InvalidURL):
+            raise _TelegramAPIError("Telegram 代理配置无效。") from None
+
+    def _open_client(self) -> None:
+        self._client = self._new_client()
+        self._client_config = self._proxy_manager.config
+
+    async def _close_client(self) -> None:
+        client, self._client = self._client, None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def reload_proxy(self, _config: Any = None) -> None:
+        self._connected = False
+        old_client, self._client = self._client, None
+        try:
+            if self._poll_task is not None and not self._poll_task.done():
+                self._open_client()
+        except _TelegramAPIError as exc:
+            self._connection_error(exc)
+        finally:
+            if old_client is not None and not old_client.is_closed:
+                await old_client.aclose()
 
     @asynccontextmanager
     async def _http(self) -> AsyncIterator[httpx.AsyncClient]:
-        if self._client is not None:
+        if (
+            self._client is not None
+            and not self._client.is_closed
+            and self._client_config is self._proxy_manager.config
+        ):
             yield self._client
         else:
             async with self._new_client() as client:
@@ -175,21 +210,15 @@ class TelegramAdapter(ChannelAdapter):
             return
         self.bot_id = None
         self.bot_username = None
-        try:
-            self._client = self._new_client()
-        except _TelegramAPIError as exc:
-            self._connection_error(exc)
-            return
-
         first_retry = 0.0
         try:
+            self._open_client()
             await self._identify()
         except _TelegramAPIError as exc:
             self._connection_error(exc)
             first_retry = max(_INITIAL_BACKOFF, exc.retry_after)
         except (Exception, asyncio.CancelledError):
-            await self._client.aclose()
-            self._client = None
+            await self._close_client()
             raise
         self._poll_task = asyncio.create_task(self._poll_updates(first_retry))
 
@@ -204,9 +233,7 @@ class TelegramAdapter(ChannelAdapter):
             with suppress(asyncio.CancelledError):
                 await self._poll_task
             self._poll_task = None
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        await self._close_client()
         self._connected = False
 
     def _connection_error(self, exc: _TelegramAPIError) -> None:

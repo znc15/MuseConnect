@@ -68,7 +68,11 @@ class StateStore:
         self._lock = asyncio.Lock()
         self._subscribers: set[asyncio.Queue[ActivityEvent]] = set()
 
-    async def initialize(self) -> None:
+    async def initialize(self, *, read_only: bool = False) -> None:
+        if read_only:
+            self._conn = await aiosqlite.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True)
+            self._conn.row_factory = aiosqlite.Row
+            return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row

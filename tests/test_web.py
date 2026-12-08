@@ -212,6 +212,12 @@ def test_status_reports_live_config_pending_approvals_and_bindings(
         },
         "push_targets": ["qq"],
         "proxy_configured": False,
+        "proxy": {
+            "enabled": False,
+            "proxy_only": False,
+            "default_proxy_masked": "",
+            "source": "env",
+        },
         "pending_approvals_count": 1,
         "active_bindings_count": 1,
     }
@@ -576,9 +582,10 @@ def test_runtime_wires_and_stops_services_with_fake_modules(
             calls.append("muse.stop")
 
     class RuntimeOneBot(FakeChannel):
-        def __init__(self, settings: Settings) -> None:
+        def __init__(self, settings: Settings, *, proxy_manager) -> None:
             super().__init__(ChannelType.QQ)
             self.settings = settings
+            self.proxy_manager = proxy_manager
 
         async def start(self) -> None:
             calls.append("qq.start")
@@ -589,9 +596,10 @@ def test_runtime_wires_and_stops_services_with_fake_modules(
             await super().stop()
 
     class RuntimeTelegram(FakeChannel):
-        def __init__(self, settings: Settings) -> None:
+        def __init__(self, settings: Settings, *, proxy_manager) -> None:
             super().__init__(ChannelType.TELEGRAM)
             self.settings = settings
+            self.proxy_manager = proxy_manager
 
         async def start(self) -> None:
             calls.append("telegram.start")
@@ -630,6 +638,9 @@ def test_runtime_wires_and_stops_services_with_fake_modules(
         assert calls == ["muse.start", "qq.start", "telegram.start", "watcher.start"]
         assert context.watcher.poll_interval == 7
         assert context.onebot_adapter is context.channels.get(ChannelType.QQ)
+        assert context.onebot_adapter.proxy_manager is context.proxy_manager
+        assert context.channels.get(ChannelType.TELEGRAM).proxy_manager is context.proxy_manager
+        assert context.stt.proxy_manager is context.tts.proxy_manager is context.proxy_manager
         assert client.portal is not None
         client.portal.call(context.onebot_adapter.emit_inbound, inbound("通过已注册的入站处理器"))
         assert context.muse.sends[0][1] is None
@@ -675,7 +686,7 @@ def test_cli_run_login_status_and_doctor_use_correct_settings(
     assert server["access_log"] is False
 
     muse = FakeMuse()
-    monkeypatch.setattr(main, "_build_gateway", lambda supplied: muse)
+    monkeypatch.setattr(main, "_build_gateway", lambda supplied, *, proxy_manager: muse)
     monkeypatch.setattr(main.getpass, "getpass", lambda prompt: "hatch_sess=private")
     monkeypatch.setattr(sys, "argv", ["muse-connect", "login"])
     assert main.cli() == 0 and muse.cookies == ["hatch_sess=private"]

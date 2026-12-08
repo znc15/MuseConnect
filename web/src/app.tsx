@@ -16,6 +16,7 @@ const ActivityPage = lazy(() => import("@/pages/activity").then(({ ActivityPage 
 const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
 const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ default: ChatPage })));
 const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => ({ default: CookiePage })));
+const ProxyPage = lazy(() => import("@/pages/proxy").then(({ ProxyPage }) => ({ default: ProxyPage })));
 
 function Console({
   healthInfo, token, onLogout, onExpired, appearance,
@@ -63,7 +64,7 @@ function Console({
 
   const handleActivity = useCallback((event: ActivityEvent) => {
     if (event.kind === "approval") void refreshApprovals();
-    if (event.kind === "auth" || event.kind === "channel") void refreshStatus();
+    if (event.kind === "auth" || event.kind === "channel" || event.kind === "network") void refreshStatus();
   }, [refreshApprovals, refreshStatus]);
   const handleReconnect = useCallback(() => {
     void refreshStatus();
@@ -88,9 +89,10 @@ function Console({
     <Shell page={page} go={go} pending={pending} stream={live.state}
       version={status.data?.version ?? healthInfo.version} {...appearance}
       onLogout={healthInfo.auth_required ? onLogout : undefined}>
-      {page === "overview" && <OverviewPage status={status} api={api} notify={notify} />}
+      {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} />}
+        {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
           onDecided={(saved) => {
             if (saved.status !== "pending") setDecisions((current) => new Map(current).set(saved.approval_id, saved));

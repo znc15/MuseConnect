@@ -3,7 +3,7 @@ import {
   AudioLines, CircleAlert, FlaskConical, MessagesSquare, RadioTower,
   RefreshCw, Send, Server, ShieldCheck, Waypoints,
 } from "lucide-react";
-import { Button } from "@/components/motion/button/base";
+import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import type { Resource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
@@ -100,8 +100,9 @@ function DataRow({ name, children }: { name: string; children: ReactNode }) {
 
 const voiceMode = { auto: "跟随语音输入", on: "始终发送语音", off: "仅发送文字" };
 
-function Capabilities({ status }: { status: Status }) {
-  const { media } = status;
+function Capabilities({ status, go }: { status: Status; go: (page: "proxy") => void }) {
+  const { media, proxy } = status;
+  const proxyEnabled = proxy?.enabled ?? status.proxy_configured;
   const channelList = (targets: Channel[]) => targets.map(channelLabel).join("、") || "未配置";
   return (
     <div className="overview-lower">
@@ -125,9 +126,20 @@ function Capabilities({ status }: { status: Status }) {
         <div className="section-heading"><Waypoints size={19} /><h2 id="push-title">路由与推送</h2></div>
         <dl>
           <DataRow name="主动推送目标"><span>{channelList(status.push_targets)}</span></DataRow>
-          <DataRow name="网络代理"><Badge tone={status.proxy_configured ? "info" : "neutral"}>
-            {status.proxy_configured ? "已配置" : "未配置"}
-          </Badge></DataRow>
+          <DataRow name="网络代理">
+            {proxy?.default_proxy_masked && <span className="technical data-subtle proxy-overview-address">{proxy.default_proxy_masked}</span>}
+            <Badge tone={proxy?.proxy_only ? "warning" : proxyEnabled ? "success" : "neutral"}>
+              {proxy?.proxy_only ? "仅走代理" : proxyEnabled ? "已启用" : "直连"}
+            </Badge>
+            <ButtonLink href="/proxy" variant="ghost" size="sm" className="action-button proxy-overview-link"
+              onClick={(event) => {
+                if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                go("proxy");
+              }}>
+              配置代理
+            </ButtonLink>
+          </DataRow>
           <DataRow name="会话绑定"><span className="technical">{status.active_bindings_count}</span></DataRow>
         </dl>
       </section>
@@ -135,7 +147,9 @@ function Capabilities({ status }: { status: Status }) {
   );
 }
 
-export function OverviewPage({ status, api, notify }: { status: Resource<Status>; api: ConsoleApi; notify: Notify }) {
+export function OverviewPage({ status, api, notify, go }: {
+  status: Resource<Status>; api: ConsoleApi; notify: Notify; go: (page: "proxy") => void;
+}) {
   const [triggering, setTriggering] = useState<"proactive" | "approval" | null>(null);
   const data = status.data;
   const qq = data?.channels.find(({ channel }) => channel === "qq");
@@ -174,7 +188,7 @@ export function OverviewPage({ status, api, notify }: { status: Resource<Status>
             <ChannelCard channel="telegram" status={telegram} />
           </div>
         </div>
-        <Capabilities status={data} />
+        <Capabilities status={data} go={go} />
         {data.mock_mode && (
           <section className="mock-tools" aria-labelledby="mock-title">
             <div className="mock-title"><FlaskConical size={18} /><h2 id="mock-title">Mock 调试工具</h2></div>

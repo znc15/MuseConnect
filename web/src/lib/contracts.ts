@@ -27,6 +27,64 @@ export interface ChannelStatus {
   extra: Record<string, unknown>;
 }
 
+export type ProxyScope = "muse" | "telegram" | "stt" | "tts" | "onebot_media";
+export type ProxyRouteMode = "default" | "direct" | "custom";
+
+export interface ProxyServiceRuleView {
+  mode: ProxyRouteMode;
+  url_masked: string;
+  has_auth: boolean;
+  effective_action: "proxy" | "direct" | "blocked";
+  effective_proxy_masked: string;
+  note: string;
+}
+
+export interface ProxyStatusSummary {
+  enabled: boolean;
+  proxy_only: boolean;
+  default_proxy_masked: string;
+  source: "env" | "runtime";
+}
+
+export interface ProxyConfigView extends ProxyStatusSummary {
+  default_has_auth: boolean;
+  no_proxy: string;
+  services: Record<ProxyScope, ProxyServiceRuleView>;
+}
+
+export interface ProxyServiceUpdate {
+  mode?: ProxyRouteMode;
+  url?: string;
+}
+
+export interface ProxyUpdateRequest {
+  enabled: boolean;
+  proxy_only?: boolean;
+  default_proxy?: string;
+  no_proxy?: string;
+  services?: Partial<Record<ProxyScope, ProxyServiceUpdate>>;
+}
+
+export interface ProxyProbeResult {
+  scope: string;
+  label: string;
+  target_url: string;
+  ok: boolean;
+  via_proxy: boolean;
+  proxy_masked: string;
+  status_code: number | null;
+  latency_ms: number | null;
+  exit_ip: string | null;
+  detail: string;
+}
+
+export interface ProxyTestResponse {
+  ok: boolean;
+  proxy_only: boolean;
+  exit_ip: string | null;
+  results: ProxyProbeResult[];
+}
+
 export interface Status {
   version: string;
   mock_mode: boolean;
@@ -41,6 +99,7 @@ export interface Status {
   };
   push_targets: Channel[];
   proxy_configured: boolean;
+  proxy?: ProxyStatusSummary;
   pending_approvals_count: number;
   active_bindings_count: number;
 }

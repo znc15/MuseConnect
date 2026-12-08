@@ -1,6 +1,6 @@
 import type {
   ActivityEvent, ApprovalRequest, GatewayStatus, Health, MuseMessage, MuseReply,
-  MuseSession, SessionId, Status,
+  MuseSession, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest, SessionId, Status,
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
@@ -39,13 +39,13 @@ async function request<T>(url: string, token: string, options: RequestInit = {})
   return payload as T;
 }
 
-function json(body: object, signal?: AbortSignal): RequestInit {
-  return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal };
+function json(method: "POST" | "PUT", body: object, signal?: AbortSignal): RequestInit {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal };
 }
 
 export const health = (signal?: AbortSignal) => request<Health>("/healthz", "", { signal });
 export const verify = (token: string, signal?: AbortSignal) =>
-  request<{ ok: boolean; auth_required: boolean }>("/api/auth/verify", "", json({ token }, signal));
+  request<{ ok: boolean; auth_required: boolean }>("/api/auth/verify", "", json("POST", { token }, signal));
 
 function withToken(url: URL, token: string) {
   if (token) url.searchParams.set("token", token);
@@ -54,7 +54,8 @@ function withToken(url: URL, token: string) {
 
 export function createApi(token: string) {
   const get = <T>(path: string, signal?: AbortSignal) => request<T>(path, token, { signal });
-  const post = <T>(path: string, body: object) => request<T>(path, token, json(body));
+  const post = <T>(path: string, body: object) => request<T>(path, token, json("POST", body));
+  const put = <T>(path: string, body: object) => request<T>(path, token, json("PUT", body));
   function mediaUrl(path: string | null | undefined) {
     if (!path) return undefined;
     try {
@@ -70,6 +71,10 @@ export function createApi(token: string) {
   return {
     status: (signal?: AbortSignal) => get<Status>("/api/status", signal),
     updateCookie: (cookie: string) => post<{ ok: boolean; gateway: GatewayStatus }>("/api/cookie", { cookie }),
+    proxy: (signal?: AbortSignal) => get<ProxyConfigView>("/api/proxy", signal),
+    updateProxy: (body: ProxyUpdateRequest) => put<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy", body),
+    resetProxy: () => post<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy/reset", {}),
+    testProxy: (candidate?: ProxyUpdateRequest) => post<ProxyTestResponse>("/api/proxy/test", candidate ?? {}),
     chats: async (signal?: AbortSignal) => (await get<{ sessions: MuseSession[] }>("/api/chats", signal)).sessions,
     createChat: (title: string) => post<{ session: MuseSession }>("/api/chats", { title }),
     messages: async (session_id: SessionId, signal?: AbortSignal) => {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import mimetypes
 import os
 import re
@@ -34,6 +35,12 @@ from muse_connect.models import (
     MuseReply,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
+from muse_connect.proxy import (
+    ProxyManager,
+    ProxyRequiredError,
+    ProxyUpdateRequest,
+    ProxyValidationError,
+)
 from muse_connect.store import StateStore
 from muse_connect.web.auth import token_matches, verify_admin_request
 
@@ -63,6 +70,7 @@ class AppContext:
     stt: STTClient | None = None
     tts: TTSClient | None = None
     onebot_adapter: OneBotV11Adapter | None = None
+    proxy_manager: ProxyManager | None = None
 
 
 class _TokenRequest(BaseModel):
@@ -189,6 +197,20 @@ async def _read_send(request: Request, directory: Path) -> tuple[_SendRequest, l
     raise HTTPException(415, "请使用 application/json 或 multipart/form-data 提交消息。")
 
 
+async def _read_proxy_update(
+    request: Request, *, optional: bool = False
+) -> ProxyUpdateRequest | None:
+    try:
+        body = await request.body()
+        data = json.loads(body) if body.strip() else None
+        if optional and (data is None or data == {}):
+            return None
+        return ProxyUpdateRequest.model_validate(data)
+    except ValueError:
+        # Request validation errors may include the input, including proxy credentials.
+        raise HTTPException(400, "请检查代理配置字段。") from None
+
+
 async def _activity_stream(store: StateStore) -> AsyncIterator[str]:
     queue = store.subscribe_activities()
     loop = asyncio.get_running_loop()
@@ -223,6 +245,8 @@ def create_app(
     )
     app.state.context = context
     settings = context.settings
+    proxy_manager = context.proxy_manager or ProxyManager(settings)
+    context.proxy_manager = proxy_manager
     static_override = os.environ.get("MUSE_CONNECT_STATIC_DIR")
     static_dir = (
         Path(static_override) if static_override else Path(__file__).with_name("static")
@@ -243,8 +267,17 @@ def create_app(
         )
 
     @app.exception_handler(MuseError)
-    async def gateway_error(_request: Request, _exc: MuseError) -> JSONResponse:
-        return JSONResponse({"detail": "Muse 请求失败，请检查网关连接后重试。"}, status_code=502)
+    async def gateway_error(_request: Request, exc: MuseError) -> JSONResponse:
+        detail = (
+            str(exc.__cause__)
+            if isinstance(exc.__cause__, ProxyRequiredError)
+            else "Muse 请求失败，请检查网关连接后重试。"
+        )
+        return JSONResponse({"detail": detail}, status_code=502)
+
+    @app.exception_handler(ProxyRequiredError)
+    async def proxy_required(_request: Request, exc: ProxyRequiredError) -> JSONResponse:
+        return JSONResponse({"detail": str(exc)}, status_code=502)
 
     @app.get("/healthz")
     async def health() -> dict[str, Any]:
@@ -295,10 +328,57 @@ def create_app(
                 "ffmpeg_available": shutil.which("ffmpeg") is not None,
             },
             "push_targets": settings.push_targets,
-            "proxy_configured": bool(settings.effective_proxy),
+            "proxy_configured": proxy_manager.is_configured,
+            "proxy": proxy_manager.summary().model_dump(mode="json"),
             "pending_approvals_count": len(approvals),
             "active_bindings_count": len(await context.store.list_bindings()),
         }
+
+    @api.get("/proxy")
+    async def get_proxy() -> dict[str, Any]:
+        return proxy_manager.to_view().model_dump(mode="json")
+
+    @api.put("/proxy")
+    async def update_proxy(request: Request) -> dict[str, Any]:
+        payload = await _read_proxy_update(request)
+        assert payload is not None
+        try:
+            view = await proxy_manager.update(context.store, payload)
+        except ProxyValidationError as exc:
+            raise HTTPException(400, str(exc)) from None
+        details = [
+            f"全局代理：{view.default_proxy_masked or '未配置'}",
+            f"仅走代理：{'开启' if view.proxy_only else '关闭'}",
+            *(
+                f"{scope}：{rule.url_masked}"
+                for scope, rule in view.services.items()
+                if rule.mode == "custom"
+            ),
+        ]
+        await context.store.record_activity(
+            kind="network",
+            title="已更新网络代理配置",
+            detail=" · ".join(details),
+            channel="web",
+        )
+        return {"ok": True, "proxy": view.model_dump(mode="json")}
+
+    @api.post("/proxy/reset")
+    async def reset_proxy() -> dict[str, Any]:
+        view = await proxy_manager.reset_to_env(context.store)
+        await context.store.record_activity(
+            kind="network", title="已恢复环境变量代理默认配置", channel="web"
+        )
+        return {"ok": True, "proxy": view.model_dump(mode="json")}
+
+    @api.post("/proxy/test")
+    async def test_proxy(request: Request) -> dict[str, Any]:
+        candidate = await _read_proxy_update(request, optional=True)
+        try:
+            result = await proxy_manager.test_connectivity(candidate)
+        except ProxyValidationError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return result.model_dump(mode="json")
 
     @api.post("/cookie")
     async def update_cookie(body: _CookieRequest) -> dict[str, Any]:
@@ -311,6 +391,8 @@ def create_app(
         except MuseAuthError:
             raise
         except MuseError as exc:
+            if isinstance(exc.__cause__, ProxyRequiredError):
+                raise HTTPException(400, str(exc.__cause__)) from None
             raise HTTPException(400, "Muse Cookie 验证失败，请检查网络连接后重试。") from exc
         if not gateway.authenticated:
             raise MuseAuthError("Muse Cookie validation failed")

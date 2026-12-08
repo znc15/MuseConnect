@@ -167,7 +167,7 @@ async def test_stt_sends_authenticated_multipart_and_proxy(tmp_path, monkeypatch
     client = stt.STTClient(_settings(tmp_path, MUSE_PROXY=proxy))
     assert client.is_configured() is True
     assert await client.transcribe(src) == "你好，Muse！"
-    factory.assert_called_once_with(proxy=proxy, timeout=60.0)
+    factory.assert_called_once_with(proxy=proxy, timeout=60.0, trust_env=False, follow_redirects=False)
 
 
 async def test_stt_accepts_plain_text_and_omits_blank_language(tmp_path, monkeypatch):
@@ -298,7 +298,7 @@ async def test_tts_ogg_conversion_or_mp3_fallback(
     monkeypatch.setattr(tts, "convert_audio", conversion)
     result = await tts.TTSClient(_settings(tmp_path)).synthesize("语音测试", tmp_path, fmt="ogg")
     edge_communicate.assert_called_once_with(
-        "语音测试", voice="zh-CN-XiaoxiaoNeural", rate="+15%", proxy=None
+        "语音测试", voice="zh-CN-XiaoxiaoNeural", rate="+15%", proxy=""
     )
 
     if has_ffmpeg:

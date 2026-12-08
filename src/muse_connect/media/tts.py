@@ -11,6 +11,7 @@ import edge_tts
 
 from muse_connect.config import Settings
 from muse_connect.media.audio import convert_audio, ffmpeg_available
+from muse_connect.proxy import ProxyManager
 
 _MAX_SPEECH_LENGTH = 1200
 _URL = re.compile(r"(?:https?://|www\.)[^\s<>()\[\]（）。，；：！？、]+", re.IGNORECASE)
@@ -37,8 +38,9 @@ def _speech_text(text: str) -> str:
 
 
 class TTSClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         self._settings = settings
+        self._proxy_manager = proxy_manager or ProxyManager(settings)
 
     async def synthesize(
         self, text: str, output_dir: Path, *, voice: str | None = None, fmt: str = "mp3"
@@ -47,13 +49,16 @@ class TTSClient:
         if not clean_text:
             raise ValueError("No speakable text remains for TTS")
 
+        proxy = self._proxy_manager.resolve("tts", target_url="https://speech.platform.bing.com")
         output_dir.mkdir(parents=True, exist_ok=True)
         mp3 = output_dir / f"tts-{uuid4().hex}.mp3"
         communicator = edge_tts.Communicate(
             clean_text,
             voice=voice or self._settings.tts_voice,
             rate=self._settings.tts_rate,
-            proxy=self._settings.effective_proxy,
+            # edge-tts uses trust_env=True. aiohttp's empty proxy skips environment
+            # discovery (unlike None) and opens the WebSocket directly.
+            proxy=proxy or "",
         )
         try:
             await communicator.save(str(mp3))

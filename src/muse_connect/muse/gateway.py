@@ -47,6 +47,7 @@ from muse_connect.muse.media import (
     extract_attachments_from_event,
     prepare_outbound_items,
 )
+from muse_connect.proxy import ProxyManager, ProxyRequiredError, ProxyValidationError
 
 _LOG = logging.getLogger(__name__)
 _COOKIE_NAME = re.compile(r"[!#$%&'*+.\^_`|~0-9a-zA-Z-]+")
@@ -55,6 +56,11 @@ _BARE_TOKEN = re.compile(r"[^=;\s]+={0,2}")
 _COOKIE_HINT = "请提供包含有效 hatch_sess 的 Muse Cookie。"
 _AUTH_EXPIRED = "Muse 登录已失效，请更新 hatch_sess。"
 _PROXY_LOCK = Lock()
+_PROXY_ENV = tuple(
+    key for scheme in ("http", "https", "wss", "all")
+    for key in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY")
+)
+_NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
 _POLL_INTERVAL = sdk_cli.POLL
 _PAGE_SIZE = 50
 _T = TypeVar("_T")
@@ -131,18 +137,18 @@ def _cookie_header(cookies: dict[str, str]) -> str:
 
 
 @contextmanager
-def _proxy_environment(proxy: str | None) -> Iterator[None]:
+def _proxy_environment(proxy: str | None, *, no_proxy: str = "") -> Iterator[None]:
     # SDK auth and WebSocket constructors both use curl's environment proxy.
-    # Scope the override to the handshake (including wake/retry), not all clients.
     with _PROXY_LOCK:
-        if not proxy:
-            yield
-            return
-        names = [f"{scheme}_proxy" for scheme in ("http", "https", "wss", "all")]
-        previous = {key: os.environ.get(key) for key in (*names, *(n.upper() for n in names))}
+        previous = {key: os.environ.get(key) for key in (*_PROXY_ENV, *_NO_PROXY_ENV)}
         try:
-            for key in previous:
-                os.environ[key] = proxy
+            for key in _PROXY_ENV:
+                if proxy:
+                    os.environ[key] = proxy
+                else:
+                    os.environ.pop(key, None)
+            for key in _NO_PROXY_ENV:
+                os.environ[key] = "" if proxy else no_proxy
             yield
         finally:
             for key, value in previous.items():
@@ -294,11 +300,13 @@ def _parse_approval(value: Any, now_ms: int) -> tuple[ApprovalRequest, dict[str,
 
 
 class MuseGateway(MuseClient):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         self.settings = settings
+        self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._lock = asyncio.Lock()
         self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
         self._gateway: sdk.Gateway | None = None
+        self._gateway_proxy: str | None = None
         self._status = GatewayStatus(
             cookie_present=bool(settings.muse_cookie.strip() or settings.cookies_file.is_file())
         )
@@ -330,16 +338,23 @@ class MuseGateway(MuseClient):
 
     def _close_sync(self) -> None:
         gw, self._gateway = self._gateway, None
+        self._gateway_proxy = None
         if gw is not None:
             gw.close()
         self._status = self._status.model_copy(update={"connected": False, "authenticated": False})
 
-    def _auth_candidate(self, path: Path) -> tuple[sdk.Gateway, str]:
+    def _resolve_proxy(self) -> str | None:
+        try:
+            return self._proxy_manager.resolve("muse", target_url="https://muse.ai/")
+        except (ProxyRequiredError, ProxyValidationError) as exc:
+            raise MuseGatewayError(str(exc)) from exc
+
+    def _auth_candidate(self, path: Path, *, proxy: str | None) -> tuple[sdk.Gateway, str]:
         try:
             cookies = _cookie_header(
                 parse_cookie_input("Cookie: " + sdk.load_cookies(os.fspath(path)))
             )
-            with _proxy_environment(self.settings.effective_proxy):
+            with _proxy_environment(proxy):
                 gw = sdk.Gateway(cookies, vm_id=os.environ.get("MUSE_VM_ID") or None)
         except MuseError:
             raise
@@ -368,7 +383,7 @@ class MuseGateway(MuseClient):
             or _text(data.get("muse_id"))
         )
 
-    def _stage_cookie(self, cookies: dict[str, str]) -> tuple[sdk.Gateway, str]:
+    def _stage_cookie(self, cookies: dict[str, str], *, proxy: str | None) -> tuple[sdk.Gateway, str]:
         dest = self.settings.cookies_file
         candidate: Path | None = None
         try:
@@ -380,7 +395,7 @@ class MuseGateway(MuseClient):
                 if os.name == "posix":
                     os.fchmod(file.fileno(), 0o600)
                 file.write(_cookie_header(cookies) + "\n")
-            gw, identity = self._auth_candidate(candidate)
+            gw, identity = self._auth_candidate(candidate, proxy=proxy)
             try:
                 os.replace(candidate, dest)
             except OSError:
@@ -395,9 +410,10 @@ class MuseGateway(MuseClient):
                 with suppress(OSError):
                     candidate.unlink(missing_ok=True)
 
-    def _activate(self, gw: sdk.Gateway, identity: str) -> GatewayStatus:
+    def _activate(self, gw: sdk.Gateway, identity: str, *, proxy: str | None) -> GatewayStatus:
         self._close_sync()
         self._gateway = gw
+        self._gateway_proxy = proxy
         self._status = GatewayStatus(
             connected=True,
             authenticated=True,
@@ -409,24 +425,31 @@ class MuseGateway(MuseClient):
         return self._status.model_copy()
 
     def _ensure_gateway(self) -> sdk.Gateway:
-        if self._gateway is None:
-            path = self.settings.cookies_file
-            try:
-                if path.is_file():
-                    gw, identity = self._auth_candidate(path)
-                elif self.settings.muse_cookie.strip():
-                    gw, identity = self._stage_cookie(parse_cookie_input(self.settings.muse_cookie))
-                else:
-                    raise MuseAuthError("请先配置 Muse Cookie（hatch_sess）。")
-            except MuseError as exc:
-                self._status = GatewayStatus(
-                    cookie_present=path.is_file() or bool(self.settings.muse_cookie.strip()),
-                    last_error=str(exc),
-                    last_checked_at=utc_now(),
+        path = self.settings.cookies_file
+        try:
+            proxy = self._resolve_proxy()
+            if self._gateway is not None and proxy == self._gateway_proxy:
+                return self._gateway
+            # A request can arrive after the policy changes but before the listener runs.
+            self._close_sync()
+            if path.is_file():
+                gw, identity = self._auth_candidate(path, proxy=proxy)
+            elif self.settings.muse_cookie.strip():
+                gw, identity = self._stage_cookie(
+                    parse_cookie_input(self.settings.muse_cookie), proxy=proxy
                 )
-                raise
-            self._activate(gw, identity)
-        return self._gateway
+            else:
+                raise MuseAuthError("请先配置 Muse Cookie（hatch_sess）。")
+        except MuseError as exc:
+            self._close_sync()
+            self._status = GatewayStatus(
+                cookie_present=path.is_file() or bool(self.settings.muse_cookie.strip()),
+                last_error=str(exc),
+                last_checked_at=utc_now(),
+            )
+            raise
+        self._activate(gw, identity, proxy=proxy)
+        return gw
 
     def _rpc_failed(self, operation: str, exc: Exception) -> MuseError:
         error = _upstream_error(operation, exc)
@@ -459,6 +482,19 @@ class MuseGateway(MuseClient):
     async def close(self) -> None:
         await self._work(self._close_sync)
 
+    async def reload_proxy(self, _config: Any = None) -> None:
+        def reconnect() -> None:
+            if (
+                self._gateway is not None
+                or self.settings.cookies_file.is_file()
+                or self.settings.muse_cookie.strip()
+            ):
+                self._close_sync()
+                with suppress(MuseError):
+                    self._ensure_gateway()
+
+        await self._work(reconnect)
+
     async def get_status(self, refresh: bool = False) -> GatewayStatus:
         if not refresh:
             return self._status.model_copy()
@@ -484,9 +520,10 @@ class MuseGateway(MuseClient):
         cookies = parse_cookie_input(raw_cookie)
 
         def update() -> GatewayStatus:
-            gw, identity = self._stage_cookie(cookies)
+            proxy = self._resolve_proxy()
+            gw, identity = self._stage_cookie(cookies, proxy=proxy)
             self._media_cache.clear()
-            return self._activate(gw, identity)
+            return self._activate(gw, identity, proxy=proxy)
 
         return await self._work(update)
 
@@ -567,8 +604,15 @@ class MuseGateway(MuseClient):
             if cached is not None and cached[0] == resources:
                 self._media_cache.move_to_end(key)
                 return [attachment.model_copy() for attachment in cached[1]]
+            def download(ref: str) -> bytes:
+                current = self._ensure_gateway()
+                with _proxy_environment(self._gateway_proxy):
+                    return current.download_file(ref)
+
             try:
-                result = await extract_attachments_from_event(gw, event, self.settings.media_dir)
+                result = await extract_attachments_from_event(
+                    gw, event, self.settings.media_dir, download=download
+                )
             except (sdk.GatewayError, sdk.AuthError) as exc:
                 raise self._rpc_failed("下载附件", exc) from None
             if len(result) == len(resources):
@@ -685,7 +729,9 @@ class MuseGateway(MuseClient):
                     events, _ = await self._rpc("读取回复", read)
             except TimeoutError:
                 break
-            except MuseGatewayError:
+            except MuseGatewayError as exc:
+                if isinstance(exc.__cause__, ProxyRequiredError):
+                    raise
                 await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, deadline - loop.time())))
                 continue
 

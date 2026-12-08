@@ -27,6 +27,13 @@ from muse_connect.models import (
     VoiceMode,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError, MuseGatewayError
+from muse_connect.proxy import (
+    ALL_PROXY_SCOPES,
+    ProxyManager,
+    ProxyRequiredError,
+    ProxyValidationError,
+    mask_proxy_url,
+)
 from muse_connect.store import StateStore
 
 if TYPE_CHECKING:
@@ -34,7 +41,7 @@ if TYPE_CHECKING:
     from muse_connect.media.tts import TTSClient
 
 _PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open"}
-_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve"}
+_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy"}
 _AUDIO_KINDS = {AttachmentKind.VOICE, AttachmentKind.AUDIO}
 _DECISIONS = dict.fromkeys(("yes", "y", "同意", "approve"), "approve") | dict.fromkeys(
     ("no", "n", "拒绝", "deny"), "deny"
@@ -59,6 +66,7 @@ class MessageRouter:
         *,
         stt: STTClient | None = None,
         tts: TTSClient | None = None,
+        proxy_manager: ProxyManager | None = None,
     ) -> None:
         self.settings = settings
         self.muse = muse
@@ -66,6 +74,7 @@ class MessageRouter:
         self.channels = channels
         self.stt = stt
         self.tts = tts
+        self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._main_chat_lock = asyncio.Lock()
         self._main_requests = 0
         self._conversation_locks: dict[str, asyncio.Lock] = {}
@@ -126,6 +135,13 @@ class MessageRouter:
             if command == "/approve":
                 await self._say(adapter, message, await self._approve(argument, message.channel))
                 return
+            if command == "/proxy":
+                response = await self._proxy_command(argument, message.channel)
+                await self._say(adapter, message, response)
+                return
+            if command == "/status":
+                await self._say(adapter, message, await self._status_reply())
+                return
             lock = self._conversation_locks.setdefault(key, asyncio.Lock())
             async with lock:
                 binding = await self.store.get_binding(key)
@@ -159,7 +175,12 @@ class MessageRouter:
         except MuseAuthError as exc:
             await self.handle_auth_error(str(exc))
             await self._say(adapter, message, _AUTH_ALERT)
-        except MuseError:
+        except (MuseError, ProxyRequiredError) as exc:
+            proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
+            if isinstance(proxy_error, ProxyRequiredError):
+                await self._record_proxy_block(proxy_error, message.channel)
+                await self._say(adapter, message, str(proxy_error))
+                return
             await self.store.record_activity(
                 level="error",
                 kind="message",
@@ -209,6 +230,7 @@ class MessageRouter:
                 lines = ["/help 帮助 · /new [标题] 新建会话 · /voice [auto|on|off] 语音模式"]
                 if is_admin:
                     lines.append("/status 服务状态 · /approve <ID> <yes|no|选项ID> 处理审批")
+                    lines.append("/proxy 查看代理 · /proxy only on|off 切换仅走代理")
                     if message.scope == ChatScope.PRIVATE:
                         lines.append(
                             "/main 主对话 · /chats 会话列表 · /thread 或 /open <序号|ID> 切换会话"
@@ -220,20 +242,6 @@ class MessageRouter:
                     )
                 )
                 response = "\n".join(lines)
-            case "/status":
-                gateway = await self.muse.get_status()
-                online = "、".join(
-                    status.channel.value
-                    for status in self.channels.statuses()
-                    if status.enabled and status.connected
-                )
-                response = (
-                    f"Muse 网关：{'已连接' if gateway.connected else '未连接'}，"
-                    f"{'已验证' if gateway.authenticated else '待验证'}\n"
-                    f"VM ID：{gateway.vm_id or '—'}\n在线频道：{online or '无'}\n"
-                    f"STT：{'已配置' if self.stt is not None and self.stt.is_configured() else '未配置'}"
-                    f" · TTS：{self.settings.tts_voice if self.tts is not None else '未配置'}"
-                )
             case "/main":
                 await self._bind(binding, MuseSession(is_main=True))
                 response = "已切换到主对话（Main Chat）。"
@@ -266,6 +274,72 @@ class MessageRouter:
             case _:
                 response = "未知命令。发送 /help 查看可用命令。"
         await self._say(adapter, message, response)
+
+    async def _status_reply(self) -> str:
+        gateway = await self.muse.get_status()
+        proxy = self._proxy_manager.summary()
+        mode = "仅走代理" if proxy.proxy_only else ("已启用" if proxy.enabled else "直连")
+        online = "、".join(
+            status.channel.value
+            for status in self.channels.statuses()
+            if status.enabled and status.connected
+        )
+        return (
+            f"Muse 网关：{'已连接' if gateway.connected else '未连接'}，"
+            f"{'已验证' if gateway.authenticated else '待验证'}\n"
+            f"VM ID：{gateway.vm_id or '—'}\n在线频道：{online or '无'}\n"
+            f"STT：{'已配置' if self.stt is not None and self.stt.is_configured() else '未配置'}"
+            f" · TTS：{self.settings.tts_voice if self.tts is not None else '未配置'}\n"
+            f"代理：{mode}"
+        )
+
+    async def _proxy_command(self, argument: str, channel: ChannelType) -> str:
+        parts = argument.lower().split()
+        if parts:
+            if parts not in (["only", "on"], ["only", "off"]):
+                return "用法：/proxy 或 /proxy only on|off"
+            try:
+                view = await self._proxy_manager.set_proxy_only(self.store, parts[1] == "on")
+            except ProxyValidationError as exc:
+                return str(exc)
+            await self.store.record_activity(
+                kind="network",
+                title="已切换仅走代理模式",
+                detail=f"仅走代理：{'开启' if view.proxy_only else '关闭'}",
+                channel=channel.value,
+            )
+
+        summary = self._proxy_manager.summary()
+        lines = [
+            f"代理：{'启用' if summary.enabled else '关闭'}",
+            f"仅走代理：{'开启' if summary.proxy_only else '关闭'}",
+            f"全局代理：{summary.default_proxy_masked or '未配置'}",
+            f"来源：{'运行时' if summary.source == 'runtime' else '环境变量'}",
+        ]
+        targets = {
+            "muse": "https://muse.ai/",
+            "telegram": "https://api.telegram.org/",
+            "stt": self.settings.stt_api_base_url.strip(),
+            "tts": "https://speech.platform.bing.com",
+        }
+        for scope in ALL_PROXY_SCOPES:
+            try:
+                proxy = self._proxy_manager.resolve(scope, target_url=targets.get(scope))
+            except (ProxyRequiredError, ProxyValidationError):
+                route = "已拦截"
+            else:
+                route = f"代理 {mask_proxy_url(proxy)}" if proxy else "直连"
+            lines.append(f"{scope}：{route}")
+        return "\n".join(lines)
+
+    async def _record_proxy_block(self, error: ProxyRequiredError, channel: ChannelType) -> None:
+        await self.store.record_activity(
+            level="warn",
+            kind="network",
+            title="已拦截直连请求",
+            detail=str(error),
+            channel=channel.value,
+        )
 
     async def _open_session(self, binding: SessionBinding, argument: str) -> str:
         if not argument:
@@ -335,6 +409,8 @@ class MessageRouter:
                 transcript = "\n".join(part.strip() for part in transcripts if part.strip())
                 if not transcript:
                     raise ValueError("No audio transcript")
+            except ProxyRequiredError:
+                raise
             except Exception:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音转写失败", channel=message.channel.value
@@ -365,13 +441,14 @@ class MessageRouter:
             reply = await self._send_to_muse(
                 text, binding.muse_session_id, attachments or None, message.channel, on_progress
             )
-        except (MuseError, asyncio.CancelledError):
+        except (MuseError, ProxyRequiredError, asyncio.CancelledError):
             if progress_id:
                 with suppress(Exception):
                     await adapter.delete_message(message.chat_id, progress_id)
             raise
 
         outbound = list(reply.attachments)
+        reply_text = reply.text
         if (
             self.tts is not None
             and reply.text.strip()
@@ -391,11 +468,13 @@ class MessageRouter:
                         mime_type="audio/ogg" if path.suffix.lower() == ".ogg" else "audio/mpeg",
                     )
                 )
+            except ProxyRequiredError as exc:
+                await self._record_proxy_block(exc, message.channel)
+                reply_text = f"{reply.text}\n\n语音合成：{exc}"
             except Exception:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音合成失败", channel=message.channel.value
                 )
-        reply_text = reply.text
         if not reply_text.strip() and not outbound:
             reply_text = (
                 "Muse 回复超时，请稍后查看会话。" if reply.timed_out else "Muse 暂未返回内容。"
@@ -420,15 +499,21 @@ class MessageRouter:
         attachments: list[Attachment] | None = None,
         progress_id: str | None = None,
     ) -> None:
-        await self._deliver(
-            adapter,
-            message.chat_id,
-            text,
-            attachments,
-            scope=message.scope,
-            reply_to=message.message_id or None,
-            progress_id=progress_id,
-        )
+        try:
+            await self._deliver(
+                adapter,
+                message.chat_id,
+                text,
+                attachments,
+                scope=message.scope,
+                reply_to=message.message_id or None,
+                progress_id=progress_id,
+            )
+        except Exception as exc:
+            proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
+            if not isinstance(proxy_error, ProxyRequiredError):
+                raise
+            await self._record_proxy_block(proxy_error, message.channel)
 
     async def _deliver(
         self,

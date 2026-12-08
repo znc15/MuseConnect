@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Activity, AudioLines, CircleAlert, KeyRound, MessageSquare, RadioTower, ShieldCheck, Waypoints } from "lucide-react";
+import { Activity, AudioLines, CircleAlert, Globe, KeyRound, MessageSquare, RadioTower, ShieldCheck, Waypoints } from "lucide-react";
 import { AgentActivity, type AgentActivityItem } from "@/components/agents/agent-activity";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { Busy, EmptyState, PageHeading, Trouble } from "@/components/console/primitives";
@@ -20,6 +20,7 @@ const kinds = {
   system: { label: "系统", icon: Activity },
   media: { label: "媒体", icon: AudioLines },
   channel: { label: "渠道", icon: Waypoints },
+  network: { label: "网络", icon: Globe },
 } as const;
 const levels: Record<ActivityEvent["level"], string> = { info: "信息", warn: "警告", error: "错误", success: "成功" };
 

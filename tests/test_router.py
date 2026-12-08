@@ -27,6 +27,7 @@ from muse_connect.models import (
     VoiceMode,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError, ProgressCallback
+from muse_connect.proxy import ProxyManager
 from muse_connect.store import StateStore
 
 
@@ -35,9 +36,16 @@ def isolated_settings(path: Path, **overrides: Any) -> Settings:
         "MUSE_CONNECT_DATA_DIR": path,
         "MUSE_CONNECT_MOCK": True,
         "MUSE_COOKIE": "",
+        "PROXY_ENABLED": None,
+        "PROXY_ONLY": False,
         "HTTP_PROXY": "",
         "HTTPS_PROXY": "",
         "MUSE_PROXY": "",
+        "TELEGRAM_PROXY": "",
+        "STT_PROXY": "",
+        "TTS_PROXY": "",
+        "ONEBOT_MEDIA_PROXY": "",
+        "NO_PROXY": "localhost,127.0.0.1,::1,host.docker.internal",
         "ADMIN_TOKEN": "",
         "ONEBOT_ENABLED": False,
         "TELEGRAM_ENABLED": False,
@@ -240,8 +248,9 @@ class FakeChannel(ChannelAdapter):
 
 
 class FakeSTT:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         self.settings = settings
+        self.proxy_manager = proxy_manager
         self.calls: list[Path] = []
         self.fail = False
         self.configured = True
@@ -257,8 +266,9 @@ class FakeSTT:
 
 
 class FakeTTS:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         self.settings = settings
+        self.proxy_manager = proxy_manager
         self.calls: list[tuple[str, Path, str]] = []
         self.fail = False
 

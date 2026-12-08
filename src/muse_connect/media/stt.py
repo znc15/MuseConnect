@@ -11,6 +11,7 @@ import httpx
 
 from muse_connect.config import Settings
 from muse_connect.media.audio import convert_audio, ffmpeg_available
+from muse_connect.proxy import ProxyManager
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +19,9 @@ _QQ_VOICE_EXTENSIONS = {".amr", ".silk", ".slk"}
 
 
 class STTClient:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         self._settings = settings
+        self._proxy_manager = proxy_manager or ProxyManager(settings)
 
     def is_configured(self) -> bool:
         return bool(self._settings.stt_api_base_url.strip() and self._settings.stt_api_key.strip())
@@ -50,7 +52,8 @@ class STTClient:
             data["language"] = settings.stt_language.strip()
         mime_type = mimetypes.guess_type(audio_path.name)[0] or "application/octet-stream"
 
-        async with httpx.AsyncClient(proxy=settings.effective_proxy, timeout=60.0) as client:
+        kwargs = self._proxy_manager.httpx_client_kwargs("stt", target_url=endpoint, timeout=60.0)
+        async with httpx.AsyncClient(**kwargs) as client:
             with audio_path.open("rb") as audio:
                 response = await client.post(
                     endpoint,
