@@ -12,6 +12,7 @@ import { ApiError, createApi, errorText, health, TOKEN_KEY, verify } from "@/lib
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
 import { OverviewPage } from "@/pages/overview";
 
+const AcpPage = lazy(() => import("@/pages/acp").then(({ AcpPage }) => ({ default: AcpPage })));
 const ActivityPage = lazy(() => import("@/pages/activity").then(({ ActivityPage }) => ({ default: ActivityPage })));
 const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
 const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ default: ChatPage })));
@@ -99,6 +100,7 @@ function Console({
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
         {page === "info" && <InfoPage api={api} go={go} />}
+        {page === "acp" && <AcpPage api={api} notify={notify} />}
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}

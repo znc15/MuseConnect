@@ -1,8 +1,8 @@
 import type {
-  ActivityEvent, ApprovalRequest, GatewayStatus, Health, InfoOverview, MuseActivityInfo,
+  AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, GatewayStatus, Health, InfoOverview, MuseActivityInfo,
   MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage, MuseReply,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
-  SessionId, Status,
+  SessionId, Status, TelegramSyncCommandsResponse,
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
@@ -72,6 +72,12 @@ export function createApi(token: string) {
 
   return {
     status: (signal?: AbortSignal) => get<Status>("/api/status", signal),
+    getAcpStatus: (signal?: AbortSignal) => get<AcpStatusResponse>("/api/acp/status", signal),
+    deleteAcpSession: (sessionId: string) => request<{ ok: boolean; session_id: string }>(
+      `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),
+    cleanupAcpThreads: (all?: boolean) => post<AcpCleanupResponse>("/api/acp/cleanup", { all: Boolean(all) }),
+    syncTelegramCommands: () => request<TelegramSyncCommandsResponse>(
+      "/api/channels/telegram/sync-commands", token, { method: "POST" }),
     updateCookie: (cookie: string) => post<{ ok: boolean; gateway: GatewayStatus }>("/api/cookie", { cookie }),
     proxy: (signal?: AbortSignal) => get<ProxyConfigView>("/api/proxy", signal),
     updateProxy: (body: ProxyUpdateRequest) => put<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy", body),

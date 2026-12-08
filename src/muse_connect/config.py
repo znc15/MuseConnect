@@ -82,6 +82,22 @@ class Settings(BaseSettings):
     telegram_admin_users: str = Field(default="", alias="TELEGRAM_ADMIN_USERS")
     telegram_allowed_users: str = Field(default="", alias="TELEGRAM_ALLOWED_USERS")
     telegram_allowed_groups: str = Field(default="", alias="TELEGRAM_ALLOWED_GROUPS")
+    telegram_sync_commands: bool = Field(default=True, alias="TELEGRAM_SYNC_COMMANDS")
+    telegram_reactions_enabled: bool = Field(default=True, alias="TELEGRAM_REACTIONS_ENABLED")
+    telegram_reaction_approvals: bool = Field(default=True, alias="TELEGRAM_REACTION_APPROVALS")
+    telegram_parse_mode: str = Field(default="HTML", alias="TELEGRAM_PARSE_MODE")
+
+    # ACP v1 (Agent Client Protocol) & Remote Bridge
+    acp_enabled: bool = Field(default=True, alias="ACP_ENABLED")
+    acp_default_mode: str = Field(default="local_coding", alias="ACP_DEFAULT_MODE")
+    acp_approval_mode: str = Field(default="ask", alias="ACP_APPROVAL_MODE")
+    acp_allow_outside_cwd: bool = Field(default=False, alias="ACP_ALLOW_OUTSIDE_CWD")
+    acp_project_instructions: bool = Field(default=True, alias="ACP_PROJECT_INSTRUCTIONS")
+    acp_persist_sessions: bool = Field(default=True, alias="ACP_PERSIST_SESSIONS")
+    acp_compact_threshold_chars: int = Field(default=240000, alias="ACP_COMPACT_THRESHOLD_CHARS")
+    acp_warm_pool_size: int = Field(default=1, alias="ACP_WARM_POOL_SIZE")
+    acp_remote_url: str = Field(default="", alias="ACP_REMOTE_URL")
+    acp_remote_token: str = Field(default="", alias="ACP_REMOTE_TOKEN")
 
     # Speech-to-Text (OpenAI compatible)
     stt_api_base_url: str = Field(default="", alias="STT_API_BASE_URL")

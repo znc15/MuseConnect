@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from muse_connect.models import (
     ApprovalRequest,
@@ -12,9 +13,11 @@ from muse_connect.models import (
     ChatScope,
     InboundMessage,
     OutboundMessage,
+    ReactionEvent,
 )
 
 InboundHandler = Callable[[InboundMessage], Awaitable[None]]
+ReactionHandler = Callable[[ReactionEvent], Awaitable[None]]
 
 
 class ChannelAdapter(ABC):
@@ -24,13 +27,21 @@ class ChannelAdapter(ABC):
 
     def __init__(self) -> None:
         self._handler: InboundHandler | None = None
+        self._reaction_handler: ReactionHandler | None = None
 
     def set_inbound_handler(self, handler: InboundHandler) -> None:
         self._handler = handler
 
+    def set_reaction_handler(self, handler: ReactionHandler) -> None:
+        self._reaction_handler = handler
+
     async def emit_inbound(self, message: InboundMessage) -> None:
         if self._handler is not None:
             await self._handler(message)
+
+    async def emit_reaction(self, reaction: ReactionEvent) -> None:
+        if self._reaction_handler is not None:
+            await self._reaction_handler(reaction)
 
     @abstractmethod
     async def start(self) -> None:
@@ -44,9 +55,42 @@ class ChannelAdapter(ABC):
     async def send(self, message: OutboundMessage) -> str | None:
         """Send text and/or attachments to the target chat. Returns sent message ID if available."""
 
-    async def send_typing(self, chat_id: str, scope: ChatScope = ChatScope.PRIVATE) -> None:
+    async def send_typing(
+        self,
+        chat_id: str,
+        scope: ChatScope = ChatScope.PRIVATE,
+        *,
+        thread_id: str | None = None,
+    ) -> None:
         """Optional typing indicator (no-op if channel does not support it)."""
         return None
+
+    async def send_chat_action(
+        self,
+        chat_id: str,
+        action: str = "typing",
+        *,
+        scope: ChatScope = ChatScope.PRIVATE,
+        thread_id: str | None = None,
+    ) -> None:
+        """Optional rich chat action (typing / upload_photo / upload_voice / upload_document)."""
+        if action == "typing":
+            await self.send_typing(chat_id, scope, thread_id=thread_id)
+
+    async def set_reaction(
+        self,
+        chat_id: str,
+        message_id: str,
+        emoji: str | None,
+        *,
+        scope: ChatScope = ChatScope.PRIVATE,
+    ) -> bool:
+        """Optional message emoji reaction (no-op if channel does not support reactions)."""
+        return False
+
+    async def sync_commands(self) -> dict[str, Any]:
+        """Optional slash-command menu sync with the platform (e.g. Telegram setMyCommands)."""
+        return {"ok": True, "synced": False, "detail": "Not supported"}
 
     async def send_progress(
         self,
@@ -55,6 +99,7 @@ class ChannelAdapter(ABC):
         *,
         scope: ChatScope = ChatScope.PRIVATE,
         reply_to_message_id: str | None = None,
+        thread_id: str | None = None,
     ) -> str | None:
         """Optional placeholder/progress message that can later be edited."""
         return None
@@ -66,8 +111,9 @@ class ChannelAdapter(ABC):
         text: str,
         *,
         scope: ChatScope = ChatScope.PRIVATE,
+        buttons: list[list[dict[str, str]]] | None = None,
     ) -> bool:
-        """Optional in-place edit of a progress message. Returns True if edited."""
+        """Optional in-place edit of a progress or interactive message. Returns True if edited."""
         return False
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
@@ -80,6 +126,7 @@ class ChannelAdapter(ABC):
         approval: ApprovalRequest,
         *,
         scope: ChatScope = ChatScope.PRIVATE,
+        thread_id: str | None = None,
     ) -> str | None:
         """Send a human approval prompt card/message to the user."""
         choices_text = " / ".join(f"`{c.id}` ({c.label})" for c in approval.choices) or "yes / no"
@@ -91,7 +138,13 @@ class ChannelAdapter(ABC):
             f"可回复：/approve {approval.approval_id} yes 或 no（选项：{choices_text}）"
         )
         return await self.send(
-            OutboundMessage(channel=self.channel_type, chat_id=chat_id, scope=scope, text=body)
+            OutboundMessage(
+                channel=self.channel_type,
+                chat_id=chat_id,
+                scope=scope,
+                thread_id=thread_id,
+                text=body,
+            )
         )
 
     @abstractmethod

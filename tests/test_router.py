@@ -216,7 +216,9 @@ class FakeChannel(ChannelAdapter):
         self.sent.append(message)
         return "outbound"
 
-    async def send_typing(self, chat_id: str, scope: ChatScope = ChatScope.PRIVATE) -> None:
+    async def send_typing(
+        self, chat_id: str, scope: ChatScope = ChatScope.PRIVATE, *, thread_id: str | None = None
+    ) -> None:
         self.typing.append((chat_id, scope))
 
     async def send_progress(
@@ -226,6 +228,7 @@ class FakeChannel(ChannelAdapter):
         *,
         scope: ChatScope = ChatScope.PRIVATE,
         reply_to_message_id: str | None = None,
+        thread_id: str | None = None,
     ) -> str:
         self.progress.append((chat_id, text, scope, reply_to_message_id))
         return "progress"
@@ -241,7 +244,12 @@ class FakeChannel(ChannelAdapter):
         return True
 
     async def send_approval(
-        self, chat_id: str, approval: ApprovalRequest, *, scope: ChatScope = ChatScope.PRIVATE
+        self,
+        chat_id: str,
+        approval: ApprovalRequest,
+        *,
+        scope: ChatScope = ChatScope.PRIVATE,
+        thread_id: str | None = None,
     ) -> str:
         self.prompts.append((chat_id, approval.approval_id, scope))
         return "approval"

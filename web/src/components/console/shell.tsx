@@ -1,7 +1,7 @@
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import {
   Activity, ChevronRight, Compass, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
-  Monitor, Moon, Network, ShieldCheck, Sun,
+  Monitor, Moon, Network, ShieldCheck, SquareTerminal, Sun,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/motion/button/base";
@@ -14,6 +14,7 @@ const pages = [
   { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
   { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
   { id: "info", path: "/info", title: "信息查询", icon: Compass },
+  { id: "acp", path: "/acp", title: "ACP 接入", icon: SquareTerminal },
   { id: "cookie", path: "/cookie", title: "Cookie 凭证", icon: KeyRound },
   { id: "proxy", path: "/proxy", title: "网络代理", icon: Network },
   { id: "approvals", path: "/approvals", title: "人工审批", icon: ShieldCheck },

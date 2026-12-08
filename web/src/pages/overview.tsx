@@ -78,7 +78,7 @@ function readableDetail(detail: string) {
     .replace(/^forward ws connected to\b/i, "已连接到");
 }
 
-function ChannelCard({ channel, status }: { channel: "qq" | "telegram"; status?: ChannelStatus }) {
+function ChannelCard({ channel, status, action }: { channel: "qq" | "telegram"; status?: ChannelStatus; action?: ReactNode }) {
   const Icon = channel === "qq" ? MessagesSquare : Send;
   return (
     <section className="channel-panel panel">
@@ -90,7 +90,39 @@ function ChannelCard({ channel, status }: { channel: "qq" | "telegram"; status?:
         </Badge>
       </div>
       {status?.detail && readableDetail(status.detail) && <p className="channel-detail">{readableDetail(status.detail)}</p>}
+      {action && <div className="channel-actions">{action}</div>}
     </section>
+  );
+}
+
+function TelegramCommandSync({ status, api, notify }: { status?: ChannelStatus; api: ConsoleApi; notify: Notify }) {
+  const [syncing, setSyncing] = useState(false);
+  const disabled = syncing || !status?.enabled || !status.connected;
+
+  async function sync() {
+    if (disabled) return;
+    setSyncing(true);
+    try {
+      const result = await api.syncTelegramCommands();
+      const synced = result.ok && result.synced;
+      const scopes = result.scopes?.length ? "同步范围：" + result.scopes.join("、") : "";
+      notify({
+        title: synced ? "已同步 Telegram 命令" : "同步命令失败",
+        description: [result.detail || (synced ? "" : "请稍后重试。"), scopes].filter(Boolean).join(" · "),
+        status: synced ? "success" : "error",
+      });
+    } catch (error) {
+      notify({ title: "同步命令失败", description: errorText(error), status: "error" });
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  return (
+    <Button variant="outline" size="sm" className="action-button"
+      disabled={disabled} aria-busy={syncing} onClick={() => void sync()}>
+      <RefreshCw size={15} className={syncing ? "motion-safe:animate-spin" : ""} aria-hidden="true" />同步命令
+    </Button>
   );
 }
 
@@ -185,7 +217,8 @@ export function OverviewPage({ status, api, notify, go }: {
           <Gateway gateway={data.gateway} qq={!!qq?.enabled && qq.connected} telegram={!!telegram?.enabled && telegram.connected} />
           <div className="channel-stack" aria-label="消息渠道">
             <ChannelCard channel="qq" status={qq} />
-            <ChannelCard channel="telegram" status={telegram} />
+            <ChannelCard channel="telegram" status={telegram}
+              action={<TelegramCommandSync status={telegram} api={api} notify={notify} />} />
           </div>
         </div>
         <Capabilities status={data} go={go} />

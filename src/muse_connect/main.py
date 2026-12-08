@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import json
 import logging
 import shutil
 import sys
@@ -118,6 +119,8 @@ def build_runtime(settings: Settings) -> FastAPI:
     )
     for adapter in channels.all():
         adapter.set_inbound_handler(router.handle_inbound)
+        if hasattr(router, "handle_reaction"):
+            adapter.set_reaction_handler(router.handle_reaction)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -303,6 +306,18 @@ def cli() -> int:
     login.add_argument("cookie", nargs="?", help="省略以在终端中隐式输入 Cookie")
     subcommands.add_parser("status", help="检查 Muse 网关与 Cookie 状态")
     subcommands.add_parser("doctor", help="检查运行环境和配置")
+    acp_stdio = subcommands.add_parser("acp", help="通过 stdio 启动 ACP v1 智能体")
+    acp_stdio.add_argument("--token", help="覆盖 ACP_REMOTE_TOKEN（远程桥接的 ADMIN_TOKEN）")
+    codeg = subcommands.add_parser("print-codeg-config", help="生成 Codeg 自定义智能体配置")
+    zed = subcommands.add_parser("print-zed-config", help="生成 Zed agent_servers 配置")
+    for command in (acp_stdio, codeg, zed):
+        command.add_argument("--mock", action="store_true", help="使用本地模拟 Muse 网关")
+        command.add_argument("--remote", metavar="URL", help="连接 MuseConnect HTTP(S) 桥接")
+        command.add_argument("--mode", choices=("local_coding", "cloud_muse"))
+        command.add_argument("--approval", choices=("ask", "read_only", "auto"))
+    cleanup = subcommands.add_parser("acp-cleanup", help="清理已登记的 ACP 侧边线程")
+    cleanup.add_argument("--dry-run", action="store_true", help="只统计，保留线程")
+    cleanup.add_argument("--all", action="store_true", help="包括已保存会话关联的 ACP 线程")
     args = parser.parse_args()
     settings = Settings()
 
@@ -330,6 +345,46 @@ def cli() -> int:
         return 0
     if args.command == "doctor":
         return _doctor(settings)
+    if args.command in {"acp", "print-codeg-config", "print-zed-config", "acp-cleanup"}:
+        from muse_connect.acp.server import (
+            build_codeg_config,
+            build_zed_config,
+            cleanup_acp_threads,
+            run_acp_stdio,
+        )
+
+        try:
+            if args.command == "acp":
+                return asyncio.run(run_acp_stdio(
+                    settings,
+                    remote_url=args.remote if args.remote is not None else settings.acp_remote_url,
+                    remote_token=args.token if args.token is not None else settings.acp_remote_token,
+                    mock=args.mock, mode=args.mode, approval=args.approval,
+                ))
+            if args.command == "acp-cleanup":
+                count = asyncio.run(cleanup_acp_threads(
+                    settings, dry_run=args.dry_run, all_threads=args.all,
+                ))
+                label = "符合清理条件的 ACP 线程" if args.dry_run else "已清理 ACP 线程"
+                print(f"{label}：{count}")
+                return 0
+            build_config = build_codeg_config if args.command == "print-codeg-config" else build_zed_config
+            print(json.dumps(
+                build_config(
+                    remote_url=args.remote, mock=args.mock, mode=args.mode or settings.acp_default_mode,
+                    approval=args.approval or settings.acp_approval_mode,
+                ),
+                ensure_ascii=True, indent=2,
+            ))
+            return 0
+        except (ValueError, ProxyRequiredError, ProxyValidationError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except (OSError, SQLiteError, MuseError):
+            print("ACP 操作失败，请检查数据目录、Muse 认证与代理配置。", file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     try:
         if args.command == "login":
             cookie = (

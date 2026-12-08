@@ -27,6 +27,41 @@ export interface ChannelStatus {
   extra: Record<string, unknown>;
 }
 
+export interface TelegramSyncCommandsResponse {
+  ok: boolean;
+  synced: boolean;
+  detail: string;
+  scopes?: string[];
+}
+
+export interface AcpRemoteThread {
+  session_id: string;
+  title: string;
+  created_at: string;
+  last_used_at: string;
+  turn_count: number;
+}
+
+export interface AcpStatusResponse {
+  enabled: boolean;
+  default_mode: string;
+  approval_mode: string;
+  allow_outside_cwd: boolean;
+  persist_sessions: boolean;
+  warm_pool_size: number;
+  compact_threshold_chars: number;
+  gateway_authenticated: boolean;
+  mock_mode: boolean;
+  active_remote_threads: AcpRemoteThread[];
+  local_cli_command: string;
+  remote_bridge_endpoint: string;
+}
+
+export interface AcpCleanupResponse {
+  ok: boolean;
+  removed: number;
+}
+
 export type ProxyScope = "muse" | "telegram" | "stt" | "tts" | "onebot_media";
 export type ProxyRouteMode = "default" | "direct" | "custom";
 

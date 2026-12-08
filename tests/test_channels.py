@@ -42,6 +42,7 @@ def _settings(tmp_path: Path, **values) -> Settings:
             "ONEBOT_ACCESS_TOKEN": "",
             "TELEGRAM_ENABLED": True,
             "TELEGRAM_BOT_TOKEN": "12345:unit-test-token",
+            "TELEGRAM_SYNC_COMMANDS": False,
             **values,
         },
     )
@@ -637,9 +638,10 @@ async def test_telegram_polls_with_proxy_and_normalizes_messages_and_attachments
         messages = {
             m.message_id: m for m in [await asyncio.wait_for(received.get(), 2) for _ in updates]
         }
+        allowed_updates = ["message", "callback_query", "message_reaction"]
         assert polls == [
-            {"offset": 0, "timeout": 30, "allowed_updates": ["message", "callback_query"]},
-            {"offset": 16, "timeout": 30, "allowed_updates": ["message", "callback_query"]},
+            {"offset": offset, "timeout": 30, "allowed_updates": allowed_updates}
+            for offset in (0, 16)
         ]
         direct = messages["110"]
         assert (direct.chat_id, direct.user_id, direct.user_name) == ("42", "42", "Sky Blue")
@@ -759,20 +761,22 @@ async def test_telegram_typing_progress_edit_delete_and_approval_keyboard(tmp_pa
             {
                 "chat_id": -21,
                 "text": "Working",
+                "parse_mode": "HTML",
                 "reply_parameters": {
                     "message_id": 8,
                     "allow_sending_without_reply": True,
                 },
             },
         ),
-        ("editMessageText", {"chat_id": -21, "message_id": 61, "text": "Almost ready"}),
+        ("editMessageText", {"chat_id": -21, "message_id": 61, "text": "Almost ready", "parse_mode": "HTML"}),
         ("deleteMessage", {"chat_id": -21, "message_id": 61}),
     ]
     assert calls[4] == (
         "sendMessage",
         {
             "chat_id": 42,
-            "text": "Send the email?\n\nDraft is ready.",
+            "text": "<b>Send the email?</b>\n\nDraft is ready.",
+            "parse_mode": "HTML",
             "reply_markup": {
                 "inline_keyboard": [
                     [
@@ -893,6 +897,7 @@ async def test_telegram_sends_native_ogg_mp3_fallback_photo_and_document(tmp_pat
         )
     )
     assert message_id == "1"
+    calls = [call for call in calls if call[0] != "sendChatAction"]
     assert [method for method, _, _ in calls] == [
         "sendMessage",
         "sendPhoto",

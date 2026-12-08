@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -24,10 +25,14 @@ from pydantic import BaseModel, ValidationError
 from starlette.datastructures import UploadFile
 
 from muse_connect import __version__
+from muse_connect.acp.context import THREAD_IDLE_AGE, AcpThreadRegistry, SessionMode
+from muse_connect.acp.transport import create_muse_thread, delete_muse_thread, send_muse_prompt
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
 from muse_connect.models import (
+    AcpBridgeStatus,
+    AcpRemoteThread,
     Attachment,
     AttachmentKind,
     ChannelStatus,
@@ -56,6 +61,7 @@ if TYPE_CHECKING:
     from muse_connect.muse.watcher import MuseWatcher
 
 _HEARTBEAT_SECONDS = 15.0
+_LOG = logging.getLogger(__name__)
 _UPLOAD_KINDS = {
     "image": AttachmentKind.IMAGE,
     "audio": AttachmentKind.AUDIO,
@@ -76,6 +82,7 @@ class AppContext:
     onebot_adapter: OneBotV11Adapter | None = None
     proxy_manager: ProxyManager | None = None
     started_at: datetime = field(default_factory=utc_now)
+    acp_threads: dict[str, AcpRemoteThread] = field(default_factory=dict)
 
 
 class _TokenRequest(BaseModel):
@@ -88,6 +95,15 @@ class _CookieRequest(BaseModel):
 
 class _CreateChatRequest(BaseModel):
     title: str
+
+
+class _AcpPromptRequest(BaseModel):
+    text: str
+    mode: SessionMode = "local_coding"
+
+
+class _AcpCleanupRequest(BaseModel):
+    all: bool = False
 
 
 class _SendRequest(BaseModel):
@@ -143,6 +159,15 @@ def _reply_json(reply: MuseReply, media_dir: Path) -> dict[str, Any]:
     data["messages"] = [_message_json(message, media_dir) for message in reply.messages]
     data["attachments"] = [_attachment_json(a, media_dir) for a in reply.attachments]
     return data
+
+
+def _acp_gateway_error(exc: MuseError | ProxyRequiredError | ProxyValidationError) -> HTTPException:
+    if isinstance(exc, MuseAuthError):
+        return HTTPException(503, "Muse Cookie 已失效或未配置，请在控制台更新。")
+    error = exc.__cause__ if isinstance(exc, MuseError) else exc
+    if isinstance(error, (ProxyRequiredError, ProxyValidationError)):
+        return HTTPException(502, str(error))
+    return HTTPException(502, "Muse 请求失败，请检查网关连接后重试。")
 
 
 def _save_uploads(files: list[UploadFile], directory: Path) -> list[Attachment]:
@@ -264,6 +289,13 @@ def create_app(
         verify_admin_request(request, settings, allow_query_token=True)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
+    # The mock gateway starts with fresh chats each run. Keep its ownership
+    # ledger in memory; real bridge IDs must survive a container restart.
+    bridge_registry = (
+        None if settings.muse_connect_mock else AcpThreadRegistry(settings.data_dir, "web-bridge")
+    )
+    acp_owned: set[str] = set()
+    acp_busy: set[str] = set()
 
     @app.exception_handler(MuseAuthError)
     async def auth_error(_request: Request, _exc: MuseAuthError) -> JSONResponse:
@@ -348,6 +380,130 @@ def create_app(
             "pending_approvals_count": len(approvals),
             "active_bindings_count": len(await context.store.list_bindings()),
         }
+
+    def require_acp() -> None:
+        if not settings.acp_enabled:
+            raise HTTPException(400, "ACP 桥接未启用。")
+
+    def refresh_acp_threads() -> None:
+        if bridge_registry is not None:
+            for thread in bridge_registry.list():
+                context.acp_threads.setdefault(thread.session_id, thread)
+                acp_owned.add(thread.session_id)
+
+    async def remove_acp_thread(session_id: str) -> bool:
+        if session_id not in context.acp_threads or session_id in acp_busy:
+            return False
+        acp_busy.add(session_id)
+        try:
+            if session_id in acp_owned:
+                try:
+                    await delete_muse_thread(context.muse, session_id)
+                except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
+                    _LOG.warning("ACP bridge upstream cleanup failed (%s)", type(exc).__name__)
+                if bridge_registry is not None:
+                    bridge_registry.discard(session_id)
+                acp_owned.discard(session_id)
+            context.acp_threads.pop(session_id, None)
+            return True
+        finally:
+            acp_busy.discard(session_id)
+
+    @api.get("/acp/status")
+    async def acp_status() -> dict[str, Any]:
+        refresh_acp_threads()
+        gateway = await context.muse.get_status()
+        status = AcpBridgeStatus(
+            enabled=settings.acp_enabled,
+            default_mode=settings.acp_default_mode,
+            approval_mode=settings.acp_approval_mode,
+            allow_outside_cwd=settings.acp_allow_outside_cwd,
+            persist_sessions=settings.acp_persist_sessions,
+            warm_pool_size=settings.acp_warm_pool_size,
+            compact_threshold_chars=settings.acp_compact_threshold_chars,
+            gateway_authenticated=gateway.authenticated,
+            mock_mode=settings.muse_connect_mock,
+            active_remote_threads=sorted(
+                context.acp_threads.values(), key=lambda thread: thread.last_used_at, reverse=True
+            ),
+        )
+        return {
+            **status.model_dump(mode="json"),
+            "local_cli_command": "muse-connect acp",
+            "remote_bridge_endpoint": "/api/acp",
+        }
+
+    @api.post("/acp/sessions")
+    async def create_acp_session(body: _CreateChatRequest) -> dict[str, Any]:
+        require_acp()
+        title = body.title.strip() or "ACP Session"
+        try:
+            thread = await create_muse_thread(context.muse, title)
+        except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
+            raise _acp_gateway_error(exc) from None
+        if bridge_registry is not None:
+            bridge_registry.put(thread)
+        context.acp_threads[thread.session_id] = thread
+        acp_owned.add(thread.session_id)
+        return {"session": thread.model_dump(mode="json")}
+
+    @api.post("/acp/sessions/{session_id}/prompt")
+    async def prompt_acp_session(session_id: str, body: _AcpPromptRequest) -> dict[str, Any]:
+        require_acp()
+        if not body.text.strip():
+            raise HTTPException(400, "请输入消息。")
+        if session_id not in context.acp_threads:
+            refresh_acp_threads()
+        if session_id in acp_busy:
+            raise HTTPException(409, "该 ACP 会话正在处理请求。")
+        acp_busy.add(session_id)
+        try:
+            reply = await send_muse_prompt(context.muse, session_id, body.text, mode=body.mode)
+            # An administrator can prompt an existing side chat. Track that use
+            # without granting ACP ownership or permission to delete the chat.
+            thread = context.acp_threads.get(session_id) or AcpRemoteThread(session_id=session_id)
+            thread.turn_count += 1
+            thread.last_used_at = utc_now()
+            context.acp_threads[session_id] = thread
+            if bridge_registry is not None and session_id in acp_owned:
+                bridge_registry.put(thread)
+        except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
+            raise _acp_gateway_error(exc) from None
+        finally:
+            acp_busy.discard(session_id)
+        return {"reply": reply.model_dump(mode="json")}
+
+    @api.delete("/acp/sessions/{session_id}")
+    async def delete_acp_session(session_id: str) -> dict[str, Any]:
+        refresh_acp_threads()
+        if session_id in acp_busy:
+            raise HTTPException(409, "该 ACP 会话正在处理请求。")
+        await remove_acp_thread(session_id)
+        return {"ok": True, "session_id": session_id}
+
+    @api.post("/acp/cleanup")
+    async def cleanup_acp_sessions(body: _AcpCleanupRequest | None = None) -> dict[str, Any]:
+        refresh_acp_threads()
+        cutoff = utc_now() - THREAD_IDLE_AGE
+        candidates = [
+            thread.session_id
+            for thread in context.acp_threads.values()
+            if (body is not None and body.all) or thread.last_used_at <= cutoff
+        ]
+        removed = 0
+        for session_id in candidates:
+            thread = context.acp_threads.get(session_id)
+            if thread is not None and ((body is not None and body.all) or thread.last_used_at <= cutoff):
+                removed += await remove_acp_thread(session_id)
+        return {"ok": True, "removed": removed}
+
+    @api.post("/channels/telegram/sync-commands")
+    async def sync_telegram_commands() -> dict[str, Any]:
+        adapter = context.channels.get(ChannelType.TELEGRAM)
+        status = adapter.status() if adapter is not None else None
+        if adapter is None or status is None or not (status.enabled and status.connected):
+            raise HTTPException(400, "Telegram 渠道未启用或未连接。")
+        return await adapter.sync_commands()
 
     @api.get("/info/overview")
     async def info_overview() -> dict[str, Any]:

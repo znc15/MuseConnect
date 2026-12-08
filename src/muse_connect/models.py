@@ -56,8 +56,12 @@ class InboundMessage(BaseModel):
     user_id: str  # Sender platform ID
     user_name: str = ""
     scope: ChatScope = ChatScope.PRIVATE
+    thread_id: str | None = None  # Telegram Forum Topic message_thread_id
     message_id: str = ""
     text: str = ""
+    reply_to_message_id: str | None = None
+    reply_to_text: str = ""
+    reply_to_sender: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
     mentioned_bot: bool = False
     is_voice_input: bool = False
@@ -65,12 +69,26 @@ class InboundMessage(BaseModel):
     received_at: datetime = Field(default_factory=utc_now)
 
 
+class ReactionEvent(BaseModel):
+    channel: ChannelType
+    chat_id: str
+    user_id: str
+    scope: ChatScope = ChatScope.PRIVATE
+    thread_id: str | None = None
+    message_id: str
+    added_emojis: list[str] = Field(default_factory=list)
+    removed_emojis: list[str] = Field(default_factory=list)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
 class OutboundMessage(BaseModel):
     channel: ChannelType
     chat_id: str
     scope: ChatScope = ChatScope.PRIVATE
+    thread_id: str | None = None
     text: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
+    buttons: list[list[dict[str, str]]] = Field(default_factory=list)
     reply_to_message_id: str | None = None
     progress_message_id: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -241,3 +259,24 @@ class MuseFileInfo(BaseModel):
     source_ref: str = ""
     seq: int = 0
     url: str | None = None
+
+
+class AcpRemoteThread(BaseModel):
+    session_id: str
+    title: str = "ACP Session"
+    created_at: datetime = Field(default_factory=utc_now)
+    last_used_at: datetime = Field(default_factory=utc_now)
+    turn_count: int = 0
+
+
+class AcpBridgeStatus(BaseModel):
+    enabled: bool = True
+    default_mode: str = "local_coding"
+    approval_mode: str = "ask"
+    allow_outside_cwd: bool = False
+    persist_sessions: bool = True
+    warm_pool_size: int = 1
+    compact_threshold_chars: int = 240000
+    gateway_authenticated: bool = False
+    mock_mode: bool = False
+    active_remote_threads: list[AcpRemoteThread] = Field(default_factory=list)

@@ -13,7 +13,11 @@ from typing import TYPE_CHECKING
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
-from muse_connect.core.formatter import format_for_channel
+from muse_connect.core.formatter import (
+    format_for_channel,
+    split_telegram_markdown,
+    telegram_approval_text,
+)
 from muse_connect.models import (
     ApprovalRequest,
     Attachment,
@@ -26,6 +30,7 @@ from muse_connect.models import (
     MuseReply,
     MuseSession,
     OutboundMessage,
+    ReactionEvent,
     SessionBinding,
     VoiceMode,
     utc_now,
@@ -44,9 +49,12 @@ if TYPE_CHECKING:
     from muse_connect.media.stt import STTClient
     from muse_connect.media.tts import TTSClient
 
-_PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open"}
-_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy"}
+_PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open", "/use"}
+_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy", "/sync"}
 _INFO_ALIASES = {
+    "overview": "",
+    "account": "muse",
+    "emails": "mail",
     "会话": "session",
     "文件": "files",
     "账号": "muse",
@@ -57,10 +65,24 @@ _INFO_ALIASES = {
     "动态": "activity",
     "搜索": "search",
 }
-_INFO_ACCOUNT = {"muse", "tasks", "goals", "mail", "connectors", "activity", "search"}
+_INFO_ACCOUNT = {
+    "status",
+    "muse",
+    "memory",
+    "tasks",
+    "goals",
+    "mail",
+    "connectors",
+    "activity",
+    "search",
+    "approvals",
+    "usage",
+}
 _INFO_PUBLIC_HINT = "session | files"
-_INFO_ADMIN_HINT = (
-    f"{_INFO_PUBLIC_HINT} | muse | tasks | goals | mail | connectors [all] | activity | search <关键词>"
+_INFO_ADMIN_HINT = f"{_INFO_PUBLIC_HINT} | muse | tasks | goals | mail | connectors [all] | activity | search <关键词>"
+_INFO_BUTTONS = (
+    (("状态", "status"), ("账号", "account"), ("任务", "tasks"), ("目标", "goals")),
+    (("邮件", "emails"), ("文件", "files"), ("审批", "approvals"), ("动态", "activity")),
 )
 _AUDIO_KINDS = {AttachmentKind.VOICE, AttachmentKind.AUDIO}
 _DECISIONS = dict.fromkeys(("yes", "y", "同意", "approve"), "approve") | dict.fromkeys(
@@ -72,8 +94,12 @@ _APPROVAL_STATUS = {
     "expired": "已过期",
     "pending": "待处理",
 }
+_APPROVAL_REACTIONS = {"👍", "👌", "🔥", "🎉", "❤", "❤️"}
+_REJECTION_REACTIONS = {"👎", "🤬", "😢", "💩"}
+_APPROVAL_CARD_LIMIT = 200
 _THINKING = "Muse 正在思考…"
 _AUTH_ALERT = "Muse Cookie 已失效或未配置。请在 Web 控制台更新 hatch_sess。"
+_MUSE_FAILURE = "Muse 请求失败，请稍后重试或在 Web 控制台检查连接。"
 
 
 def _uptime_text(started_at: datetime) -> str:
@@ -130,6 +156,10 @@ class MessageRouter:
         self._main_requests = 0
         self._conversation_locks: dict[str, asyncio.Lock] = {}
         self._session_lists: dict[str, list[MuseSession]] = {}
+        self._approval_messages: dict[tuple[ChannelType, str, str], str] = {}
+        self._approval_requests: dict[str, ApprovalRequest] = {}
+        self._deciding_approvals: set[str] = set()
+        self._settled_approvals: dict[str, str] = {}
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
         if channel == ChannelType.QQ:
@@ -141,6 +171,22 @@ class MessageRouter:
                 self.settings.telegram_groups,
             )
         return set(), set(), set()
+
+    def _is_admin(self, channel: ChannelType, user_id: str) -> bool:
+        return user_id in self._allowlists(channel)[0]
+
+    def _conversation_key(self, message: InboundMessage) -> str:
+        key = self.store.make_conversation_key(message.channel, message.scope, message.chat_id)
+        if message.scope == ChatScope.GROUP and message.thread_id:
+            key += f":topic:{message.thread_id}"
+        return key
+
+    @staticmethod
+    async def _react(adapter: ChannelAdapter, message: InboundMessage, emoji: str) -> None:
+        with suppress(Exception):
+            await adapter.set_reaction(
+                message.chat_id, message.message_id, emoji, scope=message.scope
+            )
 
     async def handle_inbound(self, message: InboundMessage) -> None:
         admins, users, groups = self._allowlists(message.channel)
@@ -158,7 +204,7 @@ class MessageRouter:
             if is_group
             else message.user_id in users
         )
-        key = self.store.make_conversation_key(message.channel, message.scope, message.chat_id)
+        key = self._conversation_key(message)
         adapter = self.channels.get(message.channel)
         if not allowed:
             await self.store.record_activity(
@@ -169,64 +215,21 @@ class MessageRouter:
                 channel=message.channel.value,
             )
             return
-        if adapter is None:
-            return
-        if command in _ADMIN_COMMANDS and (
-            not is_admin or (is_group and command in _PRIVATE_ADMIN_COMMANDS)
+        if adapter is None or not (
+            text or message.attachments or message.reply_to_text.strip() or message.is_voice_input
         ):
-            await self._say(
-                adapter,
-                message,
-                "此命令仅供管理员使用。" if not is_admin else "请在私聊使用此命令。",
-            )
             return
-
+        # A callback's message_id refers to our own keyboard card, not a user message.
+        react = (
+            message.channel == ChannelType.TELEGRAM
+            and bool(message.message_id)
+            and "callback_query" not in message.raw
+        )
+        if react:
+            await self._react(adapter, message, "👀")
+        success = False
         try:
-            # An in-flight message may be waiting for this very approval.
-            if command == "/approve":
-                await self._say(adapter, message, await self._approve(argument, message.channel))
-                return
-            if command == "/proxy":
-                response = await self._proxy_command(argument, message.channel)
-                await self._say(adapter, message, response)
-                return
-            if command == "/status":
-                await self._say(adapter, message, await self._status_reply())
-                return
-            lock = self._conversation_locks.setdefault(key, asyncio.Lock())
-            async with lock:
-                binding = await self.store.get_binding(key)
-                if command == "/info":
-                    response = await self._info_reply(message, binding, is_admin, argument)
-                    await self._say(adapter, message, response)
-                    return
-                new_binding = binding is None
-                if binding is None:
-                    binding = SessionBinding(
-                        conversation_key=key,
-                        channel=message.channel,
-                        chat_id=message.chat_id,
-                        scope=message.scope,
-                        voice_mode=self.settings.tts_default_mode,
-                    )
-                if command == "/new":
-                    session = await self._new_side_chat(binding, argument)
-                    await self._say(adapter, message, f"已创建并绑定：{session.title}")
-                    return
-                if (is_group or not is_admin) and await self._needs_side_chat(binding):
-                    label = "群聊" if is_group else "私聊"
-                    await self._new_side_chat(
-                        binding, f"{message.channel.value} {label} {message.chat_id}"
-                    )
-                elif new_binding:
-                    await self.store.upsert_binding(binding)
-
-                if command:
-                    await self._handle_command(
-                        adapter, message, binding, is_admin, command, argument
-                    )
-                else:
-                    await self._relay(adapter, message, binding)
+            success = await self._route_message(adapter, message, key, is_admin, command, argument)
         except MuseAuthError as exc:
             await self.handle_auth_error(str(exc))
             await self._say(adapter, message, _AUTH_ALERT)
@@ -235,14 +238,118 @@ class MessageRouter:
             if isinstance(proxy_error, ProxyRequiredError):
                 await self._record_proxy_block(proxy_error, message.channel)
                 await self._say(adapter, message, str(proxy_error))
-                return
-            await self.store.record_activity(
-                level="error",
-                kind="message",
-                title="Muse 请求失败",
-                channel=message.channel.value,
+            else:
+                await self.store.record_activity(
+                    level="error",
+                    kind="message",
+                    title="Muse 请求失败",
+                    channel=message.channel.value,
+                )
+                await self._say(adapter, message, _MUSE_FAILURE)
+        except asyncio.CancelledError:
+            react = False
+            raise
+        finally:
+            if react:
+                await self._react(adapter, message, "👍" if success else "😢")
+
+    async def _route_message(
+        self,
+        adapter: ChannelAdapter,
+        message: InboundMessage,
+        key: str,
+        is_admin: bool,
+        command: str,
+        argument: str,
+    ) -> bool:
+        is_group = message.scope == ChatScope.GROUP
+        if command in _ADMIN_COMMANDS and (
+            not is_admin or (is_group and command in _PRIVATE_ADMIN_COMMANDS)
+        ):
+            await self._say(
+                adapter,
+                message,
+                "此命令仅供管理员使用。" if not is_admin else "请在私聊使用此命令。",
             )
-            await self._say(adapter, message, "Muse 请求失败，请稍后重试或在 Web 控制台检查连接。")
+            return False
+
+        # A turn holding the conversation lock may be waiting for this very approval.
+        if command == "/approve":
+            return await self._approve(adapter, message, argument)
+        if command == "/proxy":
+            response, ok = await self._proxy_command(argument, message.channel)
+            return await self._say(adapter, message, response) and ok
+        if command == "/status":
+            return await self._say(adapter, message, await self._status_reply())
+        if command == "/sync":
+            if message.channel != ChannelType.TELEGRAM:
+                await self._say(adapter, message, "请在 Telegram 使用 /sync 同步命令菜单。")
+                return False
+            result = await adapter.sync_commands()
+            detail = result["detail"]
+            scopes = result["scopes"]
+            if is_group:
+                # Group feedback should not list the IDs of private admin chats.
+                if not result["ok"]:
+                    detail = "Telegram 命令菜单同步失败。请在私聊查看详情。"
+                scopes = list(
+                    dict.fromkeys("管理员私聊" if s.startswith("admin:") else s for s in scopes)
+                )
+            if scopes:
+                detail += f"\n范围：{'、'.join(scopes)}"
+            return await self._say(adapter, message, detail) and bool(
+                result["ok"] and result["synced"]
+            )
+
+        lock = self._conversation_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            binding = await self.store.get_binding(key)
+            if command == "/info":
+                words = argument.split(maxsplit=1)
+                subcommand = words[0].casefold() if words else ""
+                value = words[1].strip() if len(words) > 1 else ""
+                subcommand = _INFO_ALIASES.get(subcommand, subcommand)
+                admin_private = is_admin and not is_group
+                if subcommand in _INFO_ACCOUNT and not admin_private:
+                    await self._say(adapter, message, "此信息查询仅供管理员私聊使用。")
+                    return False
+                response = await self._info_reply(
+                    message, binding, admin_private, subcommand, value
+                )
+                buttons = None
+                if not subcommand and admin_private and message.channel == ChannelType.TELEGRAM:
+                    buttons = [
+                        [{"text": title, "callback_data": f"info:{name}"} for title, name in row]
+                        for row in _INFO_BUTTONS
+                    ]
+                return await self._say(adapter, message, response, buttons=buttons)
+
+            new_binding = binding is None
+            if binding is None:
+                binding = SessionBinding(
+                    conversation_key=key,
+                    channel=message.channel,
+                    chat_id=message.chat_id,
+                    scope=message.scope,
+                    voice_mode=self.settings.tts_default_mode,
+                )
+            if command == "/new":
+                session = await self._new_side_chat(binding, argument)
+                return await self._say(adapter, message, f"已创建并绑定：{session.title}")
+            if (is_group or not is_admin) and await self._needs_side_chat(binding):
+                label = "群聊" if is_group else "私聊"
+                title = f"{message.channel.value} {label} {message.chat_id}"
+                if is_group and message.thread_id:
+                    title += f" / 话题 {message.thread_id}"
+                await self._new_side_chat(binding, title)
+            elif new_binding:
+                await self.store.upsert_binding(binding)
+
+            if command:
+                return await self._handle_command(
+                    adapter, message, binding, is_admin, command, argument
+                )
+            return await self._relay(adapter, message, binding)
 
     async def _needs_side_chat(self, binding: SessionBinding) -> bool:
         if binding.muse_session_id is None:
@@ -279,9 +386,12 @@ class MessageRouter:
         is_admin: bool,
         command: str,
         argument: str,
-    ) -> None:
+    ) -> bool:
+        telegram = message.channel == ChannelType.TELEGRAM
+        buttons = None
+        ok = True
         match command:
-            case "/help":
+            case "/help" | "/start":
                 lines = [
                     "/help 帮助 · /new [标题] 新建会话 · /voice [auto|on|off] 语音模式",
                     "/info [子项] 信息查询",
@@ -289,10 +399,11 @@ class MessageRouter:
                 if is_admin:
                     lines.append("/status 服务状态 · /approve <ID> <yes|no|选项ID> 处理审批")
                     lines.append("/proxy 查看代理 · /proxy only on|off 切换仅走代理")
+                    if telegram:
+                        lines.append("/sync 同步 Telegram 命令菜单")
                     if message.scope == ChatScope.PRIVATE:
-                        lines.append(
-                            "/main 主对话 · /chats 会话列表 · /thread 或 /open <序号|ID> 切换会话"
-                        )
+                        switch = "/use <会话ID>" if telegram else "/thread 或 /open <序号|ID>"
+                        lines.append(f"/main 主对话 · /chats 会话列表 · {switch} 切换会话")
                 lines.extend(
                     (
                         f"当前会话：{binding.muse_session_title}",
@@ -318,36 +429,56 @@ class MessageRouter:
                     )
                     or "暂无会话。"
                 )
-            case "/thread" | "/open":
-                response = await self._open_session(binding, argument)
+                if telegram:
+                    recent = sorted(
+                        sessions, key=lambda session: session.updated_at_ms, reverse=True
+                    )
+                    options = [{"text": "主对话", "callback_data": "thread:main"}]
+                    options.extend(
+                        [
+                            {"text": session.title, "callback_data": f"thread:{session.session_id}"}
+                            for session in recent
+                            if session.session_id
+                            and not session.archived
+                            and len(f"thread:{session.session_id}".encode()) <= 64
+                        ][:6]
+                    )
+                    buttons = [options[i : i + 2] for i in range(0, len(options), 2)]
+            case "/thread" | "/open" | "/use":
+                response, ok = await self._open_session(binding, argument, by_id=command == "/use")
             case "/voice":
                 if argument:
                     try:
                         binding.voice_mode = VoiceMode(argument.lower())
                     except ValueError:
                         await self._say(adapter, message, "用法：/voice [auto|on|off]")
-                        return
+                        return False
                     await self.store.upsert_binding(binding)
                 response = f"语音模式：{binding.voice_mode.value}"
+                if telegram:
+                    labels = {VoiceMode.AUTO: "自动", VoiceMode.ON: "开启", VoiceMode.OFF: "关闭"}
+                    buttons = [
+                        [
+                            {
+                                "text": f"✓ {label}" if mode == binding.voice_mode else label,
+                                "callback_data": f"voice:{mode.value}",
+                            }
+                            for mode, label in labels.items()
+                        ]
+                    ]
             case _:
                 response = "未知命令。发送 /help 查看可用命令。"
-        await self._say(adapter, message, response)
+                ok = False
+        return await self._say(adapter, message, response, buttons=buttons) and ok
 
     async def _info_reply(
         self,
         message: InboundMessage,
         binding: SessionBinding | None,
-        is_admin: bool,
-        argument: str,
+        admin_private: bool,
+        subcommand: str,
+        value: str,
     ) -> str:
-        words = argument.split(maxsplit=1)
-        subcommand = words[0].casefold() if words else ""
-        subcommand = _INFO_ALIASES.get(subcommand, subcommand)
-        value = words[1].strip() if len(words) > 1 else ""
-        admin_private = is_admin and message.scope == ChatScope.PRIVATE
-        if subcommand in _INFO_ACCOUNT and not admin_private:
-            return "此信息查询仅供管理员私聊使用。"
-
         def usage() -> str:
             return f"用法：/info [{_INFO_ADMIN_HINT if admin_private else _INFO_PUBLIC_HINT}]"
 
@@ -355,10 +486,14 @@ class MessageRouter:
             # A read-only query leaves new chats unbound and hides old admin bindings
             # until normal routing gives the caller a dedicated side chat.
             if binding is not None and not admin_private:
-                if not (binding.muse_session_id or "").strip() or await self._needs_side_chat(binding):
+                if not (binding.muse_session_id or "").strip() or await self._needs_side_chat(
+                    binding
+                ):
                     binding = None
             title = (
-                binding.muse_session_title if binding else ("Main Chat" if admin_private else "未绑定")
+                binding.muse_session_title
+                if binding
+                else ("Main Chat" if admin_private else "未绑定")
             )
             voice_mode = binding.voice_mode if binding else self.settings.tts_default_mode
             session_id = binding.muse_session_id if binding else None
@@ -366,6 +501,7 @@ class MessageRouter:
                 identifier = session_id or ("主对话" if admin_private else "—")
                 updated = binding.updated_at.isoformat(timespec="seconds") if binding else "—"
                 scope = "群聊" if message.scope == ChatScope.GROUP else "私聊"
+                is_admin = self._is_admin(message.channel, message.user_id)
                 return (
                     f"渠道：{message.channel.value} · 范围：{scope} · 角色：{'管理员' if is_admin else '成员'}\n"
                     f"当前会话：{title}\n会话 ID：{identifier}\n"
@@ -389,15 +525,25 @@ class MessageRouter:
                 for status in self.channels.statuses()
                 if status.enabled and status.connected
             )
+            hint = "" if message.channel == ChannelType.TELEGRAM else f"\n{usage()}"
             return (
                 f"{summary}\n运行时长：{_uptime_text(self.started_at)}\n"
                 f"在线渠道：{online or '无'}\n代理：{proxy_mode}\n"
-                f"{_muse_info_text(muse_info)}\n{usage()}"
+                f"{_muse_info_text(muse_info)}{hint}"
             )
 
         match subcommand:
+            case "status":
+                return await self._status_reply()
             case "muse":
                 return _muse_info_text(await self.muse.get_overview_info())
+            case "memory":
+                return "MuseConnect 暂未接入记忆查询。"
+            case "usage":
+                return "MuseConnect 暂未接入用量查询。"
+            case "approvals":
+                approvals = await self.muse.list_pending_approvals()
+                return _info_list("待审批", [f"{a.title} · {a.approval_id}" for a in approvals])
             case "tasks":
                 rows = []
                 for task in await self.muse.list_tasks():
@@ -408,14 +554,17 @@ class MessageRouter:
             case "goals":
                 goals = await self.muse.list_goals()
                 return _info_list(
-                    "目标", [" · ".join(filter(None, (g.title, g.status, g.summary))) for g in goals]
+                    "目标",
+                    [" · ".join(filter(None, (g.title, g.status, g.summary))) for g in goals],
                 )
             case "mail":
                 mail = await self.muse.get_mail_info()
                 if not mail.available:
                     return mail.note or "Muse Mail 暂不可用。"
                 rows = [
-                    " · ".join(filter(None, (t.subject, t.sender, "未读" if t.unread else "", t.snippet)))
+                    " · ".join(
+                        filter(None, (t.subject, t.sender, "未读" if t.unread else "", t.snippet))
+                    )
                     for t in mail.threads
                 ]
                 inbox = f"Muse Mail：{mail.address}" if mail.address else "Muse Mail"
@@ -443,7 +592,10 @@ class MessageRouter:
                 hits = await self.muse.search_messages(value)
                 return _info_list(
                     "搜索结果",
-                    [f"{h.session_title or h.session_id or 'Main Chat'} · {h.snippet}" for h in hits],
+                    [
+                        f"{h.session_title or h.session_id or 'Main Chat'} · {h.snippet}"
+                        for h in hits
+                    ],
                 )
             case _:
                 return usage()
@@ -466,15 +618,15 @@ class MessageRouter:
             f"代理：{mode}"
         )
 
-    async def _proxy_command(self, argument: str, channel: ChannelType) -> str:
+    async def _proxy_command(self, argument: str, channel: ChannelType) -> tuple[str, bool]:
         parts = argument.lower().split()
         if parts:
             if parts not in (["only", "on"], ["only", "off"]):
-                return "用法：/proxy 或 /proxy only on|off"
+                return "用法：/proxy 或 /proxy only on|off", False
             try:
                 view = await self._proxy_manager.set_proxy_only(self.store, parts[1] == "on")
             except ProxyValidationError as exc:
-                return str(exc)
+                return str(exc), False
             await self.store.record_activity(
                 kind="network",
                 title="已切换仅走代理模式",
@@ -503,7 +655,7 @@ class MessageRouter:
             else:
                 route = f"代理 {mask_proxy_url(proxy)}" if proxy else "直连"
             lines.append(f"{scope}：{route}")
-        return "\n".join(lines)
+        return "\n".join(lines), True
 
     async def _record_proxy_block(self, error: ProxyRequiredError, channel: ChannelType) -> None:
         await self.store.record_activity(
@@ -514,10 +666,13 @@ class MessageRouter:
             channel=channel.value,
         )
 
-    async def _open_session(self, binding: SessionBinding, argument: str) -> str:
+    async def _open_session(
+        self, binding: SessionBinding, argument: str, *, by_id: bool = False
+    ) -> tuple[str, bool]:
         if not argument:
-            return "用法：/thread <序号|会话ID>。发送 /chats 查看会话。"
-        numeric = argument.isascii() and argument.isdecimal() and len(argument) < 10
+            command = "/use <会话ID>" if by_id else "/thread <序号|会话ID>"
+            return f"用法：{command}。发送 /chats 查看会话。", False
+        numeric = not by_id and argument.isascii() and argument.isdecimal() and len(argument) < 10
         sessions = self._session_lists.get(binding.conversation_key) if numeric else None
         if sessions is None:
             sessions = await self.muse.list_sessions()
@@ -528,40 +683,59 @@ class MessageRouter:
             else next((s for s in sessions if s.session_id == argument), None)
         )
         if session is None:
-            return "未找到该会话。发送 /chats 刷新列表。"
+            return "未找到该会话。发送 /chats 刷新列表。", False
         if session.session_id is not None:
             await self.store.set_kv(self._admin_link_key(binding, session.session_id), "1")
         await self._bind(binding, session)
-        return f"已切换到：{session.title}"
+        return f"已切换到：{session.title}", True
 
-    async def _approve(self, argument: str, channel: ChannelType) -> str:
+    async def _approve(
+        self, adapter: ChannelAdapter, message: InboundMessage, argument: str
+    ) -> bool:
         parts = argument.split()
         if len(parts) != 2:
-            return "用法：/approve <审批ID> <yes|no|选项ID>"
+            await self._say(adapter, message, "用法：/approve <审批ID> <yes|no|选项ID>")
+            return False
         approval_id, choice = parts
-        approval = await self.decide_approval(
-            approval_id, _DECISIONS.get(choice.lower(), choice), channel=channel
+        callback = message if "callback_query" in message.raw else None
+        result = await self._resolve_approval(
+            approval_id,
+            _DECISIONS.get(choice.lower(), choice),
+            channel=message.channel,
+            source=callback,
         )
-        return f"审批 {approval.approval_id}：{_APPROVAL_STATUS[approval.status]}"
+        if result is None:
+            if callback is None:
+                await self._say(adapter, message, "正在处理这条审批。")
+            return False
+        approval, edited = result
+        ok = approval.status in ("approved", "denied")
+        if edited:
+            return ok
+        return await self._say(adapter, message, self._approval_result(approval)) and ok
 
     async def _typing_and_progress(
         self, adapter: ChannelAdapter, message: InboundMessage
     ) -> str | None:
-        with suppress(Exception):
-            await adapter.send_typing(message.chat_id, message.scope)
+        if message.channel != ChannelType.TELEGRAM:
+            with suppress(Exception):
+                await adapter.send_typing(
+                    message.chat_id, message.scope, thread_id=message.thread_id
+                )
         try:
             return await adapter.send_progress(
                 message.chat_id,
                 _THINKING,
                 scope=message.scope,
                 reply_to_message_id=message.message_id or None,
+                thread_id=message.thread_id,
             )
         except Exception:
             return None
 
     async def _relay(
         self, adapter: ChannelAdapter, message: InboundMessage, binding: SessionBinding
-    ) -> None:
+    ) -> bool:
         text = message.text
         attachments = message.attachments
         voice = [a for a in attachments if a.kind in _AUDIO_KINDS]
@@ -574,7 +748,7 @@ class MessageRouter:
                     message,
                     "语音转写尚未启用。请配置 STT_API_BASE_URL 和 STT_API_KEY，或改发文字。",
                 )
-                return
+                return False
             try:
                 transcripts = [
                     await self.stt.transcribe(Path(a.local_path)) for a in voice if a.local_path
@@ -589,11 +763,14 @@ class MessageRouter:
                     level="warn", kind="media", title="语音转写失败", channel=message.channel.value
                 )
                 await self._say(adapter, message, "语音转写失败，请重发语音或改发文字。")
-                return
+                return False
             text = "\n".join(part for part in (text.strip(), f"[语音转写] {transcript}") if part)
             attachments = [a for a in attachments if a not in voice]
+        if quoted := message.reply_to_text.strip():
+            sender = message.reply_to_sender.strip() or "原消息"
+            text = f"[引用 {sender}]: {quoted[:500]}\n\n{text}"
         if not text.strip() and not attachments:
-            return
+            return False
 
         progress_id = await self._typing_and_progress(adapter, message)
         last_edit = float("-inf")
@@ -633,32 +810,37 @@ class MessageRouter:
             if elapsed >= min_edit_interval:
                 if flush_task is not None:
                     flush_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await flush_task
                     flush_task = None
                 await _apply_progress(detail)
             elif flush_task is None:
                 flush_task = asyncio.create_task(_flush_later(min_edit_interval - elapsed))
 
         try:
-            reply = await self._send_to_muse(
-                text, binding.muse_session_id, attachments or None, message.channel, on_progress
-            )
-        except (MuseError, ProxyRequiredError, asyncio.CancelledError):
-            if flush_task is not None:
-                flush_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await flush_task
+            try:
+                reply = await self._send_to_muse(
+                    text,
+                    binding.muse_session_id,
+                    attachments or None,
+                    message.channel,
+                    on_progress,
+                    message=message,
+                )
+            finally:
+                if flush_task is not None:
+                    flush_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await flush_task
+        except (Exception, asyncio.CancelledError):
             if progress_id:
                 with suppress(Exception):
                     await adapter.delete_message(message.chat_id, progress_id)
             raise
-        finally:
-            if flush_task is not None:
-                flush_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await flush_task
 
         outbound = list(reply.attachments)
         reply_text = reply.text
+        ok = not reply.timed_out
         if (
             self.tts is not None
             and reply.text.strip()
@@ -681,6 +863,7 @@ class MessageRouter:
             except ProxyRequiredError as exc:
                 await self._record_proxy_block(exc, message.channel)
                 reply_text = f"{reply.text}\n\n语音合成：{exc}"
+                ok = False
             except Exception:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音合成失败", channel=message.channel.value
@@ -689,13 +872,26 @@ class MessageRouter:
             reply_text = (
                 "Muse 回复超时，请稍后查看会话。" if reply.timed_out else "Muse 暂未返回内容。"
             )
-        await self._say(adapter, message, reply_text, attachments=outbound, progress_id=progress_id)
+        delivered = await self._say(
+            adapter, message, reply_text, attachments=outbound, progress_id=progress_id
+        )
+        return delivered and ok
 
     @staticmethod
     async def _edit(
-        adapter: ChannelAdapter, chat_id: str, progress_id: str, text: str, scope: ChatScope
+        adapter: ChannelAdapter,
+        chat_id: str,
+        progress_id: str,
+        text: str,
+        scope: ChatScope,
+        *,
+        buttons: list[list[dict[str, str]]] | None = None,
     ) -> bool:
         try:
+            if buttons is not None:
+                return await adapter.edit_progress(
+                    chat_id, progress_id, text, scope=scope, buttons=buttons
+                )
             return await adapter.edit_progress(chat_id, progress_id, text, scope=scope)
         except Exception:
             return False
@@ -708,7 +904,8 @@ class MessageRouter:
         *,
         attachments: list[Attachment] | None = None,
         progress_id: str | None = None,
-    ) -> None:
+        buttons: list[list[dict[str, str]]] | None = None,
+    ) -> bool:
         try:
             await self._deliver(
                 adapter,
@@ -716,14 +913,18 @@ class MessageRouter:
                 text,
                 attachments,
                 scope=message.scope,
+                thread_id=message.thread_id,
                 reply_to=message.message_id or None,
                 progress_id=progress_id,
+                buttons=buttons,
             )
         except Exception as exc:
             proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
             if not isinstance(proxy_error, ProxyRequiredError):
                 raise
             await self._record_proxy_block(proxy_error, message.channel)
+            return False
+        return True
 
     async def _deliver(
         self,
@@ -733,15 +934,24 @@ class MessageRouter:
         attachments: list[Attachment] | None = None,
         *,
         scope: ChatScope = ChatScope.PRIVATE,
+        thread_id: str | None = None,
         reply_to: str | None = None,
         progress_id: str | None = None,
+        buttons: list[list[dict[str, str]]] | None = None,
     ) -> None:
         chunks = format_for_channel(text, adapter.channel_type) if text.strip() else []
         if progress_id:
             if (
                 not attachments
                 and chunks
-                and await self._edit(adapter, chat_id, progress_id, chunks[0], scope)
+                and await self._edit(
+                    adapter,
+                    chat_id,
+                    progress_id,
+                    chunks[0],
+                    scope,
+                    buttons=buttons if len(chunks) == 1 else None,
+                )
             ):
                 chunks = chunks[1:]
             else:
@@ -755,11 +965,22 @@ class MessageRouter:
                     channel=adapter.channel_type,
                     chat_id=chat_id,
                     scope=scope,
+                    thread_id=thread_id,
                     text=chunk,
                     attachments=(attachments or []) if index == 0 else [],
+                    buttons=(buttons or []) if index == len(chunks) - 1 else [],
                     reply_to_message_id=reply_to,
                 )
             )
+
+    @staticmethod
+    async def _typing_heartbeat(adapter: ChannelAdapter, message: InboundMessage) -> None:
+        while True:
+            with suppress(Exception):
+                await adapter.send_chat_action(
+                    message.chat_id, "typing", scope=message.scope, thread_id=message.thread_id
+                )
+            await asyncio.sleep(4.0)
 
     async def _send_to_muse(
         self,
@@ -768,28 +989,43 @@ class MessageRouter:
         attachments: list[Attachment] | None,
         channel: ChannelType,
         on_progress: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        message: InboundMessage | None = None,
     ) -> MuseReply:
         async def send() -> MuseReply:
             return await self.muse.send_message(
                 text, session_id=session_id, attachments=attachments, on_progress=on_progress
             )
 
-        if session_id is None:
-            self._main_requests += 1
-            try:
-                async with self._main_chat_lock:
-                    reply = await send()
-                    seqs = {m.seq for m in reply.messages if m.role == "assistant"} | {
-                        reply.last_seq
-                    }
-                    for seq in sorted(seqs):
-                        await self.store.mark_event_handled(
-                            f"main:seq:{seq}", origin_channel=channel.value
-                        )
-            finally:
-                self._main_requests -= 1
-        else:
-            reply = await send()
+        heartbeat = None
+        if (
+            message is not None
+            and channel == ChannelType.TELEGRAM
+            and (adapter := self.channels.get(channel))
+        ):
+            heartbeat = asyncio.create_task(self._typing_heartbeat(adapter, message))
+        try:
+            if session_id is None:
+                self._main_requests += 1
+                try:
+                    async with self._main_chat_lock:
+                        reply = await send()
+                        seqs = {m.seq for m in reply.messages if m.role == "assistant"} | {
+                            reply.last_seq
+                        }
+                        for seq in sorted(seqs):
+                            await self.store.mark_event_handled(
+                                f"main:seq:{seq}", origin_channel=channel.value
+                            )
+                finally:
+                    self._main_requests -= 1
+            else:
+                reply = await send()
+        finally:
+            if heartbeat is not None:
+                heartbeat.cancel()
+                with suppress(asyncio.CancelledError):
+                    await heartbeat
         await self.store.record_activity(
             level="warn" if reply.timed_out else "success",
             kind="message",
@@ -830,6 +1066,127 @@ class MessageRouter:
             metadata={"approval_id": approval.approval_id, "status": approval.status},
         )
         return approval
+
+    @staticmethod
+    def _approval_result(approval: ApprovalRequest) -> str:
+        return f"审批 {approval.approval_id}：{_APPROVAL_STATUS[approval.status]}"
+
+    @staticmethod
+    def _settled_card_text(approval: ApprovalRequest, status: str) -> str:
+        body = split_telegram_markdown(telegram_approval_text(approval))[-1]
+        return f"{body.rstrip()}\n\n**{_APPROVAL_STATUS[status]}**"
+
+    async def _resolve_approval(
+        self,
+        approval_id: str,
+        decision: str,
+        *,
+        channel: ChannelType,
+        source: InboundMessage | ReactionEvent | None,
+    ) -> tuple[ApprovalRequest, bool] | None:
+        if approval_id in self._deciding_approvals:
+            return None
+        source_key = (source.channel, source.chat_id, source.message_id) if source else None
+        if source_key is not None:
+            if approval_id in self._settled_approvals:
+                return None  # A callback already queued before the keyboard was removed.
+            if self._approval_messages.get(source_key, approval_id) != approval_id:
+                return None
+        self._deciding_approvals.add(approval_id)
+        try:
+            approval = await self.decide_approval(approval_id, decision, channel=channel)
+            if approval.status == "pending":
+                return approval, False
+            self._settled_approvals[approval_id] = approval.status
+            if len(self._settled_approvals) > _APPROVAL_CARD_LIMIT:
+                del self._settled_approvals[next(iter(self._settled_approvals))]
+
+            cards = (
+                {source_key: source.scope} if source is not None and source_key is not None else {}
+            )
+            for key, pending in tuple(self._approval_messages.items()):
+                if pending == approval_id:
+                    del self._approval_messages[key]
+                    if key[0] == ChannelType.TELEGRAM:
+                        cards.setdefault(key, ChatScope.PRIVATE)
+            original = self._approval_requests.pop(approval_id, None)
+            edited = False
+            result = self._settled_card_text(original or approval, approval.status)
+            for (card_channel, chat_id, msg_id), scope in cards.items():
+                if adapter := self.channels.get(card_channel):
+                    card_edited = await self._edit(
+                        adapter, chat_id, msg_id, result, scope, buttons=[]
+                    )
+                    if (card_channel, chat_id, msg_id) == source_key:
+                        edited = card_edited
+            return approval, edited
+        finally:
+            self._deciding_approvals.discard(approval_id)
+
+    @staticmethod
+    def _reaction_choice(approval: ApprovalRequest | None, approve: bool) -> str:
+        if approval:
+            # Prefer a one-time approval; a reaction does not choose a standing permission.
+            candidates = []
+            for choice in approval.choices:
+                kind = choice.id.partition(":")[0].partition("@")[0].casefold()
+                if approve:
+                    if choice.style != "danger" and kind in ("allow_once", "approve", "yes"):
+                        return choice.id
+                    if choice.style == "primary" and "always" not in kind:
+                        candidates.append(choice.id)
+                elif choice.style == "danger" or kind in ("deny", "reject", "no"):
+                    return choice.id
+            if candidates:
+                return candidates[0]
+        return "yes" if approve else "no"
+
+    async def handle_reaction(self, reaction: ReactionEvent) -> None:
+        if (
+            reaction.channel != ChannelType.TELEGRAM
+            or not self.settings.telegram_reaction_approvals
+            or not reaction.added_emojis
+            or not self._is_admin(reaction.channel, reaction.user_id)
+        ):
+            return
+        key = (reaction.channel, reaction.chat_id, reaction.message_id)
+        if not (approval_id := self._approval_messages.get(key)):
+            return
+        emojis = set(reaction.added_emojis)
+        approve = bool(emojis & _APPROVAL_REACTIONS)
+        if approve == bool(emojis & _REJECTION_REACTIONS):
+            return  # No decision emoji, or conflicting decisions in the same update.
+
+        decision = self._reaction_choice(self._approval_requests.get(approval_id), approve)
+        try:
+            result = await self._resolve_approval(
+                approval_id, decision, channel=reaction.channel, source=reaction
+            )
+        except MuseAuthError as exc:
+            await self.handle_auth_error(str(exc))
+            return
+        except (MuseError, ProxyRequiredError) as exc:
+            proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
+            if isinstance(proxy_error, ProxyRequiredError):
+                await self._record_proxy_block(proxy_error, reaction.channel)
+                feedback = str(proxy_error)
+            else:
+                feedback = "审批提交失败，请重试。"
+        else:
+            if result is None or result[1]:
+                return
+            feedback = self._approval_result(result[0])
+
+        if adapter := self.channels.get(reaction.channel):
+            with suppress(Exception):
+                await self._deliver(
+                    adapter,
+                    reaction.chat_id,
+                    feedback,
+                    scope=reaction.scope,
+                    thread_id=reaction.thread_id,
+                    reply_to=reaction.message_id,
+                )
 
     async def _notify_admins(
         self,
@@ -872,7 +1229,35 @@ class MessageRouter:
         )
 
     async def handle_approval_event(self, approval: ApprovalRequest) -> None:
-        await self._notify_admins(lambda adapter, chat_id: adapter.send_approval(chat_id, approval))
+        async def send_card(adapter: ChannelAdapter, chat_id: str) -> None:
+            if approval.approval_id in self._settled_approvals:
+                return
+            # Watcher approvals are private admin notifications, without an inbound topic.
+            message_id = await adapter.send_approval(chat_id, approval, thread_id=None)
+            if message_id is None:
+                return
+            if status := self._settled_approvals.get(approval.approval_id):
+                # Another admin can decide while this copy is still being delivered.
+                if adapter.channel_type == ChannelType.TELEGRAM:
+                    await self._edit(
+                        adapter,
+                        chat_id,
+                        message_id,
+                        self._settled_card_text(approval, status),
+                        ChatScope.PRIVATE,
+                        buttons=[],
+                    )
+                return
+            key = (adapter.channel_type, chat_id, message_id)
+            evicted = self._approval_messages.pop(key, None)
+            self._approval_messages[key] = approval.approval_id
+            self._approval_requests[approval.approval_id] = approval
+            if len(self._approval_messages) > _APPROVAL_CARD_LIMIT:
+                evicted = self._approval_messages.pop(next(iter(self._approval_messages)))
+            if evicted and evicted not in self._approval_messages.values():
+                self._approval_requests.pop(evicted, None)
+
+        await self._notify_admins(send_card)
         await self.store.record_activity(
             kind="approval",
             title="Muse 请求审批",

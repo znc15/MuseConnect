@@ -16,6 +16,7 @@
   <a href="#系统架构与代理边界">系统架构</a> ·
   <a href="#快速启动">快速启动</a> ·
   <a href="#接入指南">接入指南</a> ·
+  <a href="#acp-v1-ide-接入">ACP v1</a> ·
   <a href="#出站代理与仅走代理">出站代理</a> ·
   <a href="#斜杠命令">斜杠命令</a> ·
   <a href="#开源协议">开源协议</a>
@@ -172,6 +173,12 @@ PROACTIVE_PUSH_TARGETS=qq,telegram
 
 3. 执行 `docker compose up -d`，私聊机器人发送 `/help` 验证（群聊请确保群 Chat ID 保留负号并填进 `TELEGRAM_ALLOWED_GROUPS`，触发时 `@机器人` 或用 `/help@机器人名`）。若该 Bot 曾配置过 Webhook，切换长轮询前请先取消旧 Webhook。
 
+**Telegram 原生交互**
+
+- **命令菜单**：启动时为默认用户、群聊和管理员私聊同步相应的菜单。管理员可用 `/sync` 立即更新；`TELEGRAM_SYNC_COMMANDS=false` 可关闭启动时同步。
+- **表情与审批**：机器人用表情标记收到和处理结果。管理员可在审批消息上用 👍 同意、👎 拒绝，也可点击内联按钮。表情相关开关为 `TELEGRAM_REACTIONS_ENABLED` 与 `TELEGRAM_REACTION_APPROVALS`。
+- **论坛话题与按钮**：同一群里的不同话题分别绑定 Muse 会话，回复回到发起话题。消息默认使用 Telegram HTML 排版；`/chats` 的会话切换、语音模式和审批可通过内联按钮操作。
+
 </details>
 
 <details>
@@ -187,6 +194,24 @@ PROACTIVE_PUSH_TARGETS=qq,telegram
 - **语音回复（TTS）**：内置免费 `edge-tts`，无需额外 API Key。`TTS_DEFAULT_MODE` 支持 `auto`（默认：你发语音才回语音）、`on`（每次附带语音）与 `off`（纯文字）。Docker 镜像已内置 `ffmpeg`，Telegram 自动转码为原生 Ogg/Opus 语音条，QQ 发送 MP3。
 
 </details>
+
+---
+
+## ACP v1 IDE 接入
+
+从项目仓库运行 `uv sync` 后，先用模拟网关接通编辑器。在 [Zed 的自定义智能体配置](https://zed.dev/docs/ai/external-agents#custom-agents) 中合并 `agent_servers`；在 [Codeg 的自定义智能体](https://docs.codeg.app/guide/custom-agents#add-one-by-hand) 中粘贴分发 JSON，使用当前仓库的本地路径安装。
+
+```bash
+uv run muse-connect print-zed-config --mock
+uv run muse-connect print-codeg-config --mock
+```
+
+在编辑器打开工作区，选择 **MuseConnect ACP**（配置 ID 为 `muse-connect`）并发送 `/status`。从 `uv run` 生成的 Zed 配置会指向当前环境的可执行文件。其他 ACP v1 客户端可配置命令 `muse-connect acp`，由编辑器通过 stdio 启动。
+
+- **本机直连**：执行 `uv run muse-connect login` 保存 Cookie，再生成不带 `--mock` 的配置。
+- **连接 Docker**：在 IDE 所在机器运行 `uv run muse-connect print-zed-config --remote http://127.0.0.1:8080`（Codeg 用 `print-codeg-config`），把 `ACP_REMOTE_TOKEN` 占位符换为服务端 `ADMIN_TOKEN`。手动启动可用 `muse-connect acp --remote URL` 并设置 `ACP_REMOTE_TOKEN`；跨主机连接请使用 HTTPS。工作区、shell 和编辑器提供的 MCP 服务仍由 IDE 侧进程访问，Docker 转发 Muse 消息。
+- **会话模式**：默认 `local_coding`，本地读写、计划和审批显示在编辑器中。用 `/mode cloud_muse` 切换到 Muse 云端对话。默认 `ask` 审批；可用 `--approval read_only` 或 `--approval auto` 调整。会话默认保存，可用 `/sessions` 查看，或用 `/compact` 带着摘要换到新线程。
+- **查看和清理**：控制台 **ACP**（`/acp`）显示桥接状态和远程线程；本地用 `muse-connect acp-cleanup --dry-run` 先查看清理范围。默认清理空闲至少 10 分钟、且未被已保存会话引用的线程；`--all` 包括已保存会话关联的线程。
 
 ---
 
