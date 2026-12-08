@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="400" viewBox="0 0 1200 400"
      role="img" aria-labelledby="hero-title hero-desc">
-  <title id="hero-title">MuseConnect — Meta muse.ai 单容器消息与 ACP 桥接网关</title>
-  <desc id="hero-desc">将 Meta muse.ai 个人智能体通过 Noise-XX WebSocket 协议直连桥接到 QQ、Telegram、beUI 控制台与 ACP v1 IDE，支持主动推送转发与仅走代理防泄漏。</desc>
+  <title id="hero-title">MuseConnect — Meta muse.ai 6 平台单容器桥接网关</title>
+  <desc id="hero-desc">将 Meta muse.ai 个人智能体通过 Noise-XX WebSocket 协议直连桥接到 QQ OneBot、官方 QQ Bot、Telegram、飞书、钉钉、Discord、beUI 控制台与 ACP v1 IDE。</desc>
 
   <defs>
     <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
@@ -53,7 +53,7 @@
           font-size="24" font-weight="500">单容器直连 Meta muse.ai 个人智能体</text>
     <text x="0" y="218" fill="#d3ece4"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
-          font-size="24" font-weight="500">桥接 QQ、Telegram、Web 与 ACP IDE</text>
+          font-size="24" font-weight="500">一站接入 6 大 IM、Web 控制台与 ACP IDE</text>
 
     <!-- Key capability pills (real mechanisms, >= 18px) -->
     <g transform="translate(0 256)">
@@ -65,7 +65,7 @@
       <rect x="148" y="0" width="154" height="38" rx="10" fill="#143c35" stroke="#2a6257" stroke-width="1.2"/>
       <text x="225" y="25" text-anchor="middle" fill="#dcfff3"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18" font-weight="600">主动转发与语音</text>
+            font-size="18" font-weight="600">热更新与主动推</text>
 
       <rect x="314" y="0" width="174" height="38" rx="10" fill="#2d2412" stroke="#7d5c21" stroke-width="1.2"/>
       <text x="401" y="25" text-anchor="middle" fill="#f7d594"
@@ -103,28 +103,28 @@
     <circle cx="222" cy="163" r="14" fill="#17645b" stroke="#dcfff3" stroke-width="2.4"/>
     <circle cx="222" cy="163" r="5" fill="#dcfff3"/>
 
-    <!-- Branch 1: QQ OneBot v11 -->
+    <!-- Branch 1: QQ & Official QQ Bot -->
     <g transform="translate(282 6)">
       <rect width="236" height="72" rx="13" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
       <circle cx="22" cy="28" r="5" fill="#81e5b6"/>
       <text x="36" y="34" fill="#f3fbf8"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="21" font-weight="700">QQ · OneBot v11</text>
+            font-size="21" font-weight="700">QQ · 官方 Bot</text>
       <text x="22" y="59" fill="#9bc7ba"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18">NapCat · 主动推送</text>
+            font-size="18">OneBot · OpenAPI v2</text>
     </g>
 
-    <!-- Branch 2: Telegram Native -->
+    <!-- Branch 2: Telegram, Feishu, DingTalk, Discord -->
     <g transform="translate(282 88)">
       <rect width="236" height="72" rx="13" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
       <circle cx="22" cy="28" r="5" fill="#81e5b6"/>
       <text x="36" y="34" fill="#f3fbf8"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="21" font-weight="700">Telegram 原生</text>
+            font-size="21" font-weight="700">TG · 飞书 · 钉钉</text>
       <text x="22" y="59" fill="#9bc7ba"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18">命令同步 · 表情 · 话题</text>
+            font-size="18">含 Discord · 免公网域名</text>
     </g>
 
     <!-- Branch 3: beUI Web Console -->
@@ -136,7 +136,7 @@
             font-size="21" font-weight="700">beUI 控制台</text>
       <text x="22" y="59" fill="#9bc7ba"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18">对话 · 信息 · 推送 · 代理</text>
+            font-size="18">热设置 · 推送 · 查更新</text>
     </g>
 
     <!-- Branch 4: ACP v1 IDE -->

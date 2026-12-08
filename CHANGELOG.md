@@ -4,6 +4,31 @@
 
 ---
 
+## [0.5.0] - 2026-12-08
+
+**多平台 IM 全量扩展、运行期热更新设置中心与关于/检查更新版本**：MuseConnect 现已一站支持 6 大 IM 平台，并支持在 Web 控制台内免重启热启停渠道与一键检查 GitHub 新版本。
+
+### 新增功能（Added）
+
+#### 4 大新增 IM 平台（全链路兼容 `ProxyManager` 与 `PROXY_ONLY`）
+- **官方 QQ Bot（`qq_bot`）**：基于 QQ 开放平台 OpenAPI v2，支持 OAuth2 AccessToken 自动刷新、WebSocket 网关与 Webhook Ed25519 验签（含 `op=13` 回调挑战）双模式，支持 C2C 私聊、群 `@机器人`、附件下载/图片上传、递增 `msg_seq` 被动回复与主动推送（回调路径 `/webhooks/qq-bot`）。
+- **飞书 / Lark（`feishu`）**：内置零重依赖纯 Python Protobuf 编解码器实现官方 **长连接 WebSocket（免公网域名）**，同时支持 Webhook 回调（`/webhooks/feishu`，含 URL 校验与 AES-256-CBC 解密）、国内飞书与国际 Lark 域名切换、私聊/群 `@`、图文双向与群话题路由。
+- **钉钉（`dingtalk`）**：接入钉钉官方 **Stream 长连接（免公网域名）**，支持心跳、回调 ACK 与去重、`sessionWebhook` 被动回复及 OpenAPI `oToMessages/batchSend` / `groupMessages/send` 主动推送。
+- **Discord（`discord`）**：原生实现 Gateway v10 + REST v10，支持心跳与 Resume、DM/频道 `@`、引用回复上下文、Multipart 附件上传、`typing` / 表情反馈 / 进度编辑及自动创建 DM 频道主动推送；新增 `python-socks[asyncio]` 支持 SOCKS5/SOCKS5h WebSocket 代理。
+
+#### 运行期热更新设置中心与动态渠道生命周期
+- **热更新配置管理器（`RuntimeSettingsManager`）**：新增 `GET /api/settings`、`PUT /api/settings` 与 `POST /api/settings/reset`，将 6 大 IM 平台、语音 STT/TTS、Muse 轮询超时、ACP 参数与更新仓库持久化至 SQLite；所有密钥统一掩码（`••••••••`），留空保留、支持显式清除与按区段恢复 `.env` 默认值。
+- **零重启热启停（`ChannelLifecycleManager`）**：保存设置后立即重建或启停对应 IM 适配器、自动同步代理变更监听并刷新 Muse 监听间隔，OneBot 反向 WS 路由自动指向最新生效适配器。
+
+#### 关于页、一键检查更新与 beUI 控制台全面升级
+- **关于与检查更新**：新增 `GET /api/system/about` 与 `GET /api/system/update-check`（遵循 `ProxyManager` / `PROXY_ONLY` 查询 GitHub Latest Release，10 分钟缓存并支持强制刷新），在控制台新增 **「关于与更新」**（`/about`）页面，提供版本对比、Markdown 更新日志渲染、一键复制 Docker 升级命令，以及顶栏新版本提醒。
+- **6 平台控制台升级**：侧栏按「控制台 / 平台与自动化 / 系统」分组重构；新增 **「系统设置」**（`/settings`）热更新中心；总览页与「主动推送」页全面适配全部 6 大 IM 平台，并支持飞书与 Telegram 群话题订阅路由。
+
+### 依赖变更（Dependencies）
+- 显式声明 `cryptography>=42.0.0`（QQ Bot Ed25519 与飞书 AES-256-CBC）与 `python-socks[asyncio]>=2.7.0`（WebSocket SOCKS5 代理）。
+
+---
+
 ## [0.4.0] - 2026-12-08
 
 **MuseConnect 首个正式里程碑版本**：基于 `muse-cli`（Noise-XX WebSocket）单容器免无头浏览器直连 Meta `muse.ai`，一站打通 **QQ（OneBot v11）**、**Telegram 原生**、**beUI 控制台** 与 **ACP v1 IDE**，并内置主动推送转发、信息查询中心与严格仅走代理防泄漏能力。
@@ -42,4 +67,5 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.5.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.5.0
 [0.4.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.4.0

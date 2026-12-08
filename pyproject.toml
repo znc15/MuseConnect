@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "muse-connect"
-version = "0.4.0"
-description = "Self-hosted Docker gateway bridging Meta muse.ai to QQ (OneBot v11), Telegram, a beUI web console, and ACP v1 IDEs."
+version = "0.5.0"
+description = "Self-hosted Docker gateway bridging Meta muse.ai to 6 IM platforms (QQ OneBot, Official QQ Bot, Telegram, Feishu, DingTalk, Discord), a beUI web console, and ACP v1 IDEs."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }

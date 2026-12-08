@@ -31,18 +31,18 @@
     <rect x="0" y="0" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="34" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">QQ (OneBot v11)</text>
+          font-size="21" font-weight="700">QQ · 官方 QQ Bot</text>
     <text x="20" y="64" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">NapCat / Lagrange · WS</text>
+          font-size="18">OneBot · WS / Webhook</text>
 
     <rect x="0" y="98" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="132" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">Telegram Bot</text>
+          font-size="21" font-weight="700">TG · 飞书 · 钉钉 · DC</text>
     <text x="20" y="162" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">HTML · 表情审批 · 话题</text>
+          font-size="18">长连接 · 表情审批 · 话题</text>
 
     <rect x="0" y="196" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="230" fill="#f3fbf8"
@@ -50,7 +50,7 @@
           font-size="21" font-weight="700">beUI Web 控制台</text>
     <text x="20" y="260" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">对话 · 信息 · 推送 · 代理</text>
+          font-size="18">热更新设置 · 推送 · 查更新</text>
 
     <rect x="0" y="294" width="276" height="82" rx="13" fill="#12332d" stroke="#367a6d" stroke-width="1.5"/>
     <text x="20" y="328" fill="#f3fbf8"
@@ -69,10 +69,10 @@
     <rect x="20" y="20" width="424" height="88" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
     <text x="38" y="54" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">核心路由 · 会话隔离与 ACP 桥接</text>
+          font-size="21" font-weight="700">核心路由 · 动态热配置与 ACP 桥接</text>
     <text x="38" y="86" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">主/侧边会话 · /info 查询 · /api/acp 远端桥接</text>
+          font-size="18">6 平台热启停 · /info 查询 · /api/acp 远端桥接</text>
 
     <!-- Row 2: Multimodal + Watch/Push -->
     <rect x="20" y="126" width="204" height="106" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
