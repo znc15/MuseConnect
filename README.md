@@ -1,67 +1,135 @@
-# MuseConnect
+<p align="center">
+  <img src="./assets/readme/hero.svg" width="100%" alt="MuseConnect — 把 Meta muse.ai 个人智能体接入 QQ、Telegram 与 beUI 控制台的单容器网关">
+</p>
 
-把 [Muse](https://muse.ai/) 接到 QQ、Telegram 和 beUI Web 控制台。一个容器运行消息路由、Web 服务和 Muse 网关，SQLite 保存频道绑定及活动记录。QQ 登录由外部 OneBot v11 实现负责；Telegram 通过 Bot API 长轮询收取消息。
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-17645b.svg?style=flat-square" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-17645b.svg?style=flat-square" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/Docker-Single%20Container-0f4c45.svg?style=flat-square" alt="Docker Single Container">
+  <a href="https://beui.dev/"><img src="https://img.shields.io/badge/WebUI-beUI-14534b.svg?style=flat-square" alt="WebUI: beUI"></a>
+  <a href="https://github.com/nikships/muse-cli"><img src="https://img.shields.io/badge/Upstream-muse--cli%20Noise--XX-244a42.svg?style=flat-square" alt="Upstream: muse-cli"></a>
+</p>
 
-- **日常对话**：管理员私聊默认进入主对话；白名单用户和群组各有独立的侧边对话。群里 `@` 机器人或发送斜杠命令即可触发。
-- **多媒体**：在聊天里收发图片和文件，待回复时显示进度；可将语音转成文字，并按会话设置附上语音回复。
-- **提醒与审批**：Muse 的主动消息可推送到指定频道的管理员；可在 Web 或机器人中处理人工审批。
+<p align="center">
+  <a href="#界面一览">界面一览</a> ·
+  <a href="#核心机制">核心机制</a> ·
+  <a href="#系统架构与代理边界">系统架构</a> ·
+  <a href="#快速启动">快速启动</a> ·
+  <a href="#接入指南">接入指南</a> ·
+  <a href="#出站代理与仅走代理">出站代理</a> ·
+  <a href="#斜杠命令">斜杠命令</a> ·
+  <a href="#开源协议">开源协议</a>
+</p>
 
-## 用 Docker 启动
+**MuseConnect** 是一个面向个人自托管的单容器消息网关：底层复用 `muse-cli` 的加密 **Noise-XX WebSocket** 直连 Meta [`muse.ai`](https://muse.ai/) 个人网关，无需在容器里运行重型无头浏览器，即可把你的个人 Muse 无缝接入 **QQ（OneBot v11）**、**Telegram** 与内置 **[beUI](https://beui.dev/) Web 控制台**。
 
-从项目根目录复制 `.env.example` 为 `.env`（PowerShell 可用 `Copy-Item .env.example .env`）。把 `ADMIN_TOKEN` 改为独立的随机令牌，例如用 `openssl rand -hex 32` 生成。第一次体验可先设 `MUSE_CONNECT_MOCK=true`，保留 QQ 和 Telegram 关闭。
+---
 
-```sh
-# Linux 首次部署时创建数据目录（容器使用 UID/GID 10001）。已有目录请先保留数据并检查写权限。
+## 界面一览
+
+内置控制台基于 **[beUI](https://beui.dev/)** 构建，编译为静态产物直接由同一个单容器托管，支持浅色 / 深色 / 跟随系统主题、Token 鉴权与 SSE 实时事件流。
+
+<p align="center">
+  <img src="./assets/readme/console-overview.png" width="100%" alt="MuseConnect beUI 控制台总览页：展示 Muse 上游网关、QQ/Telegram 渠道、语音多模态与仅走代理状态">
+</p>
+
+| 内置 Web 对话台（主/侧边会话与图文媒体） | 网络代理策略（仅走代理防泄漏与分服务路由） |
+| :---: | :---: |
+| <img src="./assets/readme/console-chat.png" width="100%" alt="MuseConnect Web 对话台：支持主对话与侧边对话切换、过程提示与生成图片预览下载"> | <img src="./assets/readme/console-proxy.png" width="100%" alt="MuseConnect 网络代理页：支持全局开关、仅走代理禁止直连、分服务独立路由与连通性探测"> |
+
+---
+
+## 核心机制
+
+| 能力模块 | 实际工作方式 |
+| :--- | :--- |
+| **轻量协议直连** | 基于 `muse-cli`（`hatch_sess` Cookie + Noise-XX WSS），容器无需 Chromium / VNC；Cookie 可在 Web 控制台在线校验并热更新，失效时主动向管理员告警。 |
+| **主 / 侧边会话与隔离** | 管理员私聊默认直通 Muse **主对话**（与 `muse.ai` 网页端上下文统一），随时可用 `/new`、`/chats`、`/thread`、`/main` 切换侧边对话；其他白名单用户和群聊自动隔离到独立侧边对话，群内需 `@机器人` 或命令触发。 |
+| **流式进度与全能多模态** | 回复过程实时刷新进度（含尾随防抖刷新），纯文本回复完成后快速落地不空等；支持双向图片/文件、OpenAI 兼容语音转写（STT）与内置免费 `edge-tts` 语音回复（`auto` 模式下“发语音才回语音”）。 |
+| **主动推送与人工审批** | 常驻 Watch 监听主对话，定时任务与后台长任务结果按提问来源去重后推送至管理员指定渠道；捕获 Muse 人工审批请求后在 Telegram 内联按钮、QQ `/approve` 与 Web 审批中心同步处理。 |
+| **严格「仅走代理」防泄漏** | 统一 `ProxyManager` 强制 `trust_env=False` 并支持分服务独立代理；开启**仅走代理（`PROXY_ONLY`）**后，除 `NO_PROXY` 本地/内网地址外所有外网请求缺代理即拦截，绝不回退直连暴露本机 IP。 |
+
+---
+
+## 系统架构与代理边界
+
+<p align="center">
+  <img src="./assets/readme/architecture.svg" width="100%" alt="MuseConnect 系统架构图：客户端入口（QQ、Telegram、beUI 控制台）、MuseConnect 单容器核心与代理防泄漏边界、外部上游服务">
+</p>
+
+- **单容器自包含**：多阶段 `Dockerfile` 在构建阶段用 Node 22 编译 `web/` 静态资源，运行阶段仅保留 `python:3.11-slim` + `ffmpeg`，数据全部落在挂载卷 `./data`（SQLite 状态、加密 Cookie 与媒体缓存）。
+- **本地与外网解耦**：外部 NapCatQQ / Lagrange 等本地协议端走 `NO_PROXY` 直连不受代理影响；所有外网出站（`muse.ai`、Telegram API、STT、Edge TTS、外网 QQ 媒体）统一经由 `ProxyManager` 管控并支持 Web 热切换。
+
+---
+
+## 快速启动
+
+### 方式一：Docker 单容器部署（推荐）
+
+```bash
+git clone https://github.com/znc15/MuseConnect.git
+cd MuseConnect
+cp .env.example .env   # PowerShell: Copy-Item .env.example .env
+```
+
+编辑 `.env`，至少将 `ADMIN_TOKEN` 改为强随机令牌（例如 `openssl rand -hex 32`）。首次体验可以先设 `MUSE_CONNECT_MOCK=true` 跑通全流程：
+
+```bash
+# Linux 首次部署建议提前建立数据目录（容器内非 root 用户 UID/GID 为 10001）
 test -d data || sudo install -d -o 10001 -g 10001 -m 0700 data
+
 docker compose up -d --build
 docker compose ps
 ```
 
-Windows 首次部署可用 `New-Item -ItemType Directory data` 创建目录，再运行两条 `docker compose` 命令。镜像用 Node 22 构建前端，用 Python 3.11 运行服务；构建需要支持 Dockerfile 1.19 的 [BuildKit](https://docs.docker.com/reference/dockerfile/#copy---exclude)。
+Windows 宿主机直接执行 `New-Item -ItemType Directory -Force data` 后运行 `docker compose up -d --build`。
 
-打开 [Web 控制台](http://127.0.0.1:8080/)，输入 `ADMIN_TOKEN`。容器内固定监听 `8080`；宿主机有端口冲突时修改 Compose 的左侧端口，例如 `8081:8080`。Cookie、SQLite 与媒体保存在 `./data`，重建容器后继续使用。
+启动后打开 **`http://127.0.0.1:8080`**，输入 `ADMIN_TOKEN` 登录控制台：
+- **模拟模式体验**：在「对话台」发一句「画一张山景图」测试图片回传，或在「总览」底部点击「触发模拟主动推送 / 模拟人工审批」；正式使用时将 `.env` 中的 `MUSE_CONNECT_MOCK` 改为 `false` 并执行 `docker compose up -d`。
+- **健康检查与自检**：
 
-```sh
-docker compose logs --tail=80 muse-connect
-docker compose exec muse-connect muse-connect doctor
+```bash
 curl http://127.0.0.1:8080/healthz
+docker compose exec muse-connect muse-connect doctor
+docker compose logs --tail=80 muse-connect
 ```
 
-`/healthz` 用来检查 HTTP 服务。Muse Cookie、账户连接和频道在线状态在 Web 控制台的状态面板查看。
+### 方式二：本地 Python + Vite 开发运行
 
-## 模拟模式：试一遍完整流程
-
-在模拟模式下，用主对话发送「画一张山景图」查看附件，再新建一个对话检验会话切换。用控制台里的模拟触发功能试主动消息和审批，或发送「创建一个审批」。模拟会话、频道绑定和活动记录随进程重启重置，正式模式的 SQLite 数据独立保留。正式接入时把 `MUSE_CONNECT_MOCK` 改回 `false`，再执行 `docker compose up -d` 载入新配置。
-
-本地开发可用 `uv` 启动后端，前端由 Vite 转发到 `127.0.0.1:8080`：
-
-```sh
+```bash
+# 后端（模拟模式，无需真实账号）
+uv sync
 uv run muse-connect run --mock --host 127.0.0.1 --port 8080
+
+# 前端（另开终端，Vite 自动将 /api、/healthz、/onebot 代理到 127.0.0.1:8080）
+cd web && npm ci && npm run dev
 ```
 
-另开终端执行 `cd web`、`npm ci`、`npm run dev`，打开 Vite 打印的地址。若希望 FastAPI 直接提供前端，运行 `npm run build`，再打开 [本地控制台](http://127.0.0.1:8080/)。
+需要由 FastAPI 直接托管前端静态包时，在 `web/` 目录执行 `npm run build` 即可输出到 `src/muse_connect/web/static/`。
 
-## 登录 Muse 与更新 Cookie
+---
 
-1. 在自己的浏览器中登录 [muse.ai](https://muse.ai/)。
-2. 在开发者工具中打开 **Application → Storage → Cookies → `https://muse.ai`**，复制 `hatch_sess` 的值。也可粘贴包含该项的整段 Cookie（`hatch_sess=…; other=…`）或 JSON。见 [muse-cli 的登录指南](https://pypi.org/project/muse-cli/#description)。
-3. 在 Web 控制台的 Cookie 设置粘贴并保存。网关验证通过后热更新，文件保存到 `data/muse-cli/cookies.txt`。连接状态应显示已认证。
+## 接入指南
 
-也可在终端交互输入；优先使用无参数形式，避免把 Cookie 写进命令历史：
+### 1. 登录 `muse.ai` 与更新 Cookie
 
-```sh
-docker compose exec muse-connect muse-connect login
-docker compose restart muse-connect
+1. 在浏览器登录 [muse.ai](https://muse.ai/)，按 `F12` 打开开发者工具 → **Application → Cookies → `https://muse.ai`**。
+2. 复制 **`hatch_sess`** 的值（也支持整段 `Cookie` 字符串、`{"cookies": {...}}` JSON 或 Netscape `cookies.txt`）。
+3. 打开 Web 控制台的 **Cookie 凭证** 页粘贴并点击「验证并保存」，校验通过后自动热生效并写入 `data/muse-cli/cookies.txt`（权限 `0600`）。
+
+也可以在服务器终端交互输入（不回显，避免写入命令历史）：
+
+```bash
+docker compose exec -it muse-connect muse-connect login
 docker compose exec muse-connect muse-connect status
 ```
 
-直接启动 Python 服务时，对应命令为 `uv run muse-connect login`、`uv run muse-connect status`。用 Web 或 CLI 管理 Cookie 时可将 `.env` 的 `MUSE_COOKIE` 留空。Cookie 失效时，重新登录浏览器并在 Web 更新。
+<details>
+<summary><b>2. 接入 QQ（外部 NapCatQQ / Lagrange.OneBot）</b></summary>
 
-## 接入 QQ：NapCatQQ / Lagrange.OneBot
+先在外部 [NapCatQQ](https://napneko.pages.dev/use/integration) 或 [Lagrange.OneBot](https://lagrangedev.github.io/Lagrange.Doc/v1/Lagrange.OneBot/Config/) 登录机器人 QQ，然后二选一配置连接方向：
 
-先在外部 [NapCatQQ](https://napneko.pages.dev/use/integration) 或 [Lagrange.OneBot](https://lagrangedev.github.io/Lagrange.Doc/v1/Lagrange.OneBot/Config/) 登录机器人 QQ，再按连接方向配置。
-
-### 反向 WebSocket（推荐）
+**反向 WebSocket（推荐）**——MuseConnect 在 `/onebot/v11/ws` 监听，由 NapCat / Lagrange 主动连入：
 
 ```dotenv
 ONEBOT_ENABLED=true
@@ -72,11 +140,9 @@ QQ_ALLOWED_USERS=
 QQ_ALLOWED_GROUPS=
 ```
 
-在 NapCat 的 **网络配置 → WebSocket 客户端** 填入 `ws://<MuseConnect 宿主机地址>:8080/onebot/v11/ws` 和相同令牌。Lagrange 使用 `ReverseWebSocket`，设置 `Host`、`Port`、`Suffix: /onebot/v11/ws` 与 `AccessToken`。若网关和协议端运行在不同容器里，用协议端实际可访问的宿主机地址或容器网络地址。
+在 NapCat **网络配置 → WebSocket 客户端** 填入 `ws://<MuseConnect 地址>:8080/onebot/v11/ws` 与相同 Token；Lagrange 在 `ReverseWebSocket` 中填写对应 `Host`、`Port`、`Suffix: /onebot/v11/ws` 和 `AccessToken`。
 
-### 正向 WebSocket
-
-在 NapCat 开启 **WebSocket 服务端**，或在 Lagrange 配置 `ForwardWebSocket`。MuseConnect 主动连接该地址：
+**正向 WebSocket**——MuseConnect 主动连向外部协议端：
 
 ```dotenv
 ONEBOT_ENABLED=true
@@ -85,53 +151,109 @@ ONEBOT_FORWARD_WS_URL=ws://host.docker.internal:3001
 ONEBOT_ACCESS_TOKEN=替换成协议端配置的令牌
 ```
 
-示例中的 OneBot 服务运行在 Docker 宿主机上，其监听地址须允许容器访问；远程机器或共享容器网络请填对应地址。改完 `.env` 执行 `docker compose up -d`。先确认 Web 状态显示 QQ 在线，再用管理员 QQ 私聊发送 `/help`；群聊还需将群号填入 `QQ_ALLOWED_GROUPS`。如需 QQ 文件上传，请在协议端以相同路径共享媒体目录（默认 `/app/data/media`），供 OneBot 文件接口读取。
+修改 `.env` 后执行 `docker compose up -d`。如需通过 OneBot 接口发送文件，请让协议端可访问同一媒体目录（默认 `/app/data/media`）。
 
-## 接入 Telegram
+</details>
 
-1. 在 Telegram 与 [@BotFather](https://t.me/BotFather) 对话，发送 `/newbot` 创建机器人，将令牌设为 `TELEGRAM_BOT_TOKEN`。参阅 [Telegram 创建机器人指南](https://core.telegram.org/bots/features#creating-a-new-bot)。
-2. 设置 `TELEGRAM_ENABLED=true`，将操作者的数字 User ID 填入 `TELEGRAM_ADMIN_USERS`。其他私聊用户加入 `TELEGRAM_ALLOWED_USERS`，群组加入 `TELEGRAM_ALLOWED_GROUPS`，均支持逗号分隔。可从自己的机器人更新中读取 `message.from.id` 和 `message.chat.id`；群组 Chat ID 保留负号。
-3. 执行 `docker compose up -d`，打开与机器人的私聊，发送 `/help`。群内优先试 `/help@你的机器人用户名`。长轮询与已有 webhook 需二选一；如果机器人曾接入 webhook，在切换时先按 [Bot API 文档](https://core.telegram.org/bots/api#getting-updates)解除旧 webhook。
+<details>
+<summary><b>3. 接入 Telegram（官方 Bot API 长轮询）</b></summary>
 
-Telegram 访问受限时，在[出站代理](#出站代理)中为 Telegram 设置独立代理或使用全局代理。主动消息推送用 `PROACTIVE_PUSH_TARGETS=qq,telegram` 选择频道，接收人为对应频道内的管理员；Web 控制台可查看活动记录。
+1. 在 Telegram 找 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 创建机器人，获取 Bot Token。
+2. 在 `.env` 中配置并启动：
 
-## 出站代理
+```dotenv
+TELEGRAM_ENABLED=true
+TELEGRAM_BOT_TOKEN=123456789:ABCDEF...
+TELEGRAM_ADMIN_USERS=你的数字UserID
+TELEGRAM_ALLOWED_USERS=
+TELEGRAM_ALLOWED_GROUPS=
+PROACTIVE_PUSH_TARGETS=qq,telegram
+```
 
-如果 Muse 和 Telegram 需要代理、国内 STT 可以直连，在 Web 控制台打开 **网络代理**，填入全局代理，将 Muse 和 Telegram 设为 **跟随全局**、STT 设为 **直连**，保持 **仅走代理** 关闭。也可以为任一服务选择 **独立代理**。OneBot 媒体默认直连。
+3. 执行 `docker compose up -d`，私聊机器人发送 `/help` 验证（群聊请确保群 Chat ID 保留负号并填进 `TELEGRAM_ALLOWED_GROUPS`，触发时 `@机器人` 或用 `/help@机器人名`）。若该 Bot 曾配置过 Webhook，切换长轮询前请先取消旧 Webhook。
 
-**仅走代理（严格禁止外部直连）**开启后，外部请求按独立代理或全局代理发送，服务的直连规则会改为使用全局代理。地址缺失、无效或总开关关闭时，请求会在连接前被拦截；代理连不上时，连接失败会直接返回。Loopback 和 `NO_PROXY` 中明确列出的内网地址仍可直连，外网域名和通配符无法放行外部直连。NapCat 本地正向 WebSocket 保持直连；外部正向 WebSocket 采用 OneBot 媒体的代理策略。使用 Docker 服务名提供媒体时，把该名称（如 `napcat`）加入 `NO_PROXY`。
+</details>
 
-在控制台先做 **连通性探测**，检查 Muse、Telegram 和出口 IP，再保存配置。探测可使用未保存的地址；当前启用仅走代理时，探测也会拦截直连。保存后运行时配置写入 SQLite，Muse 网关和 Telegram 客户端热更新，语音与媒体的新请求立即读取新策略。**恢复环境变量配置**可撤销运行时覆盖；模拟模式的配置随进程重启重置。
+<details>
+<summary><b>4. 语音转写（STT）与语音回复（Edge TTS）</b></summary>
 
-首次部署可在 `.env` 中设置 `HTTPS_PROXY=http://host.docker.internal:7890`（容器访问宿主机代理的示例）。全局地址优先使用 `HTTPS_PROXY`，其次 `HTTP_PROXY`；仅填写 `MUSE_PROXY` 时沿用旧版的全局代理行为。`PROXY_ENABLED` 留空会按代理配置自动判断，也可显式设为 `true` 或 `false`；`PROXY_ONLY=true` 从启动起启用严格模式。独立地址分别用 `MUSE_PROXY`、`TELEGRAM_PROXY`、`STT_PROXY`、`TTS_PROXY`、`ONEBOT_MEDIA_PROXY`。全局地址支持 HTTP(S) 和 SOCKS5(H)；Edge TTS 和外部 OneBot 正向 WebSocket 使用 HTTP(S) 代理。全局使用 SOCKS 时，可为这两项配置独立的 HTTP(S) 代理，并选择 `socks5h://` 让 Muse 的域名解析也经由代理。
+- **语音输入（STT）**：兼容任意 OpenAI `/audio/transcriptions` 接口（如 Groq、硅基流动、OpenAI Whisper）：
+  ```dotenv
+  STT_API_BASE_URL=https://api.openai.com/v1
+  STT_API_KEY=你的STT密钥
+  STT_MODEL=whisper-1
+  STT_LANGUAGE=zh
+  ```
+- **语音回复（TTS）**：内置免费 `edge-tts`，无需额外 API Key。`TTS_DEFAULT_MODE` 支持 `auto`（默认：你发语音才回语音）、`on`（每次附带语音）与 `off`（纯文字）。Docker 镜像已内置 `ffmpeg`，Telegram 自动转码为原生 Ogg/Opus 语音条，QQ 发送 MP3。
 
-管理员可在 QQ 或 Telegram 发送 `/proxy` 查看来源和各服务路由，或用 `/proxy only on` / `/proxy only off` 切换严格模式。用命令开启前先配置全局代理。如果 Telegram 本身被拦截，请从 Web 控制台或仍在线的 QQ 调整。`muse-connect doctor` 可检查生效策略和自定义地址格式。界面、命令回复和活动记录均遮盖代理密码；请保管好包含实际配置的 `.env` 和 SQLite 文件。
+</details>
 
-## 语音转写与语音回复
+---
 
-语音输入使用 OpenAI 兼容的 `/audio/transcriptions` 接口。`STT_API_BASE_URL` 填 API 根地址（通常含 `/v1`），同时设置 `STT_API_KEY`、供应商支持的 `STT_MODEL` 与 `STT_LANGUAGE`（默认 `zh`）。转写结果和文字说明一起发送给 Muse。
+## 出站代理与仅走代理
 
-TTS 使用 Edge TTS，`TTS_VOICE` 和 `TTS_RATE` 控制音色及语速。会话默认遵循 `TTS_DEFAULT_MODE`：`auto` 发语音回语音，`on` 每次附语音，`off` 仅文字。Telegram 优先使用 Ogg，QQ 使用 MP3；Docker 镜像包含 FFmpeg。语音合成失败时，文字回复照常发送。
+在 Web 控制台进入 **网络代理**（`/proxy`）即可在线管理全部出站策略，保存后持久化至 SQLite 并热重载 Muse 网关与 Telegram 客户端，**无需重启容器**：
 
-## beUI Web 控制台与命令
+- **仅走代理（严格禁止直连）**：开启后，所有外部请求（Muse、Telegram、STT、TTS、外网 QQ 媒体）均强制经由代理发出，单服务的「直连」规则也会被接管为全局代理；代理缺失、关闭或不可达时直接报错拦截，绝不回退直连。
+- **本地豁免（`NO_PROXY`）**：默认豁免 `localhost,127.0.0.1,::1,host.docker.internal`，保障本地 NapCat 协议端和容器内部通讯不受影响（若用 Docker 服务名提供媒体，可将服务名如 `napcat` 加入 `NO_PROXY`）。
+- **分服务路由与先测后存**：非严格模式下可自由组合（例如 Muse/Telegram 走代理，国内 STT 直连）；点击「测试当前配置连通性」可在保存前实时探测 `muse.ai`、`api.telegram.org` 与出口 IP 及延迟。
+- **鉴权脱敏**：支持 `http://`、`https://`、`socks5://`、`socks5h://` 及带账密代理；界面、日志与命令回复均自动遮盖密码为 `***`，提交未改动的掩码地址会自动保留原密码。
 
-在控制台中选主对话或侧边对话，发送文字、拖入附件、查看媒体和审批。活动流通过 SSE 在线更新；代理应允许长连接并关闭 `/api/events` 的响应缓冲。
+<details>
+<summary><b>环境变量方式预置代理（首次启动即生效）</b></summary>
 
-| 命令 | 用途 | 谁可用 |
-| --- | --- | --- |
-| `/help` | 查看命令、当前会话和语音模式 | 白名单私聊或群聊 |
-| `/new [标题]` | 新建侧边对话并绑定当前聊天 | 白名单私聊或群聊 |
-| `/voice [auto\|on\|off]` | 查看或更改当前聊天的语音模式 | 白名单私聊或群聊 |
-| `/status` | 查看 Muse 网关、在线频道、语音和代理模式 | 管理员 |
-| `/proxy`、`/proxy only on`、`/proxy only off` | 查看代理路由或切换仅走代理 | 管理员 |
-| `/main` | 回到主对话 | 管理员私聊 |
-| `/chats` | 按序号列出会话 | 管理员私聊 |
-| `/thread <序号或ID>`、`/open <序号或ID>` | 切换会话，如 `/chats` 后发送 `/thread 2` | 管理员私聊 |
-| `/approve <审批ID> <yes\|no\|选项ID>` | 提交审批决定，也接受「同意」「拒绝」 | 管理员 |
+```dotenv
+PROXY_ENABLED=true
+PROXY_ONLY=true
+HTTPS_PROXY=http://host.docker.internal:7890
+NO_PROXY=localhost,127.0.0.1,::1,host.docker.internal
 
-## 安全与运维
+# 可选：为单个服务设置独立代理（Edge TTS 与外部 OneBot 正向 WS 需 HTTP/HTTPS 代理）
+MUSE_PROXY=
+TELEGRAM_PROXY=
+STT_PROXY=
+TTS_PROXY=
+ONEBOT_MEDIA_PROXY=
+```
 
-- 分别设置 `ADMIN_TOKEN`、`ONEBOT_ACCESS_TOKEN`；将账号 Cookie、Bot Token 和 STT 密钥当作密码保管。远程访问建议通过 HTTPS、WSS 或内网；仅本机使用时可把 Compose 端口绑定改为 `127.0.0.1:8080:8080`。
-- `ADMIN_TOKEN` 留空时，API 仅允许服务端识别的回环客户端访问。经过 Docker 端口转发或反向代理时，建议显式设置管理令牌。
-- 通用 API 使用 Bearer 请求头；SSE 和媒体地址也接受查询参数令牌。代理日志应省略这些请求的查询字符串。保护并定期备份 `./data`，尤其是 Cookie 文件、SQLite 与已保存的附件。
-- 使用最小的管理员与群白名单。在群内提及机器人时，回复会发到该群；涉及账户状态或敏感审批时优先使用私聊或受保护的 Web 控制台。
+</details>
+
+---
+
+## 斜杠命令
+
+| 命令 | 作用 | 权限范围 |
+| :--- | :--- | :--- |
+| `/help` | 查看命令帮助、当前绑定会话与语音模式 | 白名单私聊 / 群聊 |
+| `/new [标题]` | 新建并切换到一个独立侧边对话 | 白名单私聊 / 群聊 |
+| `/voice [auto\|on\|off]` | 查看或切换当前聊天的语音回复策略 | 白名单私聊 / 群聊 |
+| `/status` | 查看 Muse 网关认证、在线渠道、语音与代理模式 | 管理员 |
+| `/proxy` / `/proxy only on\|off` | 查看各服务代理路由，或远程切换「仅走代理」模式 | 管理员 |
+| `/main` | 切回 Muse 主对话 | 管理员私聊 |
+| `/chats` | 列出最近的 Muse 会话及序号 | 管理员私聊 |
+| `/thread <序号或ID>`（别名 `/open`） | 切换到指定侧边对话 | 管理员私聊 |
+| `/approve <审批ID> <yes\|no\|选项ID>` | 提交 Muse 人工审批决定（亦支持 `同意` / `拒绝`） | 管理员 |
+
+---
+
+## 安全与边界说明
+
+> [!WARNING]
+> **非官方客户端声明**：MuseConnect 经由 [`muse-cli`](https://github.com/nikships/muse-cli) 访问 `muse.ai` 的非官方网关协议，与 Meta / `muse.ai` 无任何官方关联，上游协议变更可能导致功能失效。请仅用于**个人交互式自托管**，勿用于批量抓取、多人共享转售或生产级关键业务。
+
+- **令牌与凭据保护**：`ADMIN_TOKEN` 与 `ONEBOT_ACCESS_TOKEN` 请分别使用高强度随机字符串；如仅本机访问，可将 `docker-compose.yml` 端口改为 `127.0.0.1:8080:8080`。经过反向代理公网暴露时务必启用 HTTPS/WSS，关闭 `/api/events` 的响应缓冲，并在代理访问日志中剔除查询字符串（SSE 与媒体路由使用 `?token=`）。
+- **最小白名单原则**：谨慎配置 `QQ_ADMIN_USERS`、`TELEGRAM_ADMIN_USERS` 与群白名单；敏感审批与账户操作建议只在管理员私聊或受保护的 Web 控制台执行，并定期备份 `./data`。
+
+---
+
+## 致谢与开源协议
+
+### 致谢与第三方声明
+
+- [nikships/muse-cli](https://github.com/nikships/muse-cli) — 提供 `muse.ai` Noise-XX WebSocket 协议传输层。
+- [ana52070/museai-acp](https://github.com/ana52070/museai-acp) — 协议直连免无头浏览器的架构参考。
+- [beUI (`beui.dev`)](https://beui.dev/)、[shadcn/ui](https://ui.shadcn.com/) 与 Manrope 字体 — 控制台组件与排版基础；具体引入清单与第三方许可文本见 [web/THIRD_PARTY.md](./web/THIRD_PARTY.md) 与 [web/public/licenses/](./web/public/licenses/)。
+
+### 开源协议
+
+本项目基于 **[MIT License](./LICENSE)** 开源（`Copyright (c) 2026 znc15`）。`muse.ai`、Meta、QQ、Telegram 等名称及商标归各自所有者所有。

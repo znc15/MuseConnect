@@ -26,7 +26,7 @@ RUN apt-get update \
     && useradd --uid 10001 --gid muse --create-home muse \
     && install -d -o muse -g muse -m 0700 /app/data
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
 RUN pip install --no-cache-dir .
 COPY --from=web-builder /web-static/ /app/src/muse_connect/web/static/

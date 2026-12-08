@@ -4,6 +4,7 @@
 .ruff_cache
 __pycache__
 *.pyc
+assets
 data
 .env
 web/node_modules

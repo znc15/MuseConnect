@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Self-hosted Docker gateway bridging Meta muse.ai to QQ (OneBot v11), Telegram, and a beUI web console."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 dependencies = [
   "muse-cli>=0.3.25",
   "fastapi>=0.115.0",
