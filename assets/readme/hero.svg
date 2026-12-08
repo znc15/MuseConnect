@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="390" viewBox="0 0 1200 390"
+     width="1200" height="400" viewBox="0 0 1200 400"
      role="img" aria-labelledby="hero-title hero-desc">
-  <title id="hero-title">MuseConnect — Meta muse.ai 单容器消息桥接网关</title>
-  <desc id="hero-desc">将 Meta muse.ai 个人智能体通过 Noise-XX WebSocket 协议直连桥接到 QQ（OneBot v11）、Telegram 与 beUI Web 控制台，支持全能多模态与仅走代理防泄漏。</desc>
+  <title id="hero-title">MuseConnect — Meta muse.ai 单容器消息与 ACP 桥接网关</title>
+  <desc id="hero-desc">将 Meta muse.ai 个人智能体通过 Noise-XX WebSocket 协议直连桥接到 QQ、Telegram、beUI 控制台与 ACP v1 IDE，支持主动推送转发与仅走代理防泄漏。</desc>
 
   <defs>
     <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
@@ -20,11 +20,11 @@
   </defs>
 
   <!-- Base canvas (complete dark surface for GitHub light & dark themes) -->
-  <rect x="2" y="2" width="1196" height="386" rx="24" fill="url(#bg-grad)" stroke="#245047" stroke-width="1.5"/>
-  <rect x="640" y="24" width="532" height="342" rx="18" fill="url(#subtle-grid)" opacity="0.55"/>
+  <rect x="2" y="2" width="1196" height="396" rx="24" fill="url(#bg-grad)" stroke="#245047" stroke-width="1.5"/>
+  <rect x="626" y="20" width="550" height="360" rx="18" fill="url(#subtle-grid)" opacity="0.55"/>
 
   <!-- Left column: Project identity & value proposition -->
-  <g id="title-block" transform="translate(56 48)">
+  <g id="title-block" transform="translate(52 46)">
     <!-- Official MuseConnect routing-fork emblem -->
     <g id="brand-mark">
       <rect width="58" height="58" rx="15" fill="#17645b" stroke="#308478" stroke-width="1.5"/>
@@ -36,7 +36,7 @@
     </g>
 
     <!-- Context eyebrow pill -->
-    <rect x="74" y="11" width="386" height="36" rx="18" fill="#133831" stroke="#2c6358" stroke-width="1.2"/>
+    <rect x="74" y="11" width="388" height="36" rx="18" fill="#133831" stroke="#2c6358" stroke-width="1.2"/>
     <circle cx="94" cy="29" r="5" fill="#81e5b6"/>
     <text x="110" y="35" fill="#bfe8da"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
@@ -50,92 +50,105 @@
     <!-- Concrete plain-language value -->
     <text x="0" y="182" fill="#d3ece4"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
-          font-size="24" font-weight="500">把 Meta muse.ai 个人智能体接入 QQ、</text>
-    <text x="0" y="216" fill="#d3ece4"
+          font-size="24" font-weight="500">单容器直连 Meta muse.ai 个人智能体</text>
+    <text x="0" y="218" fill="#d3ece4"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
-          font-size="24" font-weight="500">Telegram 与 beUI 控制台</text>
+          font-size="24" font-weight="500">桥接 QQ、Telegram、Web 与 ACP IDE</text>
 
     <!-- Key capability pills (real mechanisms, >= 18px) -->
-    <g transform="translate(0 250)">
-      <rect x="0" y="0" width="144" height="38" rx="10" fill="#143c35" stroke="#2a6257" stroke-width="1.2"/>
-      <text x="72" y="25" text-anchor="middle" fill="#dcfff3"
+    <g transform="translate(0 256)">
+      <rect x="0" y="0" width="136" height="38" rx="10" fill="#143c35" stroke="#2a6257" stroke-width="1.2"/>
+      <text x="68" y="25" text-anchor="middle" fill="#dcfff3"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18" font-weight="600">无需浏览器</text>
+            font-size="18" font-weight="600">免无头浏览器</text>
 
-      <rect x="158" y="0" width="150" height="38" rx="10" fill="#143c35" stroke="#2a6257" stroke-width="1.2"/>
-      <text x="233" y="25" text-anchor="middle" fill="#dcfff3"
+      <rect x="148" y="0" width="154" height="38" rx="10" fill="#143c35" stroke="#2a6257" stroke-width="1.2"/>
+      <text x="225" y="25" text-anchor="middle" fill="#dcfff3"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18" font-weight="600">语音图文多模态</text>
+            font-size="18" font-weight="600">主动转发与语音</text>
 
-      <rect x="322" y="0" width="176" height="38" rx="10" fill="#2d2412" stroke="#7d5c21" stroke-width="1.2"/>
-      <text x="410" y="25" text-anchor="middle" fill="#f7d594"
+      <rect x="314" y="0" width="174" height="38" rx="10" fill="#2d2412" stroke="#7d5c21" stroke-width="1.2"/>
+      <text x="401" y="25" text-anchor="middle" fill="#f7d594"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
             font-size="18" font-weight="600">仅走代理防泄漏</text>
     </g>
   </g>
 
-  <!-- Right column: Project-native routing topology (Muse -> Router -> 3 surfaces) -->
-  <g id="routing-topology" transform="translate(652 38)">
+  <!-- Right column: Project-native routing topology (Muse -> Router -> 4 surfaces) -->
+  <g id="routing-topology" transform="translate(640 32)">
     <!-- Upstream Muse node -->
-    <rect x="0" y="114" width="174" height="90" rx="14" fill="#12342e" stroke="#367a6d" stroke-width="1.6"/>
-    <circle cx="24" cy="144" r="6" fill="#81e5b6"/>
-    <text x="40" y="151" fill="#f3fbf8"
+    <rect x="0" y="118" width="174" height="90" rx="14" fill="#12342e" stroke="#367a6d" stroke-width="1.6"/>
+    <circle cx="24" cy="148" r="6" fill="#81e5b6"/>
+    <text x="40" y="155" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="22" font-weight="700">muse.ai</text>
-    <text x="20" y="183" fill="#9bc7ba"
+    <text x="20" y="187" fill="#9bc7ba"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           font-size="18">Noise-XX WSS</text>
 
     <!-- Proxy-only cue badge over link -->
-    <rect x="12" y="222" width="150" height="34" rx="17" fill="#292112" stroke="#856324" stroke-width="1.2"/>
-    <text x="87" y="245" text-anchor="middle" fill="#f6d28e"
+    <rect x="12" y="226" width="150" height="34" rx="17" fill="#292112" stroke="#856324" stroke-width="1.2"/>
+    <text x="87" y="249" text-anchor="middle" fill="#f6d28e"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="18" font-weight="600">Proxy-Only</text>
 
-    <!-- Routing fork paths (echoes official MuseConnect mark) -->
-    <path d="M 174 159 L 222 159" stroke="url(#accent-line)" stroke-width="3" fill="none" stroke-linecap="round"/>
-    <path d="M 222 159 C 248 159, 250 56, 282 56" stroke="#81e5b6" stroke-width="2.6" fill="none" stroke-linecap="round"/>
-    <path d="M 222 159 L 282 159" stroke="#81e5b6" stroke-width="2.6" fill="none" stroke-linecap="round"/>
-    <path d="M 222 159 C 248 159, 250 262, 282 262" stroke="#81e5b6" stroke-width="2.6" fill="none" stroke-linecap="round"/>
+    <!-- Routing fork paths (4 balanced branches) -->
+    <path d="M 174 163 L 208 163" stroke="#81e5b6" stroke-width="2.8" fill="none" stroke-linecap="round"/>
+    <path d="M 222 163 C 250 163, 250 42, 282 42" stroke="#81e5b6" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+    <path d="M 222 163 C 250 163, 250 124, 282 124" stroke="#81e5b6" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+    <path d="M 222 163 C 250 163, 250 206, 282 206" stroke="#81e5b6" stroke-width="2.4" fill="none" stroke-linecap="round"/>
+    <path d="M 222 163 C 250 163, 250 288, 282 288" stroke="#81e5b6" stroke-width="2.4" fill="none" stroke-linecap="round"/>
 
     <!-- Center router hub node -->
-    <circle cx="222" cy="159" r="14" fill="#17645b" stroke="#dcfff3" stroke-width="2.4"/>
-    <circle cx="222" cy="159" r="5" fill="#dcfff3"/>
+    <circle cx="222" cy="163" r="14" fill="#17645b" stroke="#dcfff3" stroke-width="2.4"/>
+    <circle cx="222" cy="163" r="5" fill="#dcfff3"/>
 
     <!-- Branch 1: QQ OneBot v11 -->
-    <g transform="translate(282 14)">
-      <rect width="218" height="84" rx="14" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
-      <circle cx="22" cy="34" r="5.5" fill="#81e5b6"/>
-      <text x="38" y="41" fill="#f3fbf8"
+    <g transform="translate(282 6)">
+      <rect width="236" height="72" rx="13" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
+      <circle cx="22" cy="28" r="5" fill="#81e5b6"/>
+      <text x="36" y="34" fill="#f3fbf8"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="22" font-weight="700">QQ · OneBot</text>
-      <text x="22" y="69" fill="#9bc7ba"
-            font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-            font-size="18">NapCat / Lagrange</text>
+            font-size="21" font-weight="700">QQ · OneBot v11</text>
+      <text x="22" y="59" fill="#9bc7ba"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="18">NapCat · 主动推送</text>
     </g>
 
-    <!-- Branch 2: Telegram Bot API -->
-    <g transform="translate(282 117)">
-      <rect width="218" height="84" rx="14" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
-      <circle cx="22" cy="34" r="5.5" fill="#81e5b6"/>
-      <text x="38" y="41" fill="#f3fbf8"
+    <!-- Branch 2: Telegram Native -->
+    <g transform="translate(282 88)">
+      <rect width="236" height="72" rx="13" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
+      <circle cx="22" cy="28" r="5" fill="#81e5b6"/>
+      <text x="36" y="34" fill="#f3fbf8"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="22" font-weight="700">Telegram Bot</text>
-      <text x="22" y="69" fill="#9bc7ba"
+            font-size="21" font-weight="700">Telegram 原生</text>
+      <text x="22" y="59" fill="#9bc7ba"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18">长轮询 · 内联审批</text>
+            font-size="18">命令同步 · 表情 · 话题</text>
     </g>
 
     <!-- Branch 3: beUI Web Console -->
-    <g transform="translate(282 220)">
-      <rect width="218" height="84" rx="14" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
-      <circle cx="22" cy="34" r="5.5" fill="#81e5b6"/>
-      <text x="38" y="41" fill="#f3fbf8"
+    <g transform="translate(282 170)">
+      <rect width="236" height="72" rx="13" fill="#12342e" stroke="#2c6358" stroke-width="1.5"/>
+      <circle cx="22" cy="28" r="5" fill="#81e5b6"/>
+      <text x="36" y="34" fill="#f3fbf8"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="22" font-weight="700">beUI 控制台</text>
-      <text x="22" y="69" fill="#9bc7ba"
+            font-size="21" font-weight="700">beUI 控制台</text>
+      <text x="22" y="59" fill="#9bc7ba"
             font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-            font-size="18">对话台 · 代理 · SSE</text>
+            font-size="18">对话 · 信息 · 推送 · 代理</text>
+    </g>
+
+    <!-- Branch 4: ACP v1 IDE -->
+    <g transform="translate(282 252)">
+      <rect width="236" height="72" rx="13" fill="#12342e" stroke="#367a6d" stroke-width="1.5"/>
+      <circle cx="22" cy="28" r="5" fill="#81e5b6"/>
+      <text x="36" y="34" fill="#f3fbf8"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="21" font-weight="700">ACP v1 · IDE</text>
+      <text x="22" y="59" fill="#9bc7ba"
+            font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+            font-size="18">Zed · Codeg · 远程桥接</text>
     </g>
   </g>
 </svg>

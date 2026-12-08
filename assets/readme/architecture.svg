@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="470" viewBox="0 0 1200 470"
+     width="1200" height="480" viewBox="0 0 1200 480"
      role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">MuseConnect 系统架构与代理边界</title>
-  <desc id="arch-desc">三栏展示客户端入口（QQ、Telegram、beUI 控制台）、MuseConnect 单容器内部路由与统一代理防泄漏边界，以及外部上游（muse.ai、STT、Edge TTS）。</desc>
+  <desc id="arch-desc">展示四类接入端（QQ、Telegram、beUI 控制台、ACP v1 IDE）、MuseConnect 单容器核心与严格代理防泄漏边界，以及外部上游服务。</desc>
 
   <defs>
     <marker id="arrow-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -13,108 +13,106 @@
     </marker>
   </defs>
 
-  <!-- Complete dark canvas so both light & dark GitHub pages keep strong contrast -->
-  <rect x="2" y="2" width="1196" height="466" rx="22" fill="#0b221e" stroke="#245047" stroke-width="1.5"/>
+  <rect x="2" y="2" width="1196" height="476" rx="22" fill="#0b221e" stroke="#245047" stroke-width="1.5"/>
 
   <!-- Column headers -->
-  <text x="48" y="48" fill="#81e5b6"
+  <text x="44" y="46" fill="#81e5b6"
         font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-        font-size="20" font-weight="700">1. 聊天端与控制台</text>
-  <text x="386" y="48" fill="#81e5b6"
+        font-size="20" font-weight="700">1. 客户端入口</text>
+  <text x="382" y="46" fill="#81e5b6"
         font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
         font-size="20" font-weight="700">2. MuseConnect 单容器 (Python 3.11 + beUI)</text>
-  <text x="908" y="48" fill="#f5c36c"
+  <text x="908" y="46" fill="#f5c36c"
         font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
         font-size="20" font-weight="700">3. 外部上游服务</text>
 
-  <!-- Column 1: Client surfaces -->
-  <g id="col-clients" transform="translate(48 72)">
-    <rect x="0" y="0" width="276" height="106" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
-    <text x="22" y="38" fill="#f3fbf8"
+  <!-- Column 1: 4 Client surfaces -->
+  <g id="col-clients" transform="translate(44 68)">
+    <rect x="0" y="0" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
+    <text x="20" y="34" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="22" font-weight="700">QQ (OneBot v11)</text>
-    <text x="22" y="68" fill="#a7cec2"
+          font-size="21" font-weight="700">QQ (OneBot v11)</text>
+    <text x="20" y="64" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">外部 NapCat / Lagrange</text>
-    <text x="22" y="93" fill="#81e5b6"
-          font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
-          font-size="18">正/反向 WS · 本地直连</text>
+          font-size="18">NapCat / Lagrange · WS</text>
 
-    <rect x="0" y="130" width="276" height="106" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
-    <text x="22" y="168" fill="#f3fbf8"
+    <rect x="0" y="98" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
+    <text x="20" y="132" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="22" font-weight="700">Telegram Bot</text>
-    <text x="22" y="198" fill="#a7cec2"
+          font-size="21" font-weight="700">Telegram Bot</text>
+    <text x="20" y="162" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">官方 Bot API 长轮询</text>
-    <text x="22" y="223" fill="#81e5b6"
-          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">流式进度 · 内联审批</text>
+          font-size="18">HTML · 表情审批 · 话题</text>
 
-    <rect x="0" y="260" width="276" height="106" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
-    <text x="22" y="298" fill="#f3fbf8"
+    <rect x="0" y="196" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
+    <text x="20" y="230" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="22" font-weight="700">beUI Web 控制台</text>
-    <text x="22" y="328" fill="#a7cec2"
+          font-size="21" font-weight="700">beUI Web 控制台</text>
+    <text x="20" y="260" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">Token 鉴权 · 在线对话台</text>
-    <text x="22" y="353" fill="#81e5b6"
+          font-size="18">对话 · 信息 · 推送 · 代理</text>
+
+    <rect x="0" y="294" width="276" height="82" rx="13" fill="#12332d" stroke="#367a6d" stroke-width="1.5"/>
+    <text x="20" y="328" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">Cookie / 代理热更新</text>
+          font-size="21" font-weight="700">ACP v1 IDE</text>
+    <text x="20" y="358" fill="#a7cec2"
+          font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
+          font-size="18">Zed / Codeg · 本地或桥接</text>
   </g>
 
   <!-- Column 2: Single-container core -->
-  <g id="col-core" transform="translate(386 72)">
-    <rect x="0" y="0" width="460" height="366" rx="18" fill="#0f2c27" stroke="#357a6d" stroke-width="1.8" stroke-dasharray="7 5"/>
+  <g id="col-core" transform="translate(382 68)">
+    <rect x="0" y="0" width="464" height="376" rx="18" fill="#0f2c27" stroke="#357a6d" stroke-width="1.8" stroke-dasharray="7 5"/>
 
-    <!-- Row 1: Router & ACL -->
-    <rect x="20" y="20" width="420" height="86" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
-    <text x="40" y="54" fill="#f3fbf8"
+    <!-- Row 1: Router & ACP Bridge -->
+    <rect x="20" y="20" width="424" height="88" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
+    <text x="38" y="54" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">核心路由 · 白名单与会话隔离</text>
-    <text x="40" y="85" fill="#b4d9ce"
+          font-size="21" font-weight="700">核心路由 · 会话隔离与 ACP 桥接</text>
+    <text x="38" y="86" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">管理员私聊直通主对话 · 群聊 @ 触发自动隔离</text>
+          font-size="18">主/侧边会话 · /info 查询 · /api/acp 远端桥接</text>
 
-    <!-- Row 2: Multimodal + Watch -->
-    <rect x="20" y="124" width="202" height="104" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
-    <text x="36" y="158" fill="#f3fbf8"
+    <!-- Row 2: Multimodal + Watch/Push -->
+    <rect x="20" y="126" width="204" height="106" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
+    <text x="36" y="160" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="20" font-weight="700">多模态媒体管线</text>
-    <text x="36" y="186" fill="#b4d9ce"
+    <text x="36" y="190" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">图片/文件双向收发</text>
-    <text x="36" y="212" fill="#b4d9ce"
+          font-size="18">图片/贴纸/文件收发</text>
+    <text x="36" y="216" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="18">STT · TTS · FFmpeg</text>
 
-    <rect x="238" y="124" width="202" height="104" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
-    <text x="254" y="158" fill="#f3fbf8"
+    <rect x="240" y="126" width="204" height="106" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
+    <text x="256" y="160" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="20" font-weight="700">SQLite &amp; Watch</text>
-    <text x="254" y="186" fill="#b4d9ce"
+          font-size="20" font-weight="700">主动推送 &amp; Watch</text>
+    <text x="256" y="190" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">主动推送 · 去重游标</text>
-    <text x="254" y="212" fill="#b4d9ce"
+          font-size="18">主/子对话去重转发</text>
+    <text x="256" y="216" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">审批捕获 · 失效告警</text>
+          font-size="18">群/话题订阅 · 审批</text>
 
     <!-- Row 3: Strict Proxy Boundary -->
-    <rect x="20" y="246" width="420" height="100" rx="12" fill="#2a2212" stroke="#8f6b28" stroke-width="1.6"/>
-    <text x="40" y="280" fill="#f9d999"
+    <rect x="20" y="250" width="424" height="106" rx="12" fill="#2a2212" stroke="#8f6b28" stroke-width="1.6"/>
+    <text x="38" y="284" fill="#f9d999"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">统一 ProxyManager 出口防泄漏边界</text>
-    <text x="40" y="308" fill="#e8cfa0"
+          font-size="21" font-weight="700">统一 ProxyManager 防泄漏边界</text>
+    <text x="38" y="314" fill="#e8cfa0"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">分服务路由 · trust_env=False · 支持热切换</text>
-    <text x="40" y="333" fill="#f5c36c"
+          font-size="18">分服务路由 · trust_env=False · Web 热切换</text>
+    <text x="38" y="340" fill="#f5c36c"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">仅走代理开启时，缺代理直接拦截绝不回退直连</text>
+          font-size="18">开启仅走代理时缺代理即拦截，绝不回退直连</text>
   </g>
 
   <!-- Column 3: External upstreams -->
-  <g id="col-upstreams" transform="translate(908 72)">
-    <rect x="0" y="0" width="244" height="114" rx="14" fill="#12332d" stroke="#8f6b28" stroke-width="1.6"/>
+  <g id="col-upstreams" transform="translate(908 68)">
+    <rect x="0" y="0" width="248" height="114" rx="14" fill="#12332d" stroke="#8f6b28" stroke-width="1.6"/>
     <text x="20" y="38" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="22" font-weight="700">Meta muse.ai</text>
@@ -123,35 +121,36 @@
           font-size="18">Noise-XX over WSS</text>
     <text x="20" y="96" fill="#f5c36c"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">主/侧边对话 · 媒体</text>
+          font-size="18">对话 · 任务 · 邮件 · 媒体</text>
 
-    <rect x="0" y="138" width="244" height="98" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
+    <rect x="0" y="138" width="248" height="104" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="176" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="22" font-weight="700">STT 语音转写</text>
-    <text x="20" y="208" fill="#a7cec2"
+    <text x="20" y="210" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="18">OpenAI 兼容接口</text>
 
-    <rect x="0" y="260" width="244" height="106" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
-    <text x="20" y="298" fill="#f3fbf8"
+    <rect x="0" y="266" width="248" height="110" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
+    <text x="20" y="304" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="22" font-weight="700">Edge TTS</text>
-    <text x="20" y="328" fill="#a7cec2"
+    <text x="20" y="334" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="18">内置免费人声合成</text>
-    <text x="20" y="353" fill="#81e5b6"
+    <text x="20" y="360" fill="#81e5b6"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           font-size="18">Ogg / MP3 自动转码</text>
   </g>
 
   <!-- Connectors: Clients <-> Core -->
-  <line x1="324" y1="125" x2="380" y2="125" stroke="#81e5b6" stroke-width="2.5" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
-  <line x1="324" y1="255" x2="380" y2="255" stroke="#81e5b6" stroke-width="2.5" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
-  <line x1="324" y1="385" x2="380" y2="385" stroke="#81e5b6" stroke-width="2.5" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
+  <line x1="322" y1="109" x2="376" y2="109" stroke="#81e5b6" stroke-width="2.4" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
+  <line x1="322" y1="207" x2="376" y2="207" stroke="#81e5b6" stroke-width="2.4" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
+  <line x1="322" y1="305" x2="376" y2="305" stroke="#81e5b6" stroke-width="2.4" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
+  <line x1="322" y1="403" x2="376" y2="403" stroke="#81e5b6" stroke-width="2.4" marker-start="url(#arrow-mint)" marker-end="url(#arrow-mint)"/>
 
   <!-- Connectors: Core <-> Upstreams (via Proxy boundary) -->
-  <line x1="848" y1="129" x2="902" y2="129" stroke="#f5c36c" stroke-width="2.6" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)"/>
-  <line x1="848" y1="259" x2="902" y2="259" stroke="#f5c36c" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
-  <line x1="848" y1="385" x2="902" y2="385" stroke="#f5c36c" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
+  <line x1="848" y1="125" x2="902" y2="125" stroke="#f5c36c" stroke-width="2.6" marker-start="url(#arrow-amber)" marker-end="url(#arrow-amber)"/>
+  <line x1="848" y1="258" x2="902" y2="258" stroke="#f5c36c" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
+  <line x1="848" y1="389" x2="902" y2="389" stroke="#f5c36c" stroke-width="2.5" marker-end="url(#arrow-amber)"/>
 </svg>
