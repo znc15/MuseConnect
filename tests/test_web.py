@@ -16,7 +16,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from muse_connect import main
+from muse_connect import __version__, main
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
@@ -123,7 +123,7 @@ def test_health_and_verify_contract(web: tuple[TestClient, AppContext]) -> None:
     client, _ = web
     assert client.get("/healthz").json() == {
         "ok": True,
-        "version": "0.1.0",
+        "version": __version__,
         "mock_mode": True,
         "auth_required": True,
     }
@@ -191,7 +191,7 @@ def test_status_reports_live_config_pending_approvals_and_bindings(
     response = client.get("/api/status", headers=_HEADERS)
     assert response.status_code == 200
     assert response.json() == {
-        "version": "0.1.0",
+        "version": __version__,
         "mock_mode": True,
         "gateway": context.muse.status_value.model_dump(mode="json"),
         "channels": [
