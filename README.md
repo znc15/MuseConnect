@@ -253,6 +253,7 @@ ONEBOT_MEDIA_PROXY=
 - [nikships/muse-cli](https://github.com/nikships/muse-cli) — 提供 `muse.ai` Noise-XX WebSocket 协议传输层。
 - [ana52070/museai-acp](https://github.com/ana52070/museai-acp) — 协议直连免无头浏览器的架构参考。
 - [beUI (`beui.dev`)](https://beui.dev/)、[shadcn/ui](https://ui.shadcn.com/) 与 Manrope 字体 — 控制台组件与排版基础；具体引入清单与第三方许可文本见 [web/THIRD_PARTY.md](./web/THIRD_PARTY.md) 与 [web/public/licenses/](./web/public/licenses/)。
+- [LinuxDO](https://linux.do) 感谢Linuxdo提供宣传平台
 
 ### 开源协议
 
