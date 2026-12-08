@@ -25,6 +25,7 @@ from muse_connect.core.push import (
     parse_thread_id_from_conversation_key,
 )
 from muse_connect.models import (
+    IM_CHANNELS,
     ApprovalRequest,
     Attachment,
     AttachmentKind,
@@ -116,6 +117,15 @@ _PUSH_USAGE = (
 )
 
 
+def _outbound_chunks(text: str, channel: ChannelType) -> list[str]:
+    if not text.strip():
+        return []
+    if channel in (ChannelType.QQ, ChannelType.TELEGRAM, ChannelType.WEB):
+        return format_for_channel(text, channel)
+    # The other IM adapters apply their own platform limits when sending.
+    return [text]
+
+
 def _uptime_text(started_at: datetime) -> str:
     minutes, seconds = divmod(max(0, int((utc_now() - started_at).total_seconds())), 60)
     if minutes == 0:
@@ -179,15 +189,14 @@ class MessageRouter:
         self._settled_approvals: dict[str, str] = {}
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
-        if channel == ChannelType.QQ:
-            return self.settings.qq_admins, self.settings.qq_users, self.settings.qq_groups
-        if channel == ChannelType.TELEGRAM:
-            return (
-                self.settings.telegram_admins,
-                self.settings.telegram_users,
-                self.settings.telegram_groups,
-            )
-        return set(), set(), set()
+        if channel not in IM_CHANNELS:
+            return set(), set(), set()
+        prefix = channel.value
+        return (
+            getattr(self.settings, f"{prefix}_admins"),
+            getattr(self.settings, f"{prefix}_users"),
+            getattr(self.settings, f"{prefix}_groups"),
+        )
 
     def _is_admin(self, channel: ChannelType, user_id: str) -> bool:
         return user_id in self._allowlists(channel)[0]
@@ -889,7 +898,7 @@ class MessageRouter:
             if not progress_id or not detail or detail == last_detail:
                 return
             last_edit, last_detail = monotonic(), detail
-            chunks = format_for_channel(f"{_THINKING}\n{detail}", message.channel)
+            chunks = _outbound_chunks(f"{_THINKING}\n{detail}", message.channel)
             if chunks:
                 await self._edit(adapter, message.chat_id, progress_id, chunks[0], message.scope)
 
@@ -1044,7 +1053,7 @@ class MessageRouter:
         progress_id: str | None = None,
         buttons: list[list[dict[str, str]]] | None = None,
     ) -> None:
-        chunks = format_for_channel(text, adapter.channel_type) if text.strip() else []
+        chunks = _outbound_chunks(text, adapter.channel_type)
         if progress_id:
             if (
                 not attachments

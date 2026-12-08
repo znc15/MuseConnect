@@ -4,6 +4,7 @@ import {
   ShieldCheck, SquareTerminal, Trash2,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
+import { copyText } from "@/components/console/copy";
 import { Badge, Busy, EmptyState, Trouble, type Notify } from "@/components/console/primitives";
 import { Button } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
@@ -65,35 +66,6 @@ function CodePreview({ value }: { value: string }) {
     const indent = line.length - line.trimStart().length + 2;
     return <span key={index} style={{ paddingInlineStart: indent + "ch", textIndent: -indent + "ch" }}>{line}</span>;
   })}</code></pre>;
-}
-
-async function copyText(value: string, title: string, notify: Notify) {
-  try {
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(value);
-    } else {
-      // A self-hosted Docker console may be opened over plain HTTP on a LAN.
-      const active = document.activeElement;
-      const buffer = document.createElement("textarea");
-      buffer.className = "acp-copy-buffer";
-      buffer.readOnly = true;
-      buffer.value = value;
-      document.body.append(buffer);
-      try {
-        buffer.focus({ preventScroll: true });
-        buffer.select();
-        if (!document.execCommand("copy")) throw new Error("Clipboard unavailable");
-      } finally {
-        buffer.remove();
-        if (active instanceof HTMLElement) active.focus({ preventScroll: true });
-      }
-    }
-    notify({ title, status: "success" });
-    return true;
-  } catch {
-    notify({ title: "复制失败", description: "请检查浏览器的剪贴板权限后重试。", status: "error" });
-    return false;
-  }
 }
 
 function AcpSnapshot({ status }: { status: AcpStatusResponse }) {

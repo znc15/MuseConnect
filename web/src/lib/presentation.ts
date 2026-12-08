@@ -1,4 +1,5 @@
 import type { GatewayStatus, MuseSession } from "./contracts";
+export { channelLabel } from "./channels";
 
 const clock = new Intl.DateTimeFormat("zh-CN", { hourCycle: "h23", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const stamp = new Intl.DateTimeFormat("zh-CN", {
@@ -14,7 +15,7 @@ function displayDate(format: Intl.DateTimeFormat, value: string | number | Date)
 export const timeLabel = (value: string | number | Date) => displayDate(clock, value);
 export const stampLabel = (value: string | number | Date) => displayDate(stamp, value);
 export const dayLabel = (value: string | number | Date) => displayDate(day, value);
-export const channelLabel = (channel: string) => ({ qq: "QQ", telegram: "Telegram", web: "网页" })[channel] ?? channel;
+export const versionLabel = (version: string) => `v${version.replace(/^v/i, "")}`;
 export const sessionTitle = (session: MuseSession) => session.is_main ? "主对话" : session.title || "未命名对话";
 
 export function cookieStatus(gateway: GatewayStatus | undefined) {

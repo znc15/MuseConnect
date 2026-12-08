@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
-  Activity, BellRing, ChevronDown, CircleAlert, ListChecks, LoaderCircle, MessagesSquare,
+  Activity, BellRing, ChevronDown, CircleAlert, ListChecks, LoaderCircle,
   Plus, RadioTower, RefreshCw, Save, Send, SlidersHorizontal, Trash2, UsersRound, type LucideIcon,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
@@ -10,10 +10,11 @@ import { Checkbox } from "@/components/motion/checkbox";
 import { Input } from "@/components/motion/input";
 import { useResource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
+import { channelLabel, channelState, imChannels, imPlatforms, isImChannel } from "@/lib/channels";
 import type {
-  ProactiveForwardMode, ProactivePushConfig, PushConfigResponse, PushResolvedTarget, PushRoute, PushSendResponse,
+  ImChannel, ProactiveForwardMode, ProactivePushConfig, PushConfigResponse, PushResolvedTarget, PushRoute, PushSendResponse,
 } from "@/lib/contracts";
-import { channelLabel, stampLabel } from "@/lib/presentation";
+import { stampLabel } from "@/lib/presentation";
 
 const forwardModes = {
   all_unhandled: {
@@ -30,14 +31,14 @@ const policyOptions = [
   { field: "watch_bound_sessions", label: "同步监听已绑定子对话" },
   { field: "include_source_prefix", label: "附加 [Muse 主动消息] 来源前缀" },
 ] as const;
-const channelOptions = [{ value: "telegram", label: "Telegram" }, { value: "qq", label: "QQ" }] as const;
+const channelOptions = imChannels.map((value) => ({ value, label: imPlatforms[value].label }));
 const scopeOptions = [{ value: "private", label: "私聊" }, { value: "group", label: "群聊" }] as const;
-const sendOptions = [
+type SendScope = ImChannel | "all" | "target";
+const sendOptions: ReadonlyArray<{ value: SendScope; label: string }> = [
   { value: "all", label: "全部已开启 IM" },
-  { value: "qq", label: "仅 QQ" },
-  { value: "telegram", label: "仅 Telegram" },
+  ...channelOptions.map(({ value, label }) => ({ value, label: `仅 ${label}` })),
   { value: "target", label: "指定单个目标" },
-] as const;
+];
 const sourceLabels: Record<string, string> = {
   route: "自定义订阅", admin: "管理员", allowed_fallback: "自动回退",
 };
@@ -51,7 +52,6 @@ type AddressDraft = Omit<Address, "thread_id"> & { thread_id: string };
 type Target = Omit<PushResolvedTarget, "source">;
 type RouteEdit = { kind: "add" | "toggle" | "remove"; route: PushRoute };
 type ConfigEdit = RouteEdit | { kind: "policy"; patch: PolicyPatch };
-type SendScope = typeof sendOptions[number]["value"];
 
 const emptyAddress: AddressDraft = { channel: "telegram", scope: "private", chat_id: "", thread_id: "" };
 const changeLabels = {
@@ -62,13 +62,14 @@ const changeLabels = {
 };
 
 function hasTopic({ channel, scope }: AddressDraft) {
-  return channel === "telegram" && scope === "group";
+  return (channel === "telegram" || channel === "feishu") && scope === "group";
 }
 
 function addressPayload(value: AddressDraft): Address {
+  const topic = value.thread_id.trim();
   return {
     channel: value.channel, scope: value.scope, chat_id: value.chat_id.trim(),
-    thread_id: hasTopic(value) ? value.thread_id.trim().replace(/^0+/, "") || null : null,
+    thread_id: hasTopic(value) ? (value.channel === "telegram" ? topic.replace(/^0+/, "") : topic) || null : null,
   };
 }
 
@@ -124,7 +125,7 @@ function PushToggle({ label, accessibleName, checked, disabled, compact, onChang
 
 function PushSnapshot({ data }: { data: PushConfigResponse }) {
   const { config, channels, watcher, resolved_targets: targets } = data;
-  const selected = channels.filter(({ channel }) => config.channels.includes(channel));
+  const selected = config.channels;
   return (
     <section className="info-snapshot push-snapshot" aria-label="推送运行状态">
       <dl className="panel info-kpi-grid">
@@ -138,8 +139,8 @@ function PushSnapshot({ data }: { data: PushConfigResponse }) {
         <div className="info-kpi">
           <dt><RadioTower size={16} aria-hidden="true" />已开启转发渠道</dt>
           <dd>
-            <span className="info-kpi-value push-channel-value">{selected.map(({ channel }) => channelLabel(channel)).join(" · ") || "未选择"}</span>
-            {!!selected.length && <p className="info-kpi-detail">{selected.filter(({ enabled, connected }) => enabled && connected).length} 个在线</p>}
+            <span className="info-kpi-value push-channel-value">{selected.map(channelLabel).join(" · ") || "未选择"}</span>
+            {!!selected.length && <p className="info-kpi-detail">{channels.filter(({ channel, enabled, connected }) => selected.includes(channel) && enabled && connected).length} 个在线</p>}
           </dd>
         </div>
         <div className="info-kpi">
@@ -197,24 +198,28 @@ function PolicyPanel({ data, busy, saving, onSave }: {
             <PushToggle label="开启 Muse 主动消息自动转发" checked={draft.enabled} disabled={busy}
               onChange={(enabled) => change("enabled", enabled)} />
             <ul className="push-channel-list" aria-label="IM 转发渠道">
-              {data.channels.filter(({ channel }) => channel === "qq" || channel === "telegram").map((channel) => {
-                const name = channelLabel(channel.channel);
-                const Icon = channel.channel === "qq" ? MessagesSquare : Send;
-                return <li className="push-channel" key={channel.channel}>
+              {imChannels.map((channel) => {
+                const diagnostic = data.channels.find((item) => item.channel === channel);
+                const { label: name, icon: Icon } = imPlatforms[channel];
+                const state = channelState(diagnostic);
+                return <li className="push-channel" key={channel}>
                   <div className="push-channel-line">
                     <span className="icon-tile"><Icon size={16} aria-hidden="true" /></span>
-                    <div className="push-channel-name"><h3>{name}</h3><p>已解析 {channel.resolved_targets_count} 个目标</p></div>
-                    <Badge tone={!channel.enabled ? "neutral" : channel.connected ? "success" : "warning"}>
-                      {!channel.enabled ? "未启用" : channel.connected ? "已连接" : "未连接"}
-                    </Badge>
+                    <div className="push-channel-name">
+                      <h3>{name}</h3>
+                      <div className="push-channel-meta">
+                        <Badge tone={state.tone}>{state.id === "waiting" ? "未连接" : state.label}</Badge>
+                        {diagnostic && <span>{diagnostic.resolved_targets_count} 个目标</span>}
+                      </div>
+                    </div>
                     <PushToggle label="转发" accessibleName={`${name} 转发`} compact
-                      checked={draft.channels.includes(channel.channel)} disabled={busy}
+                      checked={draft.channels.includes(channel)} disabled={busy}
                       onChange={(enabled) => change("channels", enabled
-                        ? [...draft.channels, channel.channel]
-                        : draft.channels.filter((value) => value !== channel.channel))} />
+                        ? [...draft.channels, channel]
+                        : draft.channels.filter((value) => value !== channel))} />
                   </div>
-                  {channel.warning && <div className="proxy-callout push-channel-warning">
-                    <CircleAlert size={16} aria-hidden="true" /><span>{channel.warning}</span>
+                  {diagnostic?.warning && <div className="proxy-callout push-channel-warning">
+                    <CircleAlert size={16} aria-hidden="true" /><span>{diagnostic.warning}</span>
                   </div>}
                 </li>;
               })}
@@ -273,8 +278,9 @@ function AddressFields({ value, busy, onChange, children }: {
 }) {
   const update = (patch: Partial<AddressDraft>) => {
     const next = { ...value, ...patch };
-    onChange(hasTopic(next) ? next : { ...next, thread_id: "" });
+    onChange(next.channel === value.channel && hasTopic(next) ? next : { ...next, thread_id: "" });
   };
+  const telegramTopic = value.channel === "telegram";
   return (
     <div className="push-address-fields">
       <PushSelect label="渠道" value={value.channel} options={channelOptions} disabled={busy}
@@ -285,8 +291,10 @@ function AddressFields({ value, busy, onChange, children }: {
         autoComplete="off" autoCapitalize="off" spellCheck={false} pattern="[^:]+"
         title="请输入有效的聊天 ID" classNames={fieldClasses} onChange={(chat_id) => update({ chat_id })} />
       {hasTopic(value) && <Input label="话题 ID（选填）" value={value.thread_id} readOnly={busy}
-        inputMode="numeric" autoComplete="off" pattern={"\\s*(?:\\d*[1-9]\\d*)?\\s*"}
-        title="请输入正整数话题 ID" classNames={fieldClasses} onChange={(thread_id) => update({ thread_id })} />}
+        inputMode={telegramTopic ? "numeric" : undefined} autoComplete="off" spellCheck={false}
+        pattern={telegramTopic ? "\\s*(?:\\d*[1-9]\\d*)?\\s*" : "\\s*(?:[^:\\s]+)?\\s*"}
+        title={telegramTopic ? "请输入正整数话题 ID" : "请输入飞书话题 ID"}
+        classNames={fieldClasses} onChange={(thread_id) => update({ thread_id })} />}
       {children}
     </div>
   );
@@ -352,7 +360,7 @@ function RecipientPanel({ data, busy, adding, onEdit }: {
             classNames={fieldClasses} onChange={setLabel} />
         </AddressFields>
         <div className="push-form-actions push-add-actions">
-          <p className="push-support">在 QQ 或 Telegram 私聊、群聊或话题内发送 <code>/push here</code> 也可订阅当前会话。</p>
+          <p className="push-support">也可在机器人会话中发送 <code>/push here</code>，订阅当前会话。</p>
           <Button type="submit" className="action-button" disabled={busy || !address.chat_id.trim()} aria-busy={adding}>
             <ActionIcon icon={Plus} busy={adding} />添加目标
           </Button>
@@ -432,7 +440,7 @@ function SendPanel({ api, notify }: { api: ConsoleApi; notify: Notify }) {
     try {
       const response = await api.sendPushMessage({
         text: text.trim(),
-        channels: scope === "qq" || scope === "telegram" ? [scope] : null,
+        channels: isImChannel(scope) ? [scope] : null,
         include_prefix: includePrefix,
         target,
       });

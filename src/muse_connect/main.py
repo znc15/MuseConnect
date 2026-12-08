@@ -14,20 +14,31 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import FastAPI
 
 from muse_connect import __version__
-from muse_connect.channels.base import ChannelRegistry
+from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.push import PushConfigManager
 from muse_connect.core.router import MessageRouter
-from muse_connect.models import GatewayStatus, MuseMessage, PollEventsResult, utc_now
+from muse_connect.core.settings_manager import RuntimeSettingsManager
+from muse_connect.core.updater import UpdateChecker
+from muse_connect.models import (
+    IM_CHANNELS,
+    ChannelType,
+    GatewayStatus,
+    MuseMessage,
+    PollEventsResult,
+    utc_now,
+)
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
 from muse_connect.proxy import (
+    ProxyChangeCallback,
+    ProxyConfig,
     ProxyManager,
     ProxyRequiredError,
     ProxyValidationError,
@@ -36,6 +47,12 @@ from muse_connect.proxy import (
 )
 from muse_connect.store import StateStore
 from muse_connect.web.app import AppContext, create_app
+
+if TYPE_CHECKING:
+    from muse_connect.channels.onebot_v11 import OneBotV11Adapter
+    from muse_connect.muse.watcher import MuseWatcher
+
+_LOG = logging.getLogger(__name__)
 
 
 def _build_gateway(settings: Settings, *, proxy_manager: ProxyManager) -> MuseClient:
@@ -68,6 +85,159 @@ class _WatcherGateway:
         return getattr(self.router.muse, name)
 
 
+class ChannelLifecycleManager:
+    """Own the live IM adapters and their proxy subscriptions."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        channels: ChannelRegistry,
+        router: MessageRouter,
+        proxy_manager: ProxyManager,
+        watcher: MuseWatcher | None = None,
+        *,
+        context: AppContext | None = None,
+    ) -> None:
+        self.settings = settings
+        self.channels = channels
+        self.router = router
+        self.proxy_manager = proxy_manager
+        self.watcher = watcher
+        self._context = context
+        self._lock = asyncio.Lock()
+        self._proxy_listeners: dict[ChannelType, ProxyChangeCallback] = {}
+        self._prepared: set[ChannelType] = set()
+        self._managed: dict[ChannelType, ChannelAdapter] = {}
+
+    def _is_enabled(self, channel_type: ChannelType) -> bool:
+        return {
+            ChannelType.QQ: self.settings.onebot_enabled,
+            ChannelType.QQ_BOT: self.settings.qq_bot_enabled,
+            ChannelType.TELEGRAM: self.settings.telegram_enabled,
+            ChannelType.FEISHU: self.settings.feishu_enabled,
+            ChannelType.DINGTALK: self.settings.dingtalk_enabled,
+            ChannelType.DISCORD: self.settings.discord_enabled,
+        }.get(channel_type, False)
+
+    def _build_adapter(self, channel_type: ChannelType) -> ChannelAdapter:
+        match channel_type:
+            case ChannelType.QQ:
+                from muse_connect.channels.onebot_v11 import OneBotV11Adapter
+
+                return OneBotV11Adapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.QQ_BOT:
+                from muse_connect.channels.qq_bot import QQBotAdapter
+
+                return QQBotAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.TELEGRAM:
+                from muse_connect.channels.telegram import TelegramAdapter
+
+                return TelegramAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.FEISHU:
+                from muse_connect.channels.feishu import FeishuAdapter
+
+                return FeishuAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.DINGTALK:
+                from muse_connect.channels.dingtalk import DingTalkAdapter
+
+                return DingTalkAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.DISCORD:
+                from muse_connect.channels.discord import DiscordAdapter
+
+                return DiscordAdapter(self.settings, proxy_manager=self.proxy_manager)
+        raise ValueError(f"Unsupported IM channel: {channel_type}")
+
+    def _register_adapter(self, channel_type: ChannelType) -> ChannelAdapter:
+        adapter = self._build_adapter(channel_type)
+        adapter.set_inbound_handler(self.router.handle_inbound)
+        if (handle_reaction := getattr(self.router, "handle_reaction", None)) is not None:
+            adapter.set_reaction_handler(handle_reaction)
+        self.channels.register(adapter)
+        self._managed[channel_type] = adapter
+        if channel_type == ChannelType.QQ and self._context is not None:
+            self._context.onebot_adapter = cast("OneBotV11Adapter", adapter)
+        return adapter
+
+    def prepare_legacy_channels(self) -> None:
+        # Preserve assembly-time access to the original channels. Boot creates
+        # the live adapters after loading persisted settings and proxy policy.
+        for channel_type in (ChannelType.QQ, ChannelType.TELEGRAM):
+            if self._is_enabled(channel_type):
+                self._register_adapter(channel_type)
+                self._prepared.add(channel_type)
+
+    def _unregister_adapter(self, channel_type: ChannelType) -> ChannelAdapter | None:
+        callback = self._proxy_listeners.pop(channel_type, None)
+        if callback is not None:
+            self.proxy_manager.remove_change_listener(callback)
+        self._prepared.discard(channel_type)
+        self._managed.pop(channel_type, None)
+        adapter = self.channels.unregister(channel_type)
+        if channel_type == ChannelType.QQ and self._context is not None:
+            self._context.onebot_adapter = None
+        return adapter
+
+    async def _stop_channel(self, channel_type: ChannelType) -> None:
+        adapter = self._unregister_adapter(channel_type)
+        if adapter is not None:
+            await adapter.stop()
+
+    async def sync_channel(self, channel_type: ChannelType, *, start_now: bool = True) -> None:
+        async with self._lock:
+            existing = self.channels.get(channel_type)
+            if not self._is_enabled(channel_type):
+                if existing is not None and self._managed.get(channel_type) is existing:
+                    await self._stop_channel(channel_type)
+                return
+            await self._stop_channel(channel_type)
+
+            adapter = self._register_adapter(channel_type)
+            reload_proxy = getattr(adapter, "reload_proxy", None)
+            if reload_proxy is not None and (
+                channel_type != ChannelType.QQ or self.settings.onebot_mode == "forward"
+            ):
+
+                async def reload_active(config: ProxyConfig) -> None:
+                    async with self._lock:
+                        # A proxy update may already have taken a snapshot of its listeners.
+                        if self._proxy_listeners.get(channel_type) is reload_active:
+                            await reload_proxy(config)
+
+                self._proxy_listeners[channel_type] = reload_active
+                self.proxy_manager.add_change_listener(reload_active)
+
+            if start_now:
+                try:
+                    await adapter.start()
+                except (Exception, asyncio.CancelledError):
+                    await self._stop_channel(channel_type)
+                    raise
+
+    async def sync_all(self, *, start_now: bool = True) -> None:
+        async with self._lock:
+            for channel_type in tuple(self._prepared):
+                self._unregister_adapter(channel_type)
+        for channel_type in IM_CHANNELS:
+            await self.sync_channel(channel_type, start_now=start_now)
+
+    async def stop_all(self) -> None:
+        async with self._lock, AsyncExitStack() as stack:
+            for adapter in self.channels.all():
+                if adapter.channel_type in IM_CHANNELS:
+                    stack.push_async_callback(self._stop_channel, adapter.channel_type)
+
+    async def on_settings_changed(self, changed_sections: set[str]) -> None:
+        if "muse" in changed_sections and self.watcher is not None:
+            self.watcher.poll_interval = max(0.5, self.settings.muse_watch_interval_sec)
+            self.watcher.wake()
+        for channel_type in IM_CHANNELS:
+            if channel_type.value in changed_sections:
+                try:
+                    await self.sync_channel(channel_type, start_now=True)
+                except Exception as exc:
+                    _LOG.warning("Could not reload %s adapter (%s)", channel_type, type(exc).__name__)
+
+
 class _WebSocketLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         # Uvicorn logs WS handshakes through uvicorn.error, even with HTTP access logs off.
@@ -92,25 +262,12 @@ def build_runtime(settings: Settings) -> FastAPI:
     store = StateStore(Path(":memory:") if settings.muse_connect_mock else settings.db_path)
     proxy_manager = ProxyManager(settings)
     push_manager = PushConfigManager(settings)
+    settings_manager = RuntimeSettingsManager(settings)
+    update_checker = UpdateChecker(settings, proxy_manager)
     muse = _build_gateway(settings, proxy_manager=proxy_manager)
     stt = STTClient(settings, proxy_manager=proxy_manager)
     tts = TTSClient(settings, proxy_manager=proxy_manager)
     channels = ChannelRegistry()
-    onebot = None
-    if settings.onebot_enabled:
-        from muse_connect.channels.onebot_v11 import OneBotV11Adapter
-
-        onebot = OneBotV11Adapter(settings, proxy_manager=proxy_manager)
-        channels.register(onebot)
-        if settings.onebot_mode == "forward":
-            proxy_manager.add_change_listener(onebot.reload_proxy)
-    if settings.telegram_enabled:
-        from muse_connect.channels.telegram import TelegramAdapter
-
-        telegram = TelegramAdapter(settings, proxy_manager=proxy_manager)
-        channels.register(telegram)
-        if (reload_telegram := getattr(telegram, "reload_proxy", None)) is not None:
-            proxy_manager.add_change_listener(reload_telegram)
     if (reload_muse := getattr(muse, "reload_proxy", None)) is not None:
         proxy_manager.add_change_listener(reload_muse)
 
@@ -137,37 +294,50 @@ def build_runtime(settings: Settings) -> FastAPI:
         on_bound_session_message=router.handle_bound_session_message,
         is_push_enabled=lambda: push_manager.config.enabled,
     )
-    for adapter in channels.all():
-        adapter.set_inbound_handler(router.handle_inbound)
-        if hasattr(router, "handle_reaction"):
-            adapter.set_reaction_handler(router.handle_reaction)
+    context = AppContext(
+        settings,
+        store,
+        muse,
+        channels,
+        router,
+        watcher,
+        stt,
+        tts,
+        proxy_manager=proxy_manager,
+        started_at=started_at,
+        push_manager=push_manager,
+        settings_manager=settings_manager,
+        update_checker=update_checker,
+    )
+    channel_manager = ChannelLifecycleManager(
+        settings, channels, router, proxy_manager, watcher, context=context
+    )
+    channel_manager.prepare_legacy_channels()
+    settings_listener_registered = False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal settings_listener_registered
         settings.ensure_dirs()
         async with AsyncExitStack() as stack:
             stack.push_async_callback(store.close)
             await store.initialize()
+            await settings_manager.load_from_store(store)
             await proxy_manager.load_from_store(store)
             await push_manager.load_from_store(store)
             stack.push_async_callback(muse.close)
             await muse.connect()
-            for adapter in channels.all():
-                stack.push_async_callback(adapter.stop)
-                await adapter.start()
+            stack.push_async_callback(channel_manager.stop_all)
+            await channel_manager.sync_all(start_now=True)
+            if not settings_listener_registered:
+                settings_manager.add_change_listener(channel_manager.on_settings_changed)
+                settings_listener_registered = True
             stack.push_async_callback(watcher.stop)
+            watcher.poll_interval = max(0.5, settings.muse_watch_interval_sec)
             await watcher.start()
             yield
 
-    return create_app(
-        AppContext(
-            settings, store, muse, channels, router, watcher, stt, tts, onebot,
-            proxy_manager=proxy_manager,
-            started_at=started_at,
-            push_manager=push_manager,
-        ),
-        lifespan,
-    )
+    return create_app(context, lifespan)
 
 
 async def _load_proxy_policy(settings: Settings) -> ProxyManager:

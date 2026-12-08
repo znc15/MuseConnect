@@ -1,4 +1,4 @@
-"""FastAPI console, activity stream, and OneBot reverse WebSocket."""
+"""FastAPI console, activity stream, and IM callbacks."""
 
 from __future__ import annotations
 
@@ -30,6 +30,8 @@ from muse_connect.acp.transport import create_muse_thread, delete_muse_thread, s
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
+from muse_connect.core.settings_manager import RuntimeSettingsManager
+from muse_connect.core.updater import UpdateChecker
 from muse_connect.models import (
     AcpBridgeStatus,
     AcpRemoteThread,
@@ -85,6 +87,8 @@ class AppContext:
     started_at: datetime = field(default_factory=utc_now)
     acp_threads: dict[str, AcpRemoteThread] = field(default_factory=dict)
     push_manager: PushConfigManager | None = None
+    settings_manager: RuntimeSettingsManager | None = None
+    update_checker: UpdateChecker | None = None
 
 
 class _TokenRequest(BaseModel):
@@ -251,6 +255,19 @@ async def _read_proxy_update(
         raise HTTPException(400, "请检查代理配置字段。") from None
 
 
+async def _read_settings_payload(request: Request, *, optional: bool = False) -> dict[str, Any]:
+    raw_body = await request.body()
+    if optional and not raw_body.strip():
+        return {}
+    try:
+        body = json.loads(raw_body)
+    except ValueError:
+        raise HTTPException(400, "请提交 JSON 对象。") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "请提交 JSON 对象。")
+    return body
+
+
 async def _activity_stream(store: StateStore) -> AsyncIterator[str]:
     queue = store.subscribe_activities()
     loop = asyncio.get_running_loop()
@@ -288,6 +305,10 @@ def create_app(
     proxy_manager = context.proxy_manager or ProxyManager(settings)
     context.proxy_manager = proxy_manager
     push_manager = context.push_manager or context.router.push_manager
+    settings_manager = context.settings_manager or RuntimeSettingsManager(settings)
+    update_checker = context.update_checker or UpdateChecker(settings, proxy_manager)
+    context.settings_manager = settings_manager
+    context.update_checker = update_checker
     static_override = os.environ.get("MUSE_CONNECT_STATIC_DIR")
     static_dir = (
         Path(static_override) if static_override else Path(__file__).with_name("static")
@@ -346,20 +367,22 @@ def create_app(
         return {"ok": True, "auth_required": bool(settings.admin_token)}
 
     def channel_statuses() -> list[ChannelStatus]:
-        statuses = {status.channel: status for status in context.channels.statuses()}
-        return [
-            statuses[channel]
-            if channel in statuses
-            else ChannelStatus(
-                channel=channel,
-                enabled=enabled,
-                detail="Adapter unavailable" if enabled else "Disabled",
-            )
-            for channel, enabled in (
-                (ChannelType.QQ, settings.onebot_enabled),
-                (ChannelType.TELEGRAM, settings.telegram_enabled),
-            )
-        ]
+        registered = {status.channel: status for status in context.channels.statuses()}
+        legacy = []
+        # Older consoles expect QQ and Telegram rows even when disabled.
+        for channel, enabled in (
+            (ChannelType.QQ, settings.onebot_enabled),
+            (ChannelType.TELEGRAM, settings.telegram_enabled),
+        ):
+            status = registered.pop(channel, None)
+            if status is None:
+                status = ChannelStatus(
+                    channel=channel,
+                    enabled=enabled,
+                    detail="Adapter unavailable" if enabled else "Disabled",
+                )
+            legacy.append(status)
+        return [*legacy, *registered.values()]
 
     def media_status() -> dict[str, Any]:
         return {
@@ -391,6 +414,55 @@ def create_app(
             "pending_approvals_count": len(approvals),
             "active_bindings_count": len(await context.store.list_bindings()),
         }
+
+    @api.get("/settings")
+    async def get_settings() -> dict[str, Any]:
+        return settings_manager.to_view()
+
+    async def settings_saved(
+        view: dict[str, Any], changed: list[str], *, title: str
+    ) -> dict[str, Any]:
+        await context.store.record_activity(kind="system", title=title, channel="web")
+        return {
+            "ok": True,
+            "reloaded_sections": changed,
+            "settings": view,
+            "channel_statuses": [
+                item.model_dump(mode="json") for item in context.channels.statuses()
+            ],
+        }
+
+    @api.put("/settings")
+    async def update_settings(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request)
+        try:
+            view, changed = await settings_manager.update(context.store, body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return await settings_saved(view, changed, title="已更新系统设置")
+
+    @api.post("/settings/reset")
+    async def reset_settings(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request, optional=True)
+        section = body.get("section")
+        if body.keys() - {"section"} or (section is not None and not isinstance(section, str)):
+            raise HTTPException(400, "请检查要恢复的设置分区。")
+        try:
+            view, changed = await settings_manager.reset_to_env(context.store, section=section)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return await settings_saved(view, changed, title="已恢复环境变量默认设置")
+
+    @api.get("/system/about")
+    async def system_about() -> dict[str, Any]:
+        return update_checker.build_about_info(
+            started_at=context.started_at, channels=context.channels
+        ).model_dump(mode="json")
+
+    @api.get("/system/update-check")
+    async def system_update_check(force: bool = False) -> dict[str, Any]:
+        result = await update_checker.check(force=force)
+        return result.model_dump(mode="json")
 
     def require_acp() -> None:
         if not settings.acp_enabled:
@@ -819,12 +891,35 @@ def create_app(
         await context.watcher.poll_once()
         return {"ok": True}
 
+    async def dispatch_webhook(
+        request: Request, channel: ChannelType, unavailable: str
+    ) -> JSONResponse:
+        adapter = context.channels.get(channel)
+        handle_webhook = getattr(adapter, "handle_webhook", None)
+        if handle_webhook is None:
+            raise HTTPException(404, unavailable)
+        raw_body = await request.body()
+        status_code, payload = await handle_webhook(raw_body, dict(request.headers))
+        return JSONResponse(content=payload, status_code=status_code)
+
+    @app.post("/webhooks/qq-bot")
+    async def qq_bot_webhook(request: Request) -> JSONResponse:
+        return await dispatch_webhook(request, ChannelType.QQ_BOT, "官方 QQ Bot 渠道未启用。")
+
+    @app.post("/webhooks/feishu")
+    async def feishu_webhook(request: Request) -> JSONResponse:
+        return await dispatch_webhook(request, ChannelType.FEISHU, "飞书渠道未启用。")
+
     @app.websocket("/onebot/v11/ws")
     async def reverse_ws(websocket: WebSocket) -> None:
-        if context.onebot_adapter is None:
+        onebot = context.channels.get(ChannelType.QQ)
+        handle_reverse_ws = getattr(onebot, "handle_reverse_ws", None)
+        if handle_reverse_ws is None:
+            handle_reverse_ws = getattr(context.onebot_adapter, "handle_reverse_ws", None)
+        if handle_reverse_ws is None:
             await websocket.close(code=1008)
             return
-        await context.onebot_adapter.handle_reverse_ws(websocket)
+        await handle_reverse_ws(websocket)
 
     app.include_router(api)
 

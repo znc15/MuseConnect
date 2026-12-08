@@ -1,27 +1,38 @@
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
-  Activity, BellRing, ChevronRight, Compass, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
-  Monitor, Moon, Network, ShieldCheck, SquareTerminal, Sun,
+  Activity, BellRing, ChevronRight, Compass, Info, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
+  Monitor, Moon, Network, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/motion/button/base";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import type { StreamState } from "@/hooks/use-live-activity";
 import type { Theme } from "@/hooks/use-theme";
+import { versionLabel } from "@/lib/presentation";
 import { Mark, StreamIndicator } from "./primitives";
 
-const pages = [
-  { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
-  { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
-  { id: "info", path: "/info", title: "信息查询", icon: Compass },
-  { id: "acp", path: "/acp", title: "ACP 接入", icon: SquareTerminal },
-  { id: "push", path: "/push", title: "主动推送", icon: BellRing },
-  { id: "cookie", path: "/cookie", title: "Cookie 凭证", icon: KeyRound },
-  { id: "proxy", path: "/proxy", title: "网络代理", icon: Network },
-  { id: "approvals", path: "/approvals", title: "人工审批", icon: ShieldCheck },
-  { id: "activity", path: "/activity", title: "实时日志", icon: Activity },
+const navGroups = [
+  { id: "core", title: "控制台", items: [
+    { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
+    { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
+    { id: "info", path: "/info", title: "信息查询", icon: Compass },
+    { id: "approvals", path: "/approvals", title: "人工审批", icon: ShieldCheck },
+    { id: "activity", path: "/activity", title: "实时日志", icon: Activity },
+  ] },
+  { id: "platforms", title: "平台与自动化", items: [
+    { id: "push", path: "/push", title: "主动推送", icon: BellRing },
+    { id: "acp", path: "/acp", title: "ACP 接入", icon: SquareTerminal },
+  ] },
+  { id: "system", title: "系统", items: [
+    { id: "settings", path: "/settings", title: "系统设置", icon: SlidersHorizontal },
+    { id: "cookie", path: "/cookie", title: "Cookie 凭证", icon: KeyRound },
+    { id: "proxy", path: "/proxy", title: "网络代理", icon: Network },
+    { id: "about", path: "/about", title: "关于与更新", icon: Info },
+  ] },
 ] as const;
-type Page = typeof pages[number]["id"];
+type NavPage = typeof navGroups[number]["items"][number];
+const pages = navGroups.flatMap<NavPage>(({ items }) => items);
+type Page = NavPage["id"];
 
 function readPage(): Page {
   const path = location.pathname.replace(/\/$/, "") || "/";
@@ -61,17 +72,21 @@ interface ShellProps {
   go: (next: Page) => void;
   stream: StreamState;
   pending?: number;
+  connectedChannels?: number;
   version: string;
+  hasUpdate: boolean;
   theme: Theme;
   setTheme: (theme: Theme) => void;
   onLogout?: () => void;
 }
 
 export function Shell({
-  children, page, go, stream, pending, version, theme, setTheme, onLogout,
+  children, page, go, stream, pending, connectedChannels, version, hasUpdate, theme, setTheme, onLogout,
 }: ShellProps) {
   const [drawer, setDrawer] = useState(false);
+  const workspace = useRef<HTMLElement>(null);
   const pageTitle = pages.find(({ id }) => id === page)?.title;
+  useLayoutEffect(() => { workspace.current?.scrollTo(0, 0); }, [page]);
   // Release the mobile dialog and its focus trap when the full nav returns.
   useEffect(() => {
     const desktop = matchMedia("(min-width: 900px)");
@@ -94,14 +109,26 @@ export function Shell({
         <span>MuseConnect<span className="wordmark-subtitle">控制台</span></span>
       </a>
       <nav className="main-nav" aria-label="控制台导航">
-        {pages.map(({ id, path, icon: Icon, title }) => (
-          <a key={id} href={path} onClick={(event) => navigate(event, id)} aria-current={id === page ? "page" : undefined}>
-            {id === page && <motion.span className="nav-selection" layoutId={`nav-selection-${scope}`}
-              transition={{ type: "spring", stiffness: 420, damping: 36 }} />}
-            <Icon size={17} strokeWidth={1.75} aria-hidden="true" />
-            <span>{title}</span>
-            {id === "approvals" && !!pending && <span className="nav-count" aria-label={`${pending} 条待审批`}>{pending}</span>}
-          </a>
+        {navGroups.map(({ id: group, title, items }) => (
+          <div className="nav-group" role="group" key={group} aria-labelledby={`nav-${scope}-${group}`}>
+            <div className="nav-group-heading">
+              <span id={`nav-${scope}-${group}`}>{title}</span>
+              {group === "platforms" && connectedChannels !== undefined && (
+                <span className="nav-online" data-online={connectedChannels > 0} title={`${connectedChannels} 个 IM 渠道已连接`}>
+                  {connectedChannels} 在线
+                </span>
+              )}
+            </div>
+            {items.map(({ id, path, icon: Icon, title }) => (
+              <a key={id} href={path} onClick={(event) => navigate(event, id)} aria-current={id === page ? "page" : undefined}>
+                {id === page && <motion.span className="nav-selection" layoutId={`nav-selection-${scope}-${group}`}
+                  transition={{ type: "spring", stiffness: 420, damping: 36 }} />}
+                <Icon size={17} strokeWidth={1.75} aria-hidden="true" />
+                <span>{title}</span>
+                {id === "approvals" && !!pending && <span className="nav-count" aria-label={`${pending} 条待审批`}>{pending}</span>}
+              </a>
+            ))}
+          </div>
         ))}
       </nav>
       <div className="nav-footer">
@@ -142,10 +169,11 @@ export function Shell({
           </div>
           <div className="topbar-end">
             <StreamIndicator state={stream} />
-            <span className="version" aria-label={`版本 ${version}`}>v{version}</span>
+            <span className="version" aria-label={`版本 ${version}`}>{versionLabel(version)}</span>
+            {hasUpdate && <a className="update-pill" href="/about" onClick={(event) => navigate(event, "about")}>有新版本</a>}
           </div>
         </header>
-        <main className="workspace-main" id="workspace" tabIndex={-1}>{children}</main>
+        <motion.main ref={workspace} layoutScroll className="workspace-main" id="workspace" tabIndex={-1}>{children}</motion.main>
       </div>
     </div>
   );

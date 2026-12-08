@@ -15,8 +15,22 @@ def utc_now() -> datetime:
 
 class ChannelType(StrEnum):
     QQ = "qq"
+    QQ_BOT = "qq_bot"
     TELEGRAM = "telegram"
+    FEISHU = "feishu"
+    DINGTALK = "dingtalk"
+    DISCORD = "discord"
     WEB = "web"
+
+
+IM_CHANNELS: tuple[ChannelType, ...] = (
+    ChannelType.QQ,
+    ChannelType.QQ_BOT,
+    ChannelType.TELEGRAM,
+    ChannelType.FEISHU,
+    ChannelType.DINGTALK,
+    ChannelType.DISCORD,
+)
 
 
 class ChatScope(StrEnum):
@@ -321,3 +335,32 @@ class PollEventsResult(BaseModel):
     messages: list[MuseMessage] = Field(default_factory=list)
     safe_cursor: int = 0
     has_in_flight: bool = False
+
+
+class UpdateCheckResult(BaseModel):
+    current_version: str
+    latest_version: str | None = None
+    has_update: bool = False
+    release_url: str = ""
+    release_name: str = ""
+    published_at: str | None = None
+    release_notes: str = ""
+    checked_at: datetime = Field(default_factory=utc_now)
+    error: str | None = None
+
+
+class AboutInfo(BaseModel):
+    name: str = "MuseConnect"
+    version: str
+    description: str = ""
+    license: str = "MIT"
+    repo_url: str = "https://github.com/znc15/MuseConnect"
+    releases_url: str = "https://github.com/znc15/MuseConnect/releases"
+    python_version: str = ""
+    muse_cli_version: str = ""
+    ffmpeg_available: bool = False
+    mock_mode: bool = False
+    uptime_seconds: int = 0
+    started_at: datetime = Field(default_factory=utc_now)
+    enabled_channels: list[str] = Field(default_factory=list)
+    connected_channels: list[str] = Field(default_factory=list)

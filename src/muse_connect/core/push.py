@@ -10,6 +10,7 @@ from typing import Any
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.models import (
+    IM_CHANNELS,
     ChannelType,
     ChatScope,
     ProactivePushConfig,
@@ -20,7 +21,6 @@ from muse_connect.store import StateStore
 
 _LOG = logging.getLogger(__name__)
 _CONFIG_KEY = "proactive:config"
-_IM_CHANNELS = (ChannelType.QQ, ChannelType.TELEGRAM)
 _NO_TARGETS_WARNING = "未配置管理员或订阅目标，请在下方添加接收对象或在聊天内发送 /push here。"
 
 
@@ -43,8 +43,8 @@ def normalize_push_route(route: PushRoute | dict[str, Any]) -> PushRoute:
         raise ValueError("每条推送路由应为对象。")
     raw_channel = route.get("channel")
     channel = raw_channel.strip().lower() if isinstance(raw_channel, str) else raw_channel
-    if channel not in _IM_CHANNELS:
-        raise ValueError("请选择 QQ 或 Telegram 作为推送频道。")
+    if channel not in IM_CHANNELS:
+        raise ValueError("请选择有效的 IM 推送频道。")
     raw_scope = route.get("scope", ChatScope.PRIVATE)
     scope = raw_scope.strip().lower() if isinstance(raw_scope, str) else raw_scope
     if scope not in (ChatScope.PRIVATE, ChatScope.GROUP):
@@ -57,14 +57,17 @@ def normalize_push_route(route: PushRoute | dict[str, Any]) -> PushRoute:
     if isinstance(thread_id, str):
         thread_id = thread_id.strip() or None
     if thread_id is not None:
-        if channel != ChannelType.TELEGRAM or scope != ChatScope.GROUP:
-            raise ValueError("话题 ID 仅适用于 Telegram 群聊。")
-        # An invalid ID would be omitted by the adapter, sending to the whole group instead.
-        if not isinstance(thread_id, str) or not (
-            thread_id.isascii() and thread_id.isdecimal() and thread_id.strip("0")
-        ):
-            raise ValueError("请输入有效的 Telegram 话题 ID。")
-        thread_id = thread_id.lstrip("0")
+        if channel not in (ChannelType.TELEGRAM, ChannelType.FEISHU) or scope != ChatScope.GROUP:
+            raise ValueError("话题 ID 仅适用于 Telegram 或飞书群聊。")
+        if channel == ChannelType.TELEGRAM:
+            # An invalid ID would be omitted by the adapter, sending to the whole group instead.
+            if not isinstance(thread_id, str) or not (
+                thread_id.isascii() and thread_id.isdecimal() and thread_id.strip("0")
+            ):
+                raise ValueError("请输入有效的 Telegram 话题 ID。")
+            thread_id = thread_id.lstrip("0")
+        elif not isinstance(thread_id, str) or ":" in thread_id or any(ch.isspace() for ch in thread_id):
+            raise ValueError("请输入有效的飞书话题 ID。")
 
     channel, scope = ChannelType(channel), ChatScope(scope)
     return PushRoute(
@@ -115,8 +118,8 @@ def _validate_config(data: dict[str, Any]) -> ProactivePushConfig:
         unique.setdefault(route.route_id, route)
     config = ProactivePushConfig.model_validate({**data, "routes": list(unique.values())})
     selected = [channel.strip().lower() for channel in config.channels]
-    if any(channel not in _IM_CHANNELS for channel in selected):
-        raise ValueError("推送频道仅支持 QQ 和 Telegram。")
+    if any(channel not in IM_CHANNELS for channel in selected):
+        raise ValueError("请选择有效的 IM 推送频道。")
     config.channels = list(dict.fromkeys(selected))
     return config
 
@@ -126,7 +129,7 @@ class PushConfigManager:
         self._settings = settings
         self._defaults = ProactivePushConfig(
             enabled=settings.proactive_push_enabled,
-            channels=list(dict.fromkeys(c for c in settings.push_targets if c in _IM_CHANNELS)),
+            channels=list(dict.fromkeys(c for c in settings.push_targets if c in IM_CHANNELS)),
             routes=parse_env_routes(settings.proactive_push_routes),
             forward_mode=(
                 "proactive_only"
@@ -204,18 +207,10 @@ class PushConfigManager:
             return True
 
     def _admins(self, channel: ChannelType) -> set[str]:
-        return (
-            self._settings.qq_admins
-            if channel == ChannelType.QQ
-            else self._settings.telegram_admins
-        )
+        return getattr(self._settings, f"{channel.value}_admins")
 
     def _allowed_users(self, channel: ChannelType) -> list[str]:
-        raw = (
-            self._settings.qq_allowed_users
-            if channel == ChannelType.QQ
-            else self._settings.telegram_allowed_users
-        )
+        raw = getattr(self._settings, f"{channel.value}_allowed_users")
         return sorted({user.strip() for user in raw.split(",") if user.strip()})
 
     def resolve_targets(
@@ -303,12 +298,12 @@ class PushConfigManager:
         targets = self.resolve_targets(channels, known_bindings=known_bindings)
         config = self._config
         diagnostics = []
-        for channel, configured in (
-            (ChannelType.QQ, self._settings.onebot_enabled),
-            (ChannelType.TELEGRAM, self._settings.telegram_enabled),
-        ):
+        # Keep the original QQ and Telegram positions in the diagnostics response.
+        order = sorted(IM_CHANNELS, key=lambda c: c not in (ChannelType.QQ, ChannelType.TELEGRAM))
+        for channel in order:
             status = statuses.get(channel)
-            enabled = status.enabled if status else configured
+            prefix = "onebot" if channel == ChannelType.QQ else channel.value
+            enabled = status.enabled if status else getattr(self._settings, f"{prefix}_enabled")
             connected = status.connected if status else False
             push_enabled = config.enabled and channel.value in config.channels
             count = sum(target["channel"] == channel for target in targets)

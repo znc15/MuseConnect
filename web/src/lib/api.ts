@@ -1,8 +1,9 @@
 import type {
-  AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, GatewayStatus, Health, InfoOverview, MuseActivityInfo,
+  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, GatewayStatus, Health, InfoOverview, MuseActivityInfo,
   MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage, MuseReply,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
-  PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, Status, TelegramSyncCommandsResponse,
+  PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
+  SettingsView, Status, TelegramSyncCommandsResponse, UpdateCheckResult,
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
@@ -72,6 +73,12 @@ export function createApi(token: string) {
 
   return {
     status: (signal?: AbortSignal) => get<Status>("/api/status", signal),
+    getSettings: (signal?: AbortSignal) => get<SettingsView>("/api/settings", signal),
+    updateSettings: (patch: Record<string, unknown>) => put<SettingsUpdateResponse>("/api/settings", patch),
+    resetSettings: (section?: string) => post<SettingsUpdateResponse>("/api/settings/reset", section === undefined ? {} : { section }),
+    getAbout: (signal?: AbortSignal) => get<AboutInfo>("/api/system/about", signal),
+    checkUpdate: (force = false, signal?: AbortSignal) => get<UpdateCheckResult>(
+      `/api/system/update-check?force=${force ? "true" : "false"}`, signal),
     getAcpStatus: (signal?: AbortSignal) => get<AcpStatusResponse>("/api/acp/status", signal),
     deleteAcpSession: (sessionId: string) => request<{ ok: boolean; session_id: string }>(
       `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),

@@ -161,6 +161,9 @@ class ChannelRegistry:
     def register(self, adapter: ChannelAdapter) -> None:
         self._adapters[adapter.channel_type] = adapter
 
+    def unregister(self, channel_type: ChannelType) -> ChannelAdapter | None:
+        return self._adapters.pop(channel_type, None)
+
     def get(self, channel_type: ChannelType) -> ChannelAdapter | None:
         return self._adapters.get(channel_type)
 

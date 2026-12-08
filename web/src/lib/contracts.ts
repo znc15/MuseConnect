@@ -1,4 +1,5 @@
-export type Channel = "qq" | "telegram" | "web";
+export type ImChannel = "qq" | "qq_bot" | "telegram" | "feishu" | "dingtalk" | "discord";
+export type ChannelType = ImChannel | "web";
 export type SessionId = string | null;
 
 export interface Health {
@@ -20,11 +21,132 @@ export interface GatewayStatus {
 }
 
 export interface ChannelStatus {
-  channel: Channel;
+  channel: ChannelType;
   enabled: boolean;
   connected: boolean;
   detail: string;
   extra: Record<string, unknown>;
+}
+
+type ImAccessSettings = {
+  enabled: boolean;
+  admin_users: string;
+  allowed_users: string;
+  allowed_groups: string;
+};
+
+export interface SettingsView {
+  source: "env" | "runtime";
+  secret_mask: string;
+  channels: {
+    qq: ImAccessSettings & {
+      mode: "reverse" | "forward";
+      forward_ws_url: string;
+      access_token: string;
+      has_access_token: boolean;
+    };
+    qq_bot: ImAccessSettings & {
+      mode: "websocket" | "webhook";
+      sandbox: boolean;
+      app_id: string;
+      client_secret: string;
+      has_client_secret: boolean;
+      webhook_path: string;
+    };
+    telegram: ImAccessSettings & {
+      bot_token: string;
+      has_bot_token: boolean;
+      sync_commands: boolean;
+      reactions_enabled: boolean;
+      reaction_approvals: boolean;
+      parse_mode: "HTML" | "PLAIN";
+    };
+    feishu: ImAccessSettings & {
+      mode: "long_connection" | "webhook";
+      domain: "feishu" | "lark";
+      app_id: string;
+      app_secret: string;
+      has_app_secret: boolean;
+      verification_token: string;
+      has_verification_token: boolean;
+      encrypt_key: string;
+      has_encrypt_key: boolean;
+      webhook_path: string;
+    };
+    dingtalk: ImAccessSettings & {
+      client_id: string;
+      client_secret: string;
+      has_client_secret: boolean;
+      robot_code: string;
+    };
+    discord: ImAccessSettings & {
+      bot_token: string;
+      has_bot_token: boolean;
+    };
+  };
+  voice: {
+    stt_api_base_url: string;
+    stt_api_key: string;
+    has_stt_api_key: boolean;
+    stt_model: string;
+    stt_language: string;
+    tts_voice: string;
+    tts_rate: string;
+    tts_default_mode: "auto" | "on" | "off";
+  };
+  muse: {
+    watch_interval_sec: number;
+    reply_timeout_sec: number;
+    reply_quiet_sec: number;
+    media_quiet_sec: number;
+  };
+  acp: {
+    enabled: boolean;
+    default_mode: "local_coding" | "cloud_muse";
+    approval_mode: "ask" | "read_only" | "auto";
+    allow_outside_cwd: boolean;
+    project_instructions: boolean;
+    persist_sessions: boolean;
+    compact_threshold_chars: number;
+    warm_pool_size: number;
+  };
+  update: { repo: string };
+}
+
+export interface SettingsUpdateResponse {
+  ok: boolean;
+  reloaded_sections: string[];
+  settings: SettingsView;
+  channel_statuses: ChannelStatus[];
+}
+
+export interface AboutInfo {
+  name: string;
+  version: string;
+  description: string;
+  license: string;
+  repo_url: string;
+  releases_url: string;
+  python_version: string;
+  muse_cli_version: string;
+  ffmpeg_available: boolean;
+  mock_mode: boolean;
+  uptime_seconds: number;
+  started_at: string;
+  enabled_channels: ImChannel[];
+  connected_channels: ImChannel[];
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  has_update: boolean;
+  release_url: string;
+  release_name: string;
+  published_at: string | null;
+  release_notes: string;
+  checked_at: string;
+  error: string | null;
 }
 
 export interface TelegramSyncCommandsResponse {
@@ -38,7 +160,7 @@ export type ProactiveForwardMode = "all_unhandled" | "proactive_only";
 
 export interface PushRoute {
   route_id: string;
-  channel: "qq" | "telegram";
+  channel: ImChannel;
   chat_id: string;
   scope: "private" | "group";
   thread_id: string | null;
@@ -48,7 +170,7 @@ export interface PushRoute {
 
 export interface ProactivePushConfig {
   enabled: boolean;
-  channels: string[];
+  channels: ImChannel[];
   routes: PushRoute[];
   include_admins: boolean;
   fallback_to_allowed: boolean;
@@ -58,7 +180,7 @@ export interface ProactivePushConfig {
 }
 
 export interface PushChannelDiagnostic {
-  channel: string;
+  channel: ImChannel;
   enabled: boolean;
   connected: boolean;
   push_enabled: boolean;
@@ -69,7 +191,7 @@ export interface PushChannelDiagnostic {
 }
 
 export interface PushResolvedTarget {
-  channel: string;
+  channel: ImChannel;
   scope: string;
   chat_id: string;
   thread_id: string | null;
@@ -94,7 +216,7 @@ export interface PushConfigResponse {
 }
 
 export interface PushDeliveryItem {
-  channel: string;
+  channel: ImChannel;
   scope: string;
   chat_id: string;
   thread_id: string | null;
@@ -106,11 +228,11 @@ export interface PushDeliveryItem {
 
 export interface PushSendRequest {
   text: string;
-  channels?: string[] | null;
+  channels?: ImChannel[] | null;
   route_ids?: string[] | null;
   include_prefix?: boolean;
   target?: {
-    channel: "qq" | "telegram";
+    channel: ImChannel;
     scope: "private" | "group";
     chat_id: string;
     thread_id?: string | null;
@@ -230,7 +352,7 @@ export interface Status {
     tts_default_mode: "auto" | "on" | "off";
     ffmpeg_available: boolean;
   };
-  push_targets: Channel[];
+  push_targets: ImChannel[];
   proxy_configured: boolean;
   proxy?: ProxyStatusSummary;
   pending_approvals_count: number;
@@ -331,7 +453,7 @@ export interface MuseFileInfo {
 
 export interface SessionBinding {
   conversation_key: string;
-  channel: Channel;
+  channel: ChannelType;
   chat_id: string;
   scope: "private" | "group";
   muse_session_id: SessionId;

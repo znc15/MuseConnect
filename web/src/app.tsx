@@ -9,9 +9,11 @@ import { useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource } from "@/hooks/use-resource";
 import { useTheme } from "@/hooks/use-theme";
 import { ApiError, createApi, errorText, health, TOKEN_KEY, verify } from "@/lib/api";
+import { isImChannel } from "@/lib/channels";
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
 import { OverviewPage } from "@/pages/overview";
 
+const AboutPage = lazy(() => import("@/pages/about").then(({ AboutPage }) => ({ default: AboutPage })));
 const AcpPage = lazy(() => import("@/pages/acp").then(({ AcpPage }) => ({ default: AcpPage })));
 const ActivityPage = lazy(() => import("@/pages/activity").then(({ ActivityPage }) => ({ default: ActivityPage })));
 const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
@@ -20,6 +22,7 @@ const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => 
 const InfoPage = lazy(() => import("@/pages/info").then(({ InfoPage }) => ({ default: InfoPage })));
 const ProxyPage = lazy(() => import("@/pages/proxy").then(({ ProxyPage }) => ({ default: ProxyPage })));
 const PushPage = lazy(() => import("@/pages/push").then(({ PushPage }) => ({ default: PushPage })));
+const SettingsPage = lazy(() => import("@/pages/settings").then(({ SettingsPage }) => ({ default: SettingsPage })));
 
 function Console({
   healthInfo, token, onLogout, onExpired, appearance,
@@ -34,6 +37,9 @@ function Console({
   const api = useMemo(() => createApi(token), [token]);
   const status = useResource(api.status);
   const approvals = useResource(api.approvals);
+  const [updateRequest, setUpdateRequest] = useState({ force: false });
+  const readUpdate = useCallback((signal: AbortSignal) => api.checkUpdate(updateRequest.force, signal), [api, updateRequest]);
+  const updateCheck = useResource(readUpdate);
   const [decisions, setDecisions] = useState(() => new Map<string, ApprovalRequest>());
   const { page, go } = usePage();
   const [chatVisited, setChatVisited] = useState(page === "chat");
@@ -93,10 +99,12 @@ function Console({
   const pending = visibleApprovals
     ? visibleApprovals.filter((approval) => approval.status === "pending").length
     : status.data?.pending_approvals_count;
+  const connectedChannels = status.data?.channels.filter(({ channel, enabled, connected }) =>
+    isImChannel(channel) && enabled && connected).length;
 
   return <>
-    <Shell page={page} go={go} pending={pending} stream={live.state}
-      version={status.data?.version ?? healthInfo.version} {...appearance}
+    <Shell page={page} go={go} pending={pending} connectedChannels={connectedChannels} stream={live.state}
+      version={healthInfo.version} hasUpdate={!!updateCheck.data?.has_update && !updateCheck.data.error} {...appearance}
       onLogout={healthInfo.auth_required ? onLogout : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
@@ -105,6 +113,17 @@ function Console({
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "push" && <PushPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
+        {page === "settings" && <SettingsPage api={api} notify={notify} channels={status.data?.channels}
+          onUpdated={({ channel_statuses, reloaded_sections }) => {
+            status.update((current) => current && { ...current, channels: channel_statuses });
+            void refreshStatus();
+            if (reloaded_sections.includes("update")) {
+              updateCheck.update(() => undefined);
+              setUpdateRequest({ force: true });
+            }
+          }} />}
+        {page === "about" && <AboutPage api={api} notify={notify} update={updateCheck}
+          onCheck={() => setUpdateRequest({ force: true })} />}
         {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
           onDecided={(saved) => {
             if (saved.status !== "pending") setDecisions((current) => new Map(current).set(saved.approval_id, saved));

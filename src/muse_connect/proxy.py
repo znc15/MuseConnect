@@ -295,7 +295,7 @@ def build_proxy_config_from_settings(settings: Settings) -> ProxyConfig:
 
 def resolve_proxy_for_config(
     config: ProxyConfig,
-    scope: ProxyScope,
+    scope: ProxyScope | str,
     *,
     target_url: str | None = None,
 ) -> str | None:
@@ -387,6 +387,9 @@ class ProxyManager:
 
     def add_change_listener(self, callback: ProxyChangeCallback) -> None:
         self._callbacks.append(callback)
+
+    def remove_change_listener(self, callback: ProxyChangeCallback) -> None:
+        self._callbacks = [cb for cb in self._callbacks if cb is not callback]
 
     async def load_from_store(self, store: StateStore) -> None:
         raw = await store.get_kv(PROXY_KV_KEY)
@@ -489,12 +492,12 @@ class ProxyManager:
             except Exception as exc:
                 logger.warning("Proxy hot-reload listener failed (%s)", type(exc).__name__)
 
-    def resolve(self, scope: ProxyScope, *, target_url: str | None = None) -> str | None:
+    def resolve(self, scope: ProxyScope | str, *, target_url: str | None = None) -> str | None:
         return resolve_proxy_for_config(self._config, scope, target_url=target_url)
 
     def httpx_client_kwargs(
         self,
-        scope: ProxyScope,
+        scope: ProxyScope | str,
         *,
         target_url: str | None = None,
         timeout: float = 45.0,

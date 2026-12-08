@@ -96,6 +96,49 @@ class Settings(BaseSettings):
     telegram_reaction_approvals: bool = Field(default=True, alias="TELEGRAM_REACTION_APPROVALS")
     telegram_parse_mode: str = Field(default="HTML", alias="TELEGRAM_PARSE_MODE")
 
+    # Official QQ Bot (OpenAPI v2: WebSocket + Webhook Ed25519)
+    qq_bot_enabled: bool = Field(default=False, alias="QQ_BOT_ENABLED")
+    qq_bot_app_id: str = Field(default="", alias="QQ_BOT_APP_ID")
+    qq_bot_client_secret: str = Field(default="", alias="QQ_BOT_CLIENT_SECRET")
+    qq_bot_mode: str = Field(default="websocket", alias="QQ_BOT_MODE")  # websocket | webhook
+    qq_bot_sandbox: bool = Field(default=False, alias="QQ_BOT_SANDBOX")
+    qq_bot_admin_users: str = Field(default="", alias="QQ_BOT_ADMIN_USERS")
+    qq_bot_allowed_users: str = Field(default="", alias="QQ_BOT_ALLOWED_USERS")
+    qq_bot_allowed_groups: str = Field(default="", alias="QQ_BOT_ALLOWED_GROUPS")
+
+    # Feishu / Lark (Long Connection WebSocket + Webhook)
+    feishu_enabled: bool = Field(default=False, alias="FEISHU_ENABLED")
+    feishu_app_id: str = Field(default="", alias="FEISHU_APP_ID")
+    feishu_app_secret: str = Field(default="", alias="FEISHU_APP_SECRET")
+    feishu_mode: str = Field(
+        default="long_connection", alias="FEISHU_MODE"
+    )  # long_connection | webhook
+    feishu_domain: str = Field(default="feishu", alias="FEISHU_DOMAIN")  # feishu | lark
+    feishu_verification_token: str = Field(default="", alias="FEISHU_VERIFICATION_TOKEN")
+    feishu_encrypt_key: str = Field(default="", alias="FEISHU_ENCRYPT_KEY")
+    feishu_admin_users: str = Field(default="", alias="FEISHU_ADMIN_USERS")
+    feishu_allowed_users: str = Field(default="", alias="FEISHU_ALLOWED_USERS")
+    feishu_allowed_groups: str = Field(default="", alias="FEISHU_ALLOWED_GROUPS")
+
+    # DingTalk (Stream Mode)
+    dingtalk_enabled: bool = Field(default=False, alias="DINGTALK_ENABLED")
+    dingtalk_client_id: str = Field(default="", alias="DINGTALK_CLIENT_ID")
+    dingtalk_client_secret: str = Field(default="", alias="DINGTALK_CLIENT_SECRET")
+    dingtalk_robot_code: str = Field(default="", alias="DINGTALK_ROBOT_CODE")
+    dingtalk_admin_users: str = Field(default="", alias="DINGTALK_ADMIN_USERS")
+    dingtalk_allowed_users: str = Field(default="", alias="DINGTALK_ALLOWED_USERS")
+    dingtalk_allowed_groups: str = Field(default="", alias="DINGTALK_ALLOWED_GROUPS")
+
+    # Discord (Gateway v10 + REST v10)
+    discord_enabled: bool = Field(default=False, alias="DISCORD_ENABLED")
+    discord_bot_token: str = Field(default="", alias="DISCORD_BOT_TOKEN")
+    discord_admin_users: str = Field(default="", alias="DISCORD_ADMIN_USERS")
+    discord_allowed_users: str = Field(default="", alias="DISCORD_ALLOWED_USERS")
+    discord_allowed_groups: str = Field(default="", alias="DISCORD_ALLOWED_GROUPS")
+
+    # Update checker
+    update_check_repo: str = Field(default="znc15/MuseConnect", alias="UPDATE_CHECK_REPO")
+
     # ACP v1 (Agent Client Protocol) & Remote Bridge
     acp_enabled: bool = Field(default=True, alias="ACP_ENABLED")
     acp_default_mode: str = Field(default="local_coding", alias="ACP_DEFAULT_MODE")
@@ -173,6 +216,54 @@ class Settings(BaseSettings):
     @property
     def telegram_groups(self) -> set[str]:
         return _parse_csv_set(self.telegram_allowed_groups)
+
+    @property
+    def qq_bot_admins(self) -> set[str]:
+        return _parse_csv_set(self.qq_bot_admin_users)
+
+    @property
+    def qq_bot_users(self) -> set[str]:
+        return self.qq_bot_admins | _parse_csv_set(self.qq_bot_allowed_users)
+
+    @property
+    def qq_bot_groups(self) -> set[str]:
+        return _parse_csv_set(self.qq_bot_allowed_groups)
+
+    @property
+    def feishu_admins(self) -> set[str]:
+        return _parse_csv_set(self.feishu_admin_users)
+
+    @property
+    def feishu_users(self) -> set[str]:
+        return self.feishu_admins | _parse_csv_set(self.feishu_allowed_users)
+
+    @property
+    def feishu_groups(self) -> set[str]:
+        return _parse_csv_set(self.feishu_allowed_groups)
+
+    @property
+    def dingtalk_admins(self) -> set[str]:
+        return _parse_csv_set(self.dingtalk_admin_users)
+
+    @property
+    def dingtalk_users(self) -> set[str]:
+        return self.dingtalk_admins | _parse_csv_set(self.dingtalk_allowed_users)
+
+    @property
+    def dingtalk_groups(self) -> set[str]:
+        return _parse_csv_set(self.dingtalk_allowed_groups)
+
+    @property
+    def discord_admins(self) -> set[str]:
+        return _parse_csv_set(self.discord_admin_users)
+
+    @property
+    def discord_users(self) -> set[str]:
+        return self.discord_admins | _parse_csv_set(self.discord_allowed_users)
+
+    @property
+    def discord_groups(self) -> set[str]:
+        return _parse_csv_set(self.discord_allowed_groups)
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,375 @@
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import {
+  AudioLines, ChevronDown, Copy, KeyRound, LoaderCircle, Mic, Network, RadioTower,
+  RotateCcw, Save, SquareTerminal, Timer, Volume2, Waypoints,
+} from "lucide-react";
+import { AlertDialog } from "radix-ui";
+import { copyText } from "@/components/console/copy";
+import { Badge, Busy, Trouble, type Notify } from "@/components/console/primitives";
+import { Button } from "@/components/motion/button/base";
+import { Input } from "@/components/motion/input";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { useResource } from "@/hooks/use-resource";
+import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
+import { channelState, imChannels, imPlatforms, isImChannel } from "@/lib/channels";
+import type { ChannelStatus, ImChannel, SettingsUpdateResponse, SettingsView } from "@/lib/contracts";
+import {
+  accessFields, isSettingsSection, readSection, settingsFields, settingsPatch, settingsSectionLabel,
+  type SettingField, type SettingIssue, type SettingValue, type SettingsEdits, type SettingsSection,
+} from "@/lib/settings-fields";
+
+const tabs = [
+  { id: "im", label: "IM 平台", icon: Waypoints },
+  { id: "voice", label: "语音与多模态", icon: AudioLines },
+  { id: "muse", label: "Muse 行为", icon: Timer },
+  { id: "tools", label: "ACP 与更新", icon: SquareTerminal },
+] as const;
+const fieldClasses = { label: "settings-field-label", field: "settings-input-surface", input: "settings-input-text" };
+const tabLabels = { scrollLeft: "向左浏览设置分类", scrollRight: "向右浏览设置分类" };
+const sttFields = settingsFields.voice.filter(({ key }) => key.startsWith("stt_"));
+const ttsFields = settingsFields.voice.filter(({ key }) => key.startsWith("tts_"));
+const enabledField = { key: "enabled", label: "启用此平台", kind: "switch" } as const;
+type Tab = typeof tabs[number]["id"];
+type Operation = "save" | "reset";
+
+interface Editor {
+  view: SettingsView;
+  edits: SettingsEdits;
+  busy: boolean;
+  issue?: SettingIssue;
+  change: (section: SettingsSection, field: SettingField, value?: SettingValue) => void;
+}
+
+const fieldId = (section: SettingsSection, key: string) => `settings-${section}-${key}`;
+const sectionNames = (sections: string[]) => [...new Set(sections)].map(settingsSectionLabel).join("、");
+
+function SecretField({ id, field, configured, mask, edit, busy, onChange, error }: {
+  id: string; field: SettingField; configured: boolean; mask: string; edit?: SettingValue;
+  busy: boolean; onChange: (value?: SettingValue) => void; error?: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const clearing = configured && edit === "";
+  // Only the server's mask is displayed for an existing secret; empty input is
+  // a no-op unless the user chooses the explicit clear action. While focused,
+  // keep the mask out of the editable value so it can't be partially replaced.
+  const value = typeof edit === "string" ? edit : configured && !focused ? mask : "";
+  return <div className="settings-secret">
+    <Input id={id} name={field.key} label={field.label} type="password" value={value} readOnly={busy}
+      placeholder={configured && edit === undefined && focused ? mask : undefined}
+      classNames={fieldClasses} autoComplete="new-password" autoCapitalize="off" spellCheck={false} error={error}
+      aria-describedby={[configured ? `${id}-state` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined}
+      onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+      onChange={(text) => onChange(text.trim() && text !== mask ? text : undefined)} />
+    {configured && <div className="settings-secret-state">
+      <p id={`${id}-state`} aria-live="polite"><KeyRound size={13} aria-hidden="true" />
+        {clearing ? "保存后清除" : edit ? "保存后替换" : "已配置（留空不改或输入新密钥覆盖）"}
+      </p>
+      <Button variant="ghost" size="sm" className="settings-secret-clear" disabled={busy}
+        aria-label={`${clearing ? "撤销清除" : "清除"} ${field.label}`}
+        onClick={() => onChange(clearing ? undefined : "")}>
+        {clearing ? "撤销清除" : "清除"}
+      </Button>
+    </div>}
+  </div>;
+}
+
+function Field({ section, field, editor }: { section: SettingsSection; field: SettingField; editor: Editor }) {
+  const { view, edits, busy, issue, change } = editor;
+  const id = fieldId(section, field.key);
+  const saved = readSection(view, section);
+  const edit = edits[section]?.[field.key];
+  const value = edit ?? saved[field.key];
+  const error = issue?.section === section && issue.key === field.key ? issue.message : undefined;
+  const set = (next?: SettingValue) => change(section, field, next);
+  if (field.when && (edits[section]?.mode ?? saved.mode) !== field.when) return null;
+  if (field.kind === "secret") {
+    return <SecretField id={id} field={field} configured={saved[`has_${field.key}`] === true}
+      edit={edit} mask={view.secret_mask} busy={busy} onChange={set} error={error} />;
+  }
+  if (field.kind === "switch") {
+    return <Button id={id} name={field.key} variant="ghost" role="switch" aria-checked={value === true}
+      className="settings-switch" disabled={busy} onClick={() => set(value !== true)}>
+      <span>{field.label}</span><span className="settings-switch-track" aria-hidden="true"><span /></span>
+    </Button>;
+  }
+
+  const describedBy = [field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
+  const presets = field.kind === "text" ? field.presets : undefined;
+  return <div className={presets ? "settings-field settings-field-wide" : "settings-field"}>
+    {field.kind === "select" ? <label className="settings-select">
+      <span className="settings-field-label">{field.label}</span>
+      <span className="info-select">
+        <select id={id} name={field.key} value={String(value)} disabled={busy}
+          aria-invalid={!!error || undefined} aria-describedby={describedBy} onChange={(event) => set(event.target.value)}>
+          {field.options.map(([option, label]) => <option key={option} value={option}>{label}</option>)}
+        </select>
+        <ChevronDown size={15} aria-hidden="true" />
+      </span>
+      {error && <span className="field-error" id={`${id}-error`} role="alert">{error}</span>}
+    </label> : <Input id={id} name={field.key} label={field.label} value={String(value)} readOnly={busy}
+      classNames={fieldClasses} autoComplete="off" autoCapitalize="off" spellCheck={false}
+      error={error} aria-describedby={describedBy} onChange={set}
+      {...(field.kind === "number"
+        ? { type: "number", min: field.min, max: field.max, step: field.integer ? 1 : "any", inputMode: field.integer ? "numeric" as const : "decimal" as const }
+        : { placeholder: field.kind === "text" ? field.placeholder : undefined })} />}
+    {field.hint && <p className="settings-field-hint" id={`${id}-help`}>{field.hint}</p>}
+    {presets && <div className="settings-presets" role="group" aria-label="音色预设">
+      {presets.map((preset) => <Button key={preset} variant="outline" size="sm" className="settings-preset"
+        aria-pressed={value === preset} disabled={busy} onClick={() => set(preset)}>{preset}</Button>)}
+    </div>}
+  </div>;
+}
+
+function Fields({ section, editor, fields = settingsFields[section] }: {
+  section: SettingsSection; editor: Editor; fields?: readonly SettingField[];
+}) {
+  return <div className="settings-fields">
+    {fields.map((field) => <Field key={field.key} section={section} field={field} editor={editor} />)}
+  </div>;
+}
+
+function SettingsPanel({ id, title, icon: Icon, children }: {
+  id: string; title: string; icon: typeof Mic; children: ReactNode;
+}) {
+  return <section className="panel settings-panel" aria-labelledby={id}>
+    <div className="section-heading"><Icon size={19} aria-hidden="true" /><h2 id={id}>{title}</h2></div>
+    {children}
+  </section>;
+}
+
+function WebhookAddress({ path, notify }: { path: string; notify: Notify }) {
+  const url = location.origin + path;
+  return <div className="settings-webhook">
+    <div><span className="settings-field-label">Webhook URL</span><code className="technical">{url}</code></div>
+    <Button variant="outline" size="sm" className="action-button" aria-label="复制 Webhook URL"
+      onClick={() => void copyText(url, "已复制 Webhook URL", notify)}><Copy size={14} aria-hidden="true" />复制</Button>
+  </div>;
+}
+
+function PlatformEditor({ platform, onSelect, channels, editor, notify }: {
+  platform: ImChannel; onSelect: (platform: ImChannel) => void;
+  channels?: ChannelStatus[]; editor: Editor; notify: Notify;
+}) {
+  const { view, edits } = editor;
+  const { label, protocol, icon: Icon } = imPlatforms[platform];
+  const saved = readSection(view, platform);
+  const mode = edits[platform]?.mode ?? saved.mode;
+  const webhook = mode === "webhook" && typeof saved.webhook_path === "string" ? saved.webhook_path : undefined;
+  return <div className="settings-im-grid">
+    <div className="panel settings-platforms" role="group" aria-label="选择 IM 平台">
+      {imChannels.map((channel) => {
+        const meta = imPlatforms[channel];
+        const state = channelState(channels?.find((status) => status.channel === channel)
+          ?? { enabled: view.channels[channel].enabled, connected: false });
+        return <Button key={channel} variant="ghost" className="settings-platform"
+          aria-pressed={channel === platform} aria-controls="settings-platform-editor"
+          aria-label={`${meta.label}，${state.label}`} onClick={() => onSelect(channel)}>
+          <span className="icon-tile"><meta.icon size={16} aria-hidden="true" /></span>
+          <span className="settings-platform-identity">
+            <strong>{meta.label}</strong>
+            <span className="settings-platform-state" data-state={state.id}><i aria-hidden="true" />{state.label}</span>
+          </span>
+        </Button>;
+      })}
+    </div>
+    <section className="panel settings-panel settings-platform-editor" id="settings-platform-editor" aria-labelledby="settings-platform-title">
+      <header className="settings-platform-header">
+        <span className="icon-tile"><Icon size={19} aria-hidden="true" /></span>
+        <div><h2 id="settings-platform-title">{label}</h2><p>{protocol}</p></div>
+        <Field section={platform} field={enabledField} editor={editor} />
+      </header>
+      <Fields key={platform} section={platform} editor={editor} />
+      {webhook && <WebhookAddress path={webhook} notify={notify} />}
+      {platform === "discord" && <p className="settings-proxy-note"><Network size={15} aria-hidden="true" />
+        <span>Discord 连接使用<a href="/proxy" target="_blank" rel="noopener noreferrer">网络代理<span className="sr-only">（在新标签页打开）</span></a>配置。</span>
+      </p>}
+      <div className="settings-access" role="group" aria-labelledby="settings-access-title" aria-describedby="settings-access-help">
+        <div className="settings-access-heading">
+          <h3 id="settings-access-title">访问权限</h3><p id="settings-access-help">多个 ID 用逗号分隔。</p>
+        </div>
+        <Fields section={platform} editor={editor} fields={accessFields} />
+      </div>
+    </section>
+  </div>;
+}
+
+export function SettingsPage({ api, notify, channels, onUpdated }: {
+  api: ConsoleApi; notify: Notify; channels?: ChannelStatus[]; onUpdated: (response: SettingsUpdateResponse) => void;
+}) {
+  const resource = useResource(api.getSettings);
+  const view = resource.data;
+  const [tab, setTab] = useState<Tab>("im");
+  const [platform, setPlatform] = useState<ImChannel>("qq");
+  const [edits, setEdits] = useState<SettingsEdits>({});
+  const [operation, setOperation] = useState<Operation>();
+  const [issue, setIssue] = useState<SettingIssue>();
+  const [requestError, setRequestError] = useState("");
+  const dirty = Object.keys(edits).length > 0;
+  const busy = resource.loading || !!operation;
+  const resetScope: SettingsSection[] = tab === "im" ? [platform] : tab === "tools" ? ["acp", "update"] : [tab];
+  const resetName = tab === "tools" ? "ACP 与更新" : sectionNames(resetScope);
+
+  useEffect(() => {
+    if (issue) document.getElementById(fieldId(issue.section, issue.key))?.focus();
+  }, [issue]);
+
+  function change(section: SettingsSection, field: SettingField, value?: SettingValue) {
+    if (!view || busy) return;
+    const base = field.kind === "secret" ? undefined : readSection(view, section)[field.key];
+    const original = typeof base === "number" ? String(base) : base;
+    setEdits((current) => {
+      const next = { ...current };
+      const delta = { ...next[section] };
+      if (value === undefined || value === original) delete delta[field.key];
+      else delta[field.key] = value;
+      if (Object.keys(delta).length) next[section] = delta;
+      else delete next[section];
+      return next;
+    });
+    if (issue?.section === section && issue.key === field.key) setIssue(undefined);
+    setRequestError("");
+  }
+
+  function showIssue(next: SettingIssue) {
+    const { section } = next;
+    if (isImChannel(section)) { setPlatform(section); setTab("im"); }
+    else setTab(section === "acp" || section === "update" ? "tools" : section);
+    setIssue(next);
+  }
+
+  function apply(response: SettingsUpdateResponse) {
+    resource.update(() => response.settings);
+    onUpdated(response);
+  }
+
+  function report(message: string, title: string) {
+    setRequestError(message);
+    notify({ title, description: message, status: "error" });
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || !dirty) return;
+    setRequestError("");
+    const { patch, issue: invalid } = settingsPatch(edits);
+    if (invalid) { showIssue(invalid); return; }
+    setIssue(undefined);
+    setOperation("save");
+    try {
+      const response = await api.updateSettings(patch);
+      if (!response.ok) throw new ApiError(0, "服务未确认保存，请重试。");
+      apply(response);
+      setEdits({});
+      const reloaded = sectionNames(response.reloaded_sections);
+      notify({ title: "系统设置已保存", description: reloaded ? `已热更新：${reloaded}` : undefined, status: "success" });
+    } catch (failure) {
+      const message = errorText(failure, "保存设置失败，请重试。");
+      const match = /\b([a-z_]+)\.([a-z_]+)\b/.exec(message);
+      if (match && isSettingsSection(match[1]) && settingsFields[match[1]].some(({ key }) => key === match[2])) {
+        showIssue({ section: match[1], key: match[2], message });
+        notify({ title: "保存设置失败", status: "error" });
+      } else report(message, "保存设置失败");
+    } finally {
+      setOperation(undefined);
+    }
+  }
+
+  async function reset() {
+    if (busy || !view) return;
+    setRequestError("");
+    setOperation("reset");
+    const done: SettingsSection[] = [];
+    const reloaded: string[] = [];
+    try {
+      for (const section of resetScope) {
+        const response = await api.resetSettings(section);
+        if (!response.ok) throw new ApiError(0, "服务未确认恢复，请重试。");
+        done.push(section);
+        reloaded.push(...response.reloaded_sections);
+        apply(response);
+        setEdits((current) => {
+          const next = { ...current };
+          delete next[section];
+          return next;
+        });
+        setIssue((current) => current?.section === section ? undefined : current);
+      }
+      notify({ title: `已恢复 ${resetName} 默认配置`, description: reloaded.length ? `已热更新：${sectionNames(reloaded)}` : undefined, status: "success" });
+    } catch (failure) {
+      const message = errorText(failure, "恢复默认失败，请重试。");
+      report(done.length ? `已恢复 ${sectionNames(done)}；${settingsSectionLabel(resetScope[done.length])}：${message}` : message, "恢复默认失败");
+    } finally {
+      setOperation(undefined);
+    }
+  }
+
+  const editor = view && { view, edits, busy, issue, change };
+  const SaveIcon = operation === "save" ? LoaderCircle : Save;
+  const ResetIcon = operation === "reset" ? LoaderCircle : RotateCcw;
+  return <form className="page settings-page" noValidate onSubmit={(event) => void save(event)} aria-busy={!!operation}>
+    <header className="page-heading settings-heading">
+      <div className="settings-heading-copy">
+        <h1>系统设置</h1>
+        <p>可视化管理 6 大 IM 平台、语音多模态、Muse 轮询与 ACP 参数；保存后立即写入 SQLite 并热生效，无需重启容器。</p>
+      </div>
+      <div className="page-actions settings-actions" data-dirty={dirty}>
+        <div className="settings-action-status" role="status">
+          {view && <Badge tone={view.source === "runtime" ? "info" : "neutral"}>{view.source === "runtime" ? "运行期持久化" : "环境变量默认"}</Badge>}
+          {dirty && <Badge tone="warning">未保存更改</Badge>}
+        </div>
+        <div className="settings-action-buttons">
+          <AlertDialog.Root>
+            <AlertDialog.Trigger asChild>
+              <Button variant="outline" size="sm" className="action-button" disabled={!view || busy} aria-busy={operation === "reset"}>
+                <ResetIcon size={15} className={operation === "reset" ? "motion-safe:animate-spin" : ""} aria-hidden="true" />恢复当前页默认
+              </Button>
+            </AlertDialog.Trigger>
+            <AlertDialog.Portal>
+              <AlertDialog.Overlay className="proxy-dialog-overlay" />
+              <AlertDialog.Content className="panel proxy-dialog">
+                <AlertDialog.Title>恢复「{resetName}」默认配置？</AlertDialog.Title>
+                <AlertDialog.Description>此处将立即恢复为环境变量默认值。{resetScope.some((section) => edits[section]) && "此处未保存的更改将丢弃。"}</AlertDialog.Description>
+                <div className="proxy-dialog-actions">
+                  <AlertDialog.Cancel asChild><Button variant="outline" className="action-button">取消</Button></AlertDialog.Cancel>
+                  <AlertDialog.Action asChild><Button className="action-button" onClick={() => void reset()}>恢复默认</Button></AlertDialog.Action>
+                </div>
+              </AlertDialog.Content>
+            </AlertDialog.Portal>
+          </AlertDialog.Root>
+          <Button type="submit" size="sm" className="action-button" disabled={!dirty || busy} aria-busy={operation === "save"}>
+            <SaveIcon size={15} className={operation === "save" ? "motion-safe:animate-spin" : ""} aria-hidden="true" />保存并热生效
+          </Button>
+        </div>
+      </div>
+    </header>
+    {!!resource.error && <Trouble retry={() => void resource.refresh()}>{errorText(resource.error, "读取系统设置失败。")}</Trouble>}
+    {requestError && <Trouble>{requestError}</Trouble>}
+    {!view && resource.loading && <Busy>正在读取系统设置</Busy>}
+    {editor && <Tabs<Tab> value={tab} onValueChange={setTab} variant="segment" className="settings-tabs" labels={tabLabels}>
+      <TabsList className="settings-tab-track" wrapperClassName="settings-tab-rail" aria-label="设置分类">
+        {tabs.map(({ id, label, icon: Icon }) => <TabsTrigger key={id} value={id} className="settings-tab"
+          icon={<Icon size={15} />}>{label}</TabsTrigger>)}
+      </TabsList>
+      <TabsContent value="im" className="settings-tab-panel">
+        {tab === "im" && <PlatformEditor platform={platform} onSelect={setPlatform} channels={channels} editor={editor} notify={notify} />}
+      </TabsContent>
+      <TabsContent value="voice" className="settings-tab-panel">
+        {tab === "voice" && <div className="settings-section-grid">
+          <SettingsPanel id="settings-stt-title" title="语音识别 · STT" icon={Mic}><Fields section="voice" editor={editor} fields={sttFields} /></SettingsPanel>
+          <SettingsPanel id="settings-tts-title" title="Edge TTS" icon={Volume2}><Fields section="voice" editor={editor} fields={ttsFields} /></SettingsPanel>
+        </div>}
+      </TabsContent>
+      <TabsContent value="muse" className="settings-tab-panel">
+        {tab === "muse" && <SettingsPanel id="settings-muse-title" title="轮询与回复" icon={Timer}>
+          <Fields section="muse" editor={editor} />
+        </SettingsPanel>}
+      </TabsContent>
+      <TabsContent value="tools" className="settings-tab-panel">
+        {tab === "tools" && <div className="settings-section-grid settings-tools-grid">
+          <SettingsPanel id="settings-acp-title" title="ACP" icon={SquareTerminal}><Fields section="acp" editor={editor} /></SettingsPanel>
+          <SettingsPanel id="settings-update-title" title="更新检查" icon={RadioTower}><Fields section="update" editor={editor} /></SettingsPanel>
+        </div>}
+      </TabsContent>
+    </Tabs>}
+  </form>;
+}
