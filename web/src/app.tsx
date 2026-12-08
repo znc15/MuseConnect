@@ -39,7 +39,13 @@ function Console({
 
   useEffect(() => {
     if (page === "chat") setChatVisited(true);
-  }, [page]);
+    if (page === "approvals") void refreshApprovals();
+  }, [page, refreshApprovals]);
+
+  const gatewayAuthenticated = status.data?.gateway.authenticated ?? false;
+  useEffect(() => {
+    if (gatewayAuthenticated && approvals.error) void refreshApprovals();
+  }, [gatewayAuthenticated, approvals.error, refreshApprovals]);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -63,7 +69,7 @@ function Console({
   }, [status.error, healthInfo.auth_required, token, onExpired]);
 
   const handleActivity = useCallback((event: ActivityEvent) => {
-    if (event.kind === "approval") void refreshApprovals();
+    if (event.kind === "approval" || event.kind === "auth") void refreshApprovals();
     if (event.kind === "auth" || event.kind === "channel" || event.kind === "network") void refreshStatus();
   }, [refreshApprovals, refreshStatus]);
   const handleReconnect = useCallback(() => {
@@ -91,7 +97,7 @@ function Console({
       onLogout={healthInfo.auth_required ? onLogout : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
-        {page === "cookie" && <CookiePage status={status} api={api} notify={notify} />}
+        {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
           onDecided={(saved) => {

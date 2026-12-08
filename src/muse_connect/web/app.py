@@ -300,7 +300,12 @@ def create_app(
     @api.get("/status")
     async def status() -> dict[str, Any]:
         gateway = await context.muse.get_status()
-        approvals = await context.muse.list_pending_approvals() if gateway.authenticated else []
+        approvals = []
+        if gateway.authenticated:
+            try:
+                approvals = await context.muse.list_pending_approvals()
+            except MuseError:
+                approvals = []
         statuses = {status.channel: status for status in context.channels.statuses()}
         channels = [
             statuses[channel]

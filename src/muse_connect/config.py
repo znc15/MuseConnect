@@ -59,7 +59,7 @@ class Settings(BaseSettings):
     muse_cookie: str = Field(default="", alias="MUSE_COOKIE")
     muse_watch_interval_sec: float = Field(default=2.5, alias="MUSE_WATCH_INTERVAL_SEC")
     muse_reply_timeout_sec: float = Field(default=240.0, alias="MUSE_REPLY_TIMEOUT_SEC")
-    muse_reply_quiet_sec: float = Field(default=8.0, alias="MUSE_REPLY_QUIET_SEC")
+    muse_reply_quiet_sec: float = Field(default=1.5, alias="MUSE_REPLY_QUIET_SEC")
     muse_media_quiet_sec: float = Field(default=15.0, alias="MUSE_MEDIA_QUIET_SEC")
 
     # Proactive push

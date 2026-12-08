@@ -425,27 +425,64 @@ class MessageRouter:
         progress_id = await self._typing_and_progress(adapter, message)
         last_edit = float("-inf")
         last_detail = ""
+        pending_detail = ""
+        flush_task: asyncio.Task[None] | None = None
+        min_edit_interval = 0.8
 
-        async def on_progress(detail: str) -> None:
+        async def _apply_progress(detail: str) -> None:
             nonlocal last_edit, last_detail
-            detail = detail.strip()
-            now = monotonic()
-            if not progress_id or not detail or detail == last_detail or now - last_edit < 2:
+            if not progress_id or not detail or detail == last_detail:
                 return
-            last_edit, last_detail = now, detail
+            last_edit, last_detail = monotonic(), detail
             chunks = format_for_channel(f"{_THINKING}\n{detail}", message.channel)
             if chunks:
                 await self._edit(adapter, message.chat_id, progress_id, chunks[0], message.scope)
+
+        async def _flush_later(delay: float) -> None:
+            nonlocal flush_task
+            try:
+                await asyncio.sleep(delay)
+                if pending_detail and pending_detail != last_detail:
+                    await _apply_progress(pending_detail)
+            except asyncio.CancelledError:
+                return
+            finally:
+                if flush_task is asyncio.current_task():
+                    flush_task = None
+
+        async def on_progress(detail: str) -> None:
+            nonlocal pending_detail, flush_task
+            detail = detail.strip()
+            if not progress_id or not detail or detail == last_detail:
+                return
+            pending_detail = detail
+            elapsed = monotonic() - last_edit
+            if elapsed >= min_edit_interval:
+                if flush_task is not None:
+                    flush_task.cancel()
+                    flush_task = None
+                await _apply_progress(detail)
+            elif flush_task is None:
+                flush_task = asyncio.create_task(_flush_later(min_edit_interval - elapsed))
 
         try:
             reply = await self._send_to_muse(
                 text, binding.muse_session_id, attachments or None, message.channel, on_progress
             )
         except (MuseError, ProxyRequiredError, asyncio.CancelledError):
+            if flush_task is not None:
+                flush_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await flush_task
             if progress_id:
                 with suppress(Exception):
                     await adapter.delete_message(message.chat_id, progress_id)
             raise
+        finally:
+            if flush_task is not None:
+                flush_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await flush_task
 
         outbound = list(reply.attachments)
         reply_text = reply.text

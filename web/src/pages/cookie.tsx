@@ -30,7 +30,9 @@ function validationError(error: unknown) {
   return "验证失败，请重试。";
 }
 
-export function CookiePage({ status, api, notify }: { status: Resource<Status>; api: ConsoleApi; notify: Notify }) {
+export function CookiePage({ status, api, notify, onUpdated }: {
+  status: Resource<Status>; api: ConsoleApi; notify: Notify; onUpdated?: () => void;
+}) {
   const [cookie, setCookie] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -51,6 +53,7 @@ export function CookiePage({ status, api, notify }: { status: Resource<Status>; 
       setValidated(result.gateway);
       if (status.data) status.update((current) => current && ({ ...current, gateway: result.gateway }));
       else void status.refresh();
+      onUpdated?.();
       notify(result.gateway.authenticated
         ? { title: "Cookie 已验证并保存", status: "success" }
         : { title: "Cookie 已更新", description: "当前网关尚未完成认证。", status: "info" });

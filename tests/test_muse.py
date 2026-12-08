@@ -478,11 +478,76 @@ async def test_gateway_send_progress_final_quiet_and_late_media(settings, wire, 
     assert reply.text == "完成了，见附件。" and not reply.timed_out
     assert [m.seq for m in reply.messages] == [12, 14] and reply.last_seq == 14
     assert reply.commentaries == ["正在渲染图像…"]
-    progress.assert_awaited_once_with("正在渲染图像…")
+    assert progress.await_args_list == [call("正在渲染图像…"), call("完成了，见附件。")]
     assert len(reply.attachments) == 1 and reply.attachments[0].kind == AttachmentKind.IMAGE
     assert time.monotonic() - media_seen_at >= 0.12
     assert len((await gateway.get_history("side"))[-1].attachments) == 1
     wire.download_file.assert_called_once_with("/media/raw/workspace/late.png")
+
+
+async def test_gateway_text_reply_settles_without_waiting_media_quiet_window(
+    settings, wire, monkeypatch
+):
+    monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.01)
+    settings = settings.model_copy(
+        update={"muse_reply_quiet_sec": 0.05, "muse_media_quiet_sec": 5.0}
+    )
+    gateway = MuseGateway(settings)
+    old = chat_event(10, text="旧消息")
+    user = chat_event(11, "user", "你是一只猫娘")
+    draft = chat_event(12, text="好的，记", status=None)
+    final = chat_event(12, text="好的，记住了喵~", reply_to_message_id="msg-11")
+    frames = [[old], [user, draft], [user, final]]
+    poll_count = 0
+
+    def respond(method, *, body=None, **kwargs):
+        nonlocal poll_count
+        if method != "chat.history":
+            return wire.respond(method, body=body, **kwargs)
+        events = frames[min(poll_count, len(frames) - 1)]
+        poll_count += 1
+        return {"chat_events": list(reversed(events))}
+
+    wire.call_json.side_effect = respond
+    progress = AsyncMock()
+    started = time.monotonic()
+    reply = await gateway.send_message("你是一只猫娘", on_progress=progress)
+    elapsed = time.monotonic() - started
+    assert reply.text == "好的，记住了喵~" and not reply.timed_out
+    assert progress.await_args_list == [call("好的，记"), call("好的，记住了喵~")]
+    # Pure text replies must not stall for muse_media_quiet_sec (5.0s).
+    assert elapsed < 1.0
+
+
+async def test_gateway_approvals_sentinel_401_does_not_invalidate_valid_cookie(settings, wire):
+    gateway = MuseGateway(settings)
+    await gateway.connect()
+
+    def respond(method, *, body=None, **kwargs):
+        if method == "egress.approvals":
+            raise sdk.GatewayError(401, "sentinel unauthorized")
+        if method == "chat.unread_count":
+            return {"unread": 0}
+        return wire.respond(method, body=body, **kwargs)
+
+    wire.call_json.side_effect = respond
+    assert await gateway.list_pending_approvals() == []
+    status = await gateway.get_status()
+    assert status.connected and status.authenticated
+
+
+async def test_gateway_approvals_401_raises_auth_error_when_chat_also_unauthorized(settings, wire):
+    gateway = MuseGateway(settings)
+    await gateway.connect()
+
+    def respond(method, *, body=None, **kwargs):
+        if method in ("egress.approvals", "chat.unread_count"):
+            raise sdk.GatewayError(401, "expired")
+        return wire.respond(method, body=body, **kwargs)
+
+    wire.call_json.side_effect = respond
+    with pytest.raises(MuseAuthError):
+        await gateway.list_pending_approvals()
 
 
 async def test_gateway_reply_deadline_does_not_return_a_draft_as_final(settings, wire, monkeypatch):

@@ -61,7 +61,7 @@ _PROXY_ENV = tuple(
     for key in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY")
 )
 _NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
-_POLL_INTERVAL = sdk_cli.POLL
+_POLL_INTERVAL = 0.5
 _PAGE_SIZE = 50
 _T = TypeVar("_T")
 
@@ -217,6 +217,15 @@ def _event_text(event: dict[str, Any]) -> str:
 def _explicit_commentary(event: dict[str, Any]) -> bool:
     payload = _object(event.get("payload"))
     return payload.get("is_commentary") is True or payload.get("channel") == "commentary"
+
+
+def _streaming_draft(event: dict[str, Any]) -> bool:
+    """True when an assistant message is still streaming and has not set status yet."""
+    return (
+        event.get("event_name") == "message.assistant"
+        and not _explicit_commentary(event)
+        and not _object(event.get("payload")).get("status")
+    )
 
 
 def _commentary(event: dict[str, Any]) -> bool:
@@ -758,12 +767,10 @@ class MuseGateway(MuseClient):
                 last_activity = loop.time()
                 if event.get("event_name") == "message.assistant":
                     last_text = last_activity
-                if (
-                    _commentary(event)
-                    and text
-                    and (previous is None or _event_text(previous) != text)
-                ):
-                    progress.append(text)
+                text_changed = bool(text) and (previous is None or _event_text(previous) != text)
+                if text_changed:
+                    if _explicit_commentary(event) or _streaming_draft(event):
+                        progress.append(text)
                     if on_progress is not None:
                         try:
                             async with asyncio.timeout_at(deadline):
@@ -772,10 +779,20 @@ class MuseGateway(MuseClient):
                             break
 
             now = loop.time()
+            has_final = any(not _commentary(event) for event in found.values())
+            has_open_draft = any(_streaming_draft(event) for event in found.values())
+            has_media_event = any(
+                event.get("event_name") == "delta.presentation" or bool(attachment_resources(event))
+                for event in found.values()
+            )
+            media_ready = (
+                not has_media_event or now - last_activity >= self.settings.muse_media_quiet_sec
+            )
             if (
-                any(not _commentary(event) for event in found.values())
+                has_final
+                and not has_open_draft
                 and now - last_text >= self.settings.muse_reply_quiet_sec
-                and now - last_activity >= self.settings.muse_media_quiet_sec
+                and media_ready
             ):
                 settled = True
                 break
@@ -833,11 +850,31 @@ class MuseGateway(MuseClient):
         return messages
 
     async def list_pending_approvals(self) -> list[ApprovalRequest]:
-        data = _object(
-            await self._rpc(
-                "读取审批", lambda gw: gw.call_json("egress.approvals", body={}, timeout=5)
-            )
-        )
+        def fetch(gw: sdk.Gateway) -> dict[str, Any]:
+            try:
+                return _object(gw.call_json("egress.approvals", body={}, timeout=5))
+            except sdk.GatewayError as exc:
+                status = _int(exc.status)
+                # Sentinel approvals is a separate optional service on the Muse VM.
+                # Never treat an absent/unauthorized Sentinel endpoint as Cookie expiry
+                # while the core chat session is still valid.
+                if status in (404, 501, 503):
+                    _LOG.info("Muse sentinel approvals unavailable (HTTP %s)", status)
+                    return {}
+                if status in (401, 403):
+                    try:
+                        gw.call_json("chat.unread_count", timeout=5)
+                    except Exception:
+                        raise exc from None
+                    _LOG.warning(
+                        "Muse sentinel approvals rejected (HTTP %s) while chat session is active; "
+                        "treating approvals as disabled for this account",
+                        status,
+                    )
+                    return {}
+                raise
+
+        data = await self._rpc("读取审批", fetch)
         entries = next(
             (
                 data[key]
