@@ -20,6 +20,7 @@ from muse_connect.models import (
     MuseSearchHit,
     MuseSession,
     MuseTaskInfo,
+    PollEventsResult,
 )
 
 
@@ -83,6 +84,20 @@ class MuseClient(ABC):
     @abstractmethod
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
         """Return new assistant messages in main chat with seq > after_seq."""
+
+    async def poll_session_events(
+        self,
+        session_id: str | None,
+        after_seq: int,
+        *,
+        include_quoted: bool = True,
+    ) -> PollEventsResult:
+        """Return completed assistant messages with seq > after_seq and a safe cursor."""
+        if session_id is None:
+            messages = await self.poll_main_events(after_seq)
+            safe_cursor = max((m.seq for m in messages), default=after_seq)
+            return PollEventsResult(messages=messages, safe_cursor=safe_cursor)
+        return PollEventsResult(messages=[], safe_cursor=after_seq)
 
     @abstractmethod
     async def list_pending_approvals(self) -> list[ApprovalRequest]:

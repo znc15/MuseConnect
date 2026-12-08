@@ -16,6 +16,7 @@
   <a href="#系统架构与代理边界">系统架构</a> ·
   <a href="#快速启动">快速启动</a> ·
   <a href="#接入指南">接入指南</a> ·
+  <a href="#主动推送与发送">主动推送</a> ·
   <a href="#acp-v1-ide-接入">ACP v1</a> ·
   <a href="#出站代理与仅走代理">出站代理</a> ·
   <a href="#斜杠命令">斜杠命令</a> ·
@@ -47,7 +48,7 @@
 | **轻量协议直连** | 基于 `muse-cli`（`hatch_sess` Cookie + Noise-XX WSS），容器无需 Chromium / VNC；Cookie 可在 Web 控制台在线校验并热更新，失效时主动向管理员告警。 |
 | **主 / 侧边会话与隔离** | 管理员私聊默认直通 Muse **主对话**（与 `muse.ai` 网页端上下文统一），随时可用 `/new`、`/chats`、`/thread`、`/main` 切换侧边对话；其他白名单用户和群聊自动隔离到独立侧边对话，群内需 `@机器人` 或命令触发。 |
 | **流式进度与全能多模态** | 回复过程实时刷新进度（含尾随防抖刷新），纯文本回复完成后快速落地不空等；支持双向图片/文件、OpenAI 兼容语音转写（STT）与内置免费 `edge-tts` 语音回复（`auto` 模式下“发语音才回语音”）。 |
-| **主动推送与人工审批** | 常驻 Watch 监听主对话，定时任务与后台长任务结果按提问来源去重后推送至管理员指定渠道；捕获 Muse 人工审批请求后在 Telegram 内联按钮、QQ `/approve` 与 Web 审批中心同步处理。 |
+| **主动推送与人工审批** | Muse 主对话的新消息可转发到订阅的 QQ、Telegram 私聊、群聊或论坛话题；已绑定子对话发回原聊天，普通回复去重。人工审批通过 Telegram 内联按钮、QQ `/approve` 或 Web 审批中心处理。 |
 | **严格「仅走代理」防泄漏** | 统一 `ProxyManager` 强制 `trust_env=False` 并支持分服务独立代理；开启**仅走代理（`PROXY_ONLY`）**后，除 `NO_PROXY` 本地/内网地址外所有外网请求缺代理即拦截，绝不回退直连暴露本机 IP。 |
 
 ---
@@ -116,7 +117,7 @@ cd web && npm ci && npm run dev
 
 1. 在浏览器登录 [muse.ai](https://muse.ai/)，按 `F12` 打开开发者工具 → **Application → Cookies → `https://muse.ai`**。
 2. 复制 **`hatch_sess`** 的值（也支持整段 `Cookie` 字符串、`{"cookies": {...}}` JSON 或 Netscape `cookies.txt`）。
-3. 打开 Web 控制台的 **Cookie 凭证** 页粘贴并点击「验证并保存」，校验通过后自动热生效并写入 `data/muse-cli/cookies.txt`（权限 `0600`）。
+3. 打开 Web 控制台的 **Cookie 凭证** 页粘贴并点击「验证并保存」。校验通过后，Cookie 热生效、写入 `data/muse-cli/cookies.txt`（权限 `0600`），消息监听立即恢复轮询。
 
 也可以在服务器终端交互输入（不回显，避免写入命令历史）：
 
@@ -168,7 +169,6 @@ TELEGRAM_BOT_TOKEN=123456789:ABCDEF...
 TELEGRAM_ADMIN_USERS=你的数字UserID
 TELEGRAM_ALLOWED_USERS=
 TELEGRAM_ALLOWED_GROUPS=
-PROACTIVE_PUSH_TARGETS=qq,telegram
 ```
 
 3. 执行 `docker compose up -d`，私聊机器人发送 `/help` 验证（群聊请确保群 Chat ID 保留负号并填进 `TELEGRAM_ALLOWED_GROUPS`，触发时 `@机器人` 或用 `/help@机器人名`）。若该 Bot 曾配置过 Webhook，切换长轮询前请先取消旧 Webhook。
@@ -194,6 +194,31 @@ PROACTIVE_PUSH_TARGETS=qq,telegram
 - **语音回复（TTS）**：内置免费 `edge-tts`，无需额外 API Key。`TTS_DEFAULT_MODE` 支持 `auto`（默认：你发语音才回语音）、`on`（每次附带语音）与 `off`（纯文字）。Docker 镜像已内置 `ffmpeg`，Telegram 自动转码为原生 Ogg/Opus 语音条，QQ 发送 MP3。
 
 </details>
+
+---
+
+## 主动推送与发送
+
+想把 Muse 提醒发到某个群或 Telegram 论坛话题？机器人接入后，由管理员在目标聊天发送 `/push here [标签]`，再发 `/push status` 查看订阅及可达目标数。发送 `/push test [内容]` 会向当前可达的推送目标发送一条测试消息。
+
+在 Web 控制台打开 **主动推送**（`/push`），可以管理订阅、查看频道诊断、立即检查 Muse 消息，也可向已配置的目标或临时指定的聊天发送文字。保存后设置写入 SQLite 并即时生效，覆盖下方的启动默认值；手动发送在自动转发关闭时仍可使用。
+
+- **主对话**：先匹配启用的订阅，再合并管理员私聊；同一聊天或话题只发送一次。某个频道没有订阅或管理员目标时，默认先用该频道的允许用户，再使用已有的聊天绑定。可以在控制台关闭管理员或回退目标。
+- **子对话**：开启监听后，已绑定子对话的新消息发送到原聊天或话题。经 MuseConnect 已交付的回复会去重。
+- **转发模式**：`all_unhandled` 转发尚未处理的助手消息，包含引用回复；`proactive_only` 仅转发无引用的主动消息。
+
+初次部署可在 `.env` 预置推送：
+
+```dotenv
+PROACTIVE_PUSH_ENABLED=true
+PROACTIVE_PUSH_TARGETS=qq,telegram
+PROACTIVE_PUSH_ROUTES=qq:group:999888,telegram:group:-100123:topic:42
+PROACTIVE_FORWARD_MODE=all_unhandled
+PROACTIVE_WATCH_BOUND_SESSIONS=true
+PROACTIVE_INCLUDE_SOURCE_PREFIX=false
+```
+
+路由以逗号分隔，形如 `频道:private:用户ID` 或 `频道:group:群ID`。Telegram 群 ID 保留负号，论坛话题追加 `:topic:话题ID`。打开 `PROACTIVE_INCLUDE_SOURCE_PREFIX` 可在自动转发的文字前显示 Muse 来源。
 
 ---
 
@@ -261,6 +286,11 @@ ONEBOT_MEDIA_PROXY=
 | `/info connectors [all]`（`连接器`） | 查看已连接的集成；加 `all` 查看全部 | 管理员私聊 |
 | `/info search <关键词>`（`搜索`） | 搜索 Muse 消息 | 管理员私聊 |
 | `/proxy` / `/proxy only on\|off` | 查看各服务代理路由，或远程切换「仅走代理」模式 | 管理员 |
+| `/push [status]` | 查看推送开关、模式、可达目标数和当前订阅 | 管理员私聊 / 群聊 / 话题 |
+| `/push on` / `/push off` | 开启或关闭自动转发 | 管理员私聊 / 群聊 / 话题 |
+| `/push here [标签]` / `/push unbind` | 添加或移除当前聊天或话题的订阅 | 管理员私聊 / 群聊 / 话题 |
+| `/push mode all\|proactive` | 切换为全部未处理消息或仅主动消息 | 管理员私聊 / 群聊 / 话题 |
+| `/push test [内容]` | 向当前可达目标发送测试消息并返回发送计数 | 管理员私聊 / 群聊 / 话题 |
 | `/main` | 切回 Muse 主对话 | 管理员私聊 |
 | `/chats` | 列出最近的 Muse 会话及序号 | 管理员私聊 |
 | `/thread <序号或ID>`（别名 `/open`） | 切换到指定侧边对话 | 管理员私聊 |

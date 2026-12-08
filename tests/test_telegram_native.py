@@ -314,6 +314,7 @@ async def test_manual_sync_sets_default_group_admin_and_menu_button(bot) -> None
             "approve",
             "proxy",
             "sync",
+            "push",
         ]
         assert all(
             re.fullmatch(r"[a-z0-9_]{1,32}", row["command"])

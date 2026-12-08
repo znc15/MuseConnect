@@ -23,8 +23,9 @@ from fastapi import FastAPI
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.config import Settings
+from muse_connect.core.push import PushConfigManager
 from muse_connect.core.router import MessageRouter
-from muse_connect.models import GatewayStatus, MuseMessage, utc_now
+from muse_connect.models import GatewayStatus, MuseMessage, PollEventsResult, utc_now
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
 from muse_connect.proxy import (
     ProxyManager,
@@ -48,13 +49,20 @@ def _build_gateway(settings: Settings, *, proxy_manager: ProxyManager) -> MuseCl
 
 
 class _WatcherGateway:
-    """Use the same gateway, with Main Chat reads coordinated by the router."""
+    """Coordinate watcher reads with the router's in-flight Muse turns."""
 
     def __init__(self, router: MessageRouter) -> None:
         self.router = router
 
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
-        return await self.router.poll_main_for_watcher(after_seq)
+        return (await self.poll_session_events(None, after_seq, include_quoted=False)).messages
+
+    async def poll_session_events(
+        self, session_id: str | None, after_seq: int, *, include_quoted: bool = True
+    ) -> PollEventsResult:
+        return await self.router.poll_session_for_watcher(
+            session_id, after_seq, include_quoted=include_quoted
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.router.muse, name)
@@ -83,6 +91,7 @@ def build_runtime(settings: Settings) -> FastAPI:
     # watcher cursor must start over with them and stay out of the live database.
     store = StateStore(Path(":memory:") if settings.muse_connect_mock else settings.db_path)
     proxy_manager = ProxyManager(settings)
+    push_manager = PushConfigManager(settings)
     muse = _build_gateway(settings, proxy_manager=proxy_manager)
     stt = STTClient(settings, proxy_manager=proxy_manager)
     tts = TTSClient(settings, proxy_manager=proxy_manager)
@@ -106,8 +115,15 @@ def build_runtime(settings: Settings) -> FastAPI:
         proxy_manager.add_change_listener(reload_muse)
 
     router = MessageRouter(
-        settings, muse, store, channels, stt=stt, tts=tts,
-        proxy_manager=proxy_manager, started_at=started_at,
+        settings,
+        muse,
+        store,
+        channels,
+        stt=stt,
+        tts=tts,
+        proxy_manager=proxy_manager,
+        started_at=started_at,
+        push_manager=push_manager,
     )
     watcher = MuseWatcher(
         cast(MuseClient, _WatcherGateway(router)),
@@ -116,6 +132,10 @@ def build_runtime(settings: Settings) -> FastAPI:
         on_approval=router.handle_approval_event,
         on_auth_error=router.handle_auth_error,
         poll_interval=settings.muse_watch_interval_sec,
+        should_include_quoted=lambda: push_manager.config.forward_mode == "all_unhandled",
+        should_watch_bound_sessions=lambda: push_manager.config.watch_bound_sessions,
+        on_bound_session_message=router.handle_bound_session_message,
+        is_push_enabled=lambda: push_manager.config.enabled,
     )
     for adapter in channels.all():
         adapter.set_inbound_handler(router.handle_inbound)
@@ -129,6 +149,7 @@ def build_runtime(settings: Settings) -> FastAPI:
             stack.push_async_callback(store.close)
             await store.initialize()
             await proxy_manager.load_from_store(store)
+            await push_manager.load_from_store(store)
             stack.push_async_callback(muse.close)
             await muse.connect()
             for adapter in channels.all():
@@ -143,6 +164,7 @@ def build_runtime(settings: Settings) -> FastAPI:
             settings, store, muse, channels, router, watcher, stt, tts, onebot,
             proxy_manager=proxy_manager,
             started_at=started_at,
+            push_manager=push_manager,
         ),
         lifespan,
     )

@@ -280,3 +280,44 @@ class AcpBridgeStatus(BaseModel):
     gateway_authenticated: bool = False
     mock_mode: bool = False
     active_remote_threads: list[AcpRemoteThread] = Field(default_factory=list)
+
+
+ProactiveForwardMode = Literal["all_unhandled", "proactive_only"]
+
+
+class PushRoute(BaseModel):
+    route_id: str
+    channel: ChannelType
+    chat_id: str
+    scope: ChatScope = ChatScope.PRIVATE
+    thread_id: str | None = None
+    label: str = ""
+    enabled: bool = True
+
+
+class ProactivePushConfig(BaseModel):
+    enabled: bool = True
+    channels: list[str] = Field(default_factory=lambda: ["qq", "telegram"])
+    routes: list[PushRoute] = Field(default_factory=list)
+    include_admins: bool = True
+    fallback_to_allowed: bool = True
+    forward_mode: ProactiveForwardMode = "all_unhandled"
+    watch_bound_sessions: bool = True
+    include_source_prefix: bool = False
+
+
+class PushDeliveryItem(BaseModel):
+    channel: str
+    scope: str
+    chat_id: str
+    thread_id: str | None = None
+    label: str = ""
+    source: str = "admin"
+    ok: bool = True
+    error: str | None = None
+
+
+class PollEventsResult(BaseModel):
+    messages: list[MuseMessage] = Field(default_factory=list)
+    safe_cursor: int = 0
+    has_in_flight: bool = False

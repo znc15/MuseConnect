@@ -19,6 +19,7 @@ const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ def
 const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => ({ default: CookiePage })));
 const InfoPage = lazy(() => import("@/pages/info").then(({ InfoPage }) => ({ default: InfoPage })));
 const ProxyPage = lazy(() => import("@/pages/proxy").then(({ ProxyPage }) => ({ default: ProxyPage })));
+const PushPage = lazy(() => import("@/pages/push").then(({ PushPage }) => ({ default: PushPage })));
 
 function Console({
   healthInfo, token, onLogout, onExpired, appearance,
@@ -103,6 +104,7 @@ function Console({
         {page === "acp" && <AcpPage api={api} notify={notify} />}
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
+        {page === "push" && <PushPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
           onDecided={(saved) => {
             if (saved.status !== "pending") setDecisions((current) => new Map(current).set(saved.approval_id, saved));

@@ -72,8 +72,9 @@ _ADMIN_COMMANDS = _USER_COMMANDS | {
     "approve": "处理 Muse 审批",
     "proxy": "查看或设置代理",
     "sync": "同步 Telegram 命令菜单",
+    "push": "管理 Muse 主动推送转发",
 }
-_CALLBACK_COMMANDS = {"sync", "status", "chats", "new", "help"}
+_CALLBACK_COMMANDS = {"sync", "status", "chats", "new", "help", "push"}
 
 
 class _BotTokenFilter(logging.Filter):
@@ -166,6 +167,8 @@ def _callback_command(data: str) -> str | None:
         return "/info" if body == "overview" else f"/info {body}"
     if prefix == "voice" and body in ("auto", "on", "off"):
         return f"/voice {body}"
+    if prefix == "push" and body in ("status", "on", "off", "here", "unbind", "test"):
+        return f"/push {body}"
     if prefix == "cmd" and body in _CALLBACK_COMMANDS:
         return f"/{body}"
     return None

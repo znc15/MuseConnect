@@ -55,6 +55,7 @@ from muse_connect.web.auth import token_matches, verify_admin_request
 
 if TYPE_CHECKING:
     from muse_connect.channels.onebot_v11 import OneBotV11Adapter
+    from muse_connect.core.push import PushConfigManager
     from muse_connect.media.stt import STTClient
     from muse_connect.media.tts import TTSClient
     from muse_connect.muse.mock import MockMuseGateway
@@ -83,6 +84,7 @@ class AppContext:
     proxy_manager: ProxyManager | None = None
     started_at: datetime = field(default_factory=utc_now)
     acp_threads: dict[str, AcpRemoteThread] = field(default_factory=dict)
+    push_manager: PushConfigManager | None = None
 
 
 class _TokenRequest(BaseModel):
@@ -109,6 +111,14 @@ class _AcpCleanupRequest(BaseModel):
 class _SendRequest(BaseModel):
     text: str = ""
     session_id: str | None = None
+
+
+class _PushSendRequest(BaseModel):
+    text: str = ""
+    channels: list[str] | None = None
+    route_ids: list[str] | None = None
+    include_prefix: bool = False
+    target: dict[str, Any] | None = None
 
 
 class _DecisionRequest(BaseModel):
@@ -277,6 +287,7 @@ def create_app(
     settings = context.settings
     proxy_manager = context.proxy_manager or ProxyManager(settings)
     context.proxy_manager = proxy_manager
+    push_manager = context.push_manager or context.router.push_manager
     static_override = os.environ.get("MUSE_CONNECT_STATIC_DIR")
     static_dir = (
         Path(static_override) if static_override else Path(__file__).with_name("static")
@@ -374,7 +385,7 @@ def create_app(
             "gateway": gateway,
             "channels": channel_statuses(),
             "media": media_status(),
-            "push_targets": settings.push_targets,
+            "push_targets": push_manager.config.channels,
             "proxy_configured": proxy_manager.is_configured,
             "proxy": proxy_manager.summary().model_dump(mode="json"),
             "pending_approvals_count": len(approvals),
@@ -623,6 +634,74 @@ def create_app(
             raise HTTPException(400, str(exc)) from None
         return result.model_dump(mode="json")
 
+    def wake_watcher() -> None:
+        if wake := getattr(context.watcher, "wake", None):
+            wake()
+
+    async def push_config_response() -> dict[str, Any]:
+        watcher = context.watcher
+        bindings = await context.store.list_bindings()
+        last_poll_at = getattr(watcher, "last_poll_at", None)
+        targets = push_manager.resolve_targets(context.channels, known_bindings=bindings)
+        return {
+            "config": push_manager.config.model_dump(mode="json"),
+            "channels": push_manager.channel_diagnostics(context.channels, known_bindings=bindings),
+            "resolved_targets": targets,
+            "watcher": {
+                "poll_interval_sec": getattr(
+                    watcher, "poll_interval", settings.muse_watch_interval_sec
+                ),
+                "last_poll_at": (
+                    last_poll_at.isoformat().replace("+00:00", "Z") if last_poll_at else None
+                ),
+                "last_error": getattr(watcher, "last_error", None),
+                "watched_sessions": getattr(watcher, "watched_sessions_count", 0),
+                "forwarded_count": getattr(watcher, "forwarded_count", 0),
+            },
+            "persisted": push_manager.persisted,
+        }
+
+    @api.get("/push/config")
+    async def get_push_config() -> dict[str, Any]:
+        return await push_config_response()
+
+    @api.put("/push/config")
+    async def update_push_config(patch: dict[str, Any]) -> dict[str, Any]:
+        try:
+            config = await push_manager.update(context.store, patch)
+        except ValidationError as exc:
+            field = ".".join(map(str, exc.errors(include_input=False)[0]["loc"]))
+            raise HTTPException(400, f"请检查推送配置字段 {field}。") from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        wake_watcher()
+        await context.store.record_activity(
+            kind="push",
+            title="已更新主动推送配置",
+            detail=f"推送{'已开启' if config.enabled else '已关闭'} · {len(config.routes)} 条订阅",
+            channel="web",
+        )
+        return await push_config_response()
+
+    @api.post("/push/send")
+    async def send_push(body: _PushSendRequest) -> dict[str, Any]:
+        try:
+            return await context.router.send_proactive_manual(
+                body.text,
+                channels=body.channels,
+                route_ids=body.route_ids,
+                include_prefix=body.include_prefix,
+                target=body.target,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+    @api.post("/push/poll-now")
+    async def poll_push_now() -> dict[str, Any]:
+        if poll_now := getattr(context.watcher, "poll_now", None):
+            return await poll_now()
+        raise HTTPException(503, "当前 Muse 监听器暂不支持立即轮询。")
+
     @api.post("/cookie")
     async def update_cookie(body: _CookieRequest) -> dict[str, Any]:
         if not body.cookie.strip():
@@ -639,6 +718,7 @@ def create_app(
             raise HTTPException(400, "Muse Cookie 验证失败，请检查网络连接后重试。") from exc
         if not gateway.authenticated:
             raise MuseAuthError("Muse Cookie validation failed")
+        wake_watcher()
         await context.store.record_activity(
             level="success", kind="auth", title="Muse Cookie 已更新", channel="web"
         )

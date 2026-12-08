@@ -34,6 +34,104 @@ export interface TelegramSyncCommandsResponse {
   scopes?: string[];
 }
 
+export type ProactiveForwardMode = "all_unhandled" | "proactive_only";
+
+export interface PushRoute {
+  route_id: string;
+  channel: "qq" | "telegram";
+  chat_id: string;
+  scope: "private" | "group";
+  thread_id: string | null;
+  label: string;
+  enabled: boolean;
+}
+
+export interface ProactivePushConfig {
+  enabled: boolean;
+  channels: string[];
+  routes: PushRoute[];
+  include_admins: boolean;
+  fallback_to_allowed: boolean;
+  forward_mode: ProactiveForwardMode;
+  watch_bound_sessions: boolean;
+  include_source_prefix: boolean;
+}
+
+export interface PushChannelDiagnostic {
+  channel: string;
+  enabled: boolean;
+  connected: boolean;
+  push_enabled: boolean;
+  resolved_targets_count: number;
+  admin_count: number;
+  route_count: number;
+  warning: string | null;
+}
+
+export interface PushResolvedTarget {
+  channel: string;
+  scope: string;
+  chat_id: string;
+  thread_id: string | null;
+  label: string;
+  source: string;
+}
+
+export interface PushWatcherStats {
+  poll_interval_sec: number;
+  last_poll_at: string | null;
+  last_error: string | null;
+  watched_sessions: number;
+  forwarded_count: number;
+}
+
+export interface PushConfigResponse {
+  config: ProactivePushConfig;
+  channels: PushChannelDiagnostic[];
+  resolved_targets: PushResolvedTarget[];
+  watcher: PushWatcherStats;
+  persisted: boolean;
+}
+
+export interface PushDeliveryItem {
+  channel: string;
+  scope: string;
+  chat_id: string;
+  thread_id: string | null;
+  label: string;
+  source: string;
+  ok: boolean;
+  error: string | null;
+}
+
+export interface PushSendRequest {
+  text: string;
+  channels?: string[] | null;
+  route_ids?: string[] | null;
+  include_prefix?: boolean;
+  target?: {
+    channel: "qq" | "telegram";
+    scope: "private" | "group";
+    chat_id: string;
+    thread_id?: string | null;
+  } | null;
+}
+
+export interface PushSendResponse {
+  ok: boolean;
+  sent_count: number;
+  failed_count: number;
+  deliveries: PushDeliveryItem[];
+}
+
+export interface PushPollNowResponse {
+  ok: boolean;
+  forwarded: number;
+  watched_sessions: number;
+  last_poll_at: string | null;
+  error: string | null;
+}
+
 export interface AcpRemoteThread {
   session_id: string;
   title: string;

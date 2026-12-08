@@ -131,8 +131,21 @@ function DataRow({ name, children }: { name: string; children: ReactNode }) {
 }
 
 const voiceMode = { auto: "跟随语音输入", on: "始终发送语音", off: "仅发送文字" };
+type SettingsPage = "push" | "proxy";
+type GoToSettings = (page: SettingsPage) => void;
 
-function Capabilities({ status, go }: { status: Status; go: (page: "proxy") => void }) {
+function SettingsLink({ page, go, children }: { page: SettingsPage; go: GoToSettings; children: ReactNode }) {
+  return <ButtonLink href={`/${page}`} variant="ghost" size="sm" className="action-button settings-overview-link"
+    onClick={(event) => {
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      go(page);
+    }}>
+    {children}
+  </ButtonLink>;
+}
+
+function Capabilities({ status, go }: { status: Status; go: GoToSettings }) {
   const { media, proxy } = status;
   const proxyEnabled = proxy?.enabled ?? status.proxy_configured;
   const channelList = (targets: Channel[]) => targets.map(channelLabel).join("、") || "未配置";
@@ -157,20 +170,16 @@ function Capabilities({ status, go }: { status: Status; go: (page: "proxy") => v
       <section className="panel data-panel" aria-labelledby="push-title">
         <div className="section-heading"><Waypoints size={19} /><h2 id="push-title">路由与推送</h2></div>
         <dl>
-          <DataRow name="主动推送目标"><span>{channelList(status.push_targets)}</span></DataRow>
+          <DataRow name="主动推送目标">
+            <span>{channelList(status.push_targets)}</span>
+            <SettingsLink page="push" go={go}>配置推送</SettingsLink>
+          </DataRow>
           <DataRow name="网络代理">
             {proxy?.default_proxy_masked && <span className="technical data-subtle proxy-overview-address">{proxy.default_proxy_masked}</span>}
             <Badge tone={proxy?.proxy_only ? "warning" : proxyEnabled ? "success" : "neutral"}>
               {proxy?.proxy_only ? "仅走代理" : proxyEnabled ? "已启用" : "直连"}
             </Badge>
-            <ButtonLink href="/proxy" variant="ghost" size="sm" className="action-button proxy-overview-link"
-              onClick={(event) => {
-                if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                event.preventDefault();
-                go("proxy");
-              }}>
-              配置代理
-            </ButtonLink>
+            <SettingsLink page="proxy" go={go}>配置代理</SettingsLink>
           </DataRow>
           <DataRow name="会话绑定"><span className="technical">{status.active_bindings_count}</span></DataRow>
         </dl>
@@ -180,7 +189,7 @@ function Capabilities({ status, go }: { status: Status; go: (page: "proxy") => v
 }
 
 export function OverviewPage({ status, api, notify, go }: {
-  status: Resource<Status>; api: ConsoleApi; notify: Notify; go: (page: "proxy") => void;
+  status: Resource<Status>; api: ConsoleApi; notify: Notify; go: GoToSettings;
 }) {
   const [triggering, setTriggering] = useState<"proactive" | "approval" | null>(null);
   const data = status.data;

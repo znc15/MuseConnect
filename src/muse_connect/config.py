@@ -63,7 +63,16 @@ class Settings(BaseSettings):
     muse_media_quiet_sec: float = Field(default=15.0, alias="MUSE_MEDIA_QUIET_SEC")
 
     # Proactive push
+    proactive_push_enabled: bool = Field(default=True, alias="PROACTIVE_PUSH_ENABLED")
     proactive_push_targets: str = Field(default="qq,telegram", alias="PROACTIVE_PUSH_TARGETS")
+    proactive_push_routes: str = Field(default="", alias="PROACTIVE_PUSH_ROUTES")
+    proactive_forward_mode: str = Field(default="all_unhandled", alias="PROACTIVE_FORWARD_MODE")
+    proactive_watch_bound_sessions: bool = Field(
+        default=True, alias="PROACTIVE_WATCH_BOUND_SESSIONS"
+    )
+    proactive_include_source_prefix: bool = Field(
+        default=False, alias="PROACTIVE_INCLUDE_SOURCE_PREFIX"
+    )
 
     # QQ OneBot v11
     onebot_enabled: bool = Field(default=False, alias="ONEBOT_ENABLED")

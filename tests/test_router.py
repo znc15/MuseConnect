@@ -362,7 +362,8 @@ async def test_extra_users_get_persistent_isolated_side_chats(harness: Harness) 
     await restarted.handle_inbound(qq.model_copy(update={"text": "继续"}))
     assert [call[1] for call in harness.muse.sends] == ["created-1", "created-2", "created-1"]
     assert len(await harness.store.list_bindings()) == 2
-    assert not await handled(harness.store)
+    keys = await handled(harness.store)
+    assert keys and all(key.startswith("session:") for key in keys)
 
 
 async def test_former_admin_cannot_relay_to_a_previously_opened_session(harness: Harness) -> None:

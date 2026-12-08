@@ -17,7 +17,7 @@ import pytest
 from muse_cli import gateway as sdk
 
 from muse_connect.config import Settings
-from muse_connect.models import Attachment, AttachmentKind
+from muse_connect.models import Attachment, AttachmentKind, PollEventsResult
 from muse_connect.muse import gateway as gateway_module
 from muse_connect.muse.base import MuseAuthError, MuseGatewayError
 from muse_connect.muse.gateway import MuseGateway, parse_cookie_input
@@ -837,11 +837,11 @@ async def test_watcher_only_alerts_once_per_auth_episode(settings, store, monkey
             MuseAuthError("过期"),
             MuseAuthError("过期"),
             MuseGatewayError("网络短暂中断"),
-            [],
+            PollEventsResult(),
             MuseAuthError("再次过期"),
         ]
     )
-    monkeypatch.setattr(gateway, "poll_main_events", polls)
+    monkeypatch.setattr(gateway, "poll_session_events", polls)
     for _ in range(5):
         await watcher.poll_once()
     assert watcher.on_auth_error.await_args_list == [call("过期"), call("再次过期")]
@@ -851,9 +851,9 @@ async def test_watcher_background_task_resumes_after_network_error(settings, sto
     gateway = MockMuseGateway(settings)
     delivered = asyncio.Event()
     observed = []
-    real_poll = gateway.poll_main_events
+    real_poll = gateway.poll_session_events
     monkeypatch.setattr(
-        gateway, "poll_main_events", AsyncMock(side_effect=MuseGatewayError("offline"))
+        gateway, "poll_session_events", AsyncMock(side_effect=MuseGatewayError("offline"))
     )
 
     async def callback(msg):
@@ -863,7 +863,7 @@ async def test_watcher_background_task_resumes_after_network_error(settings, sto
     watcher = make_watcher(gateway, store, on_proactive_message=callback, poll_interval=0.01)
     await watcher.start()
     try:
-        monkeypatch.setattr(gateway, "poll_main_events", real_poll)
+        monkeypatch.setattr(gateway, "poll_session_events", real_poll)
         new = gateway.enqueue_proactive_message("恢复后送达")
         await asyncio.wait_for(delivered.wait(), timeout=2)
         assert observed == [new]

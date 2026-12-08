@@ -57,6 +57,7 @@ class StubWatcher:
         on_approval,
         on_auth_error,
         poll_interval=2.5,
+        **_extra,
     ) -> None:
         self.muse = muse
         self.store = store
@@ -384,7 +385,8 @@ def test_chat_send_multipart_saves_multiple_files_and_serves_them(
         media = client.get(f"/api/media/{path.name}", params={"token": _TOKEN})
         assert media.status_code == 200 and media.content == data
     assert client.portal is not None
-    assert not client.portal.call(handled, context.store)
+    keys = client.portal.call(handled, context.store)
+    assert keys and all(key.startswith("session:") for key in keys)
 
 
 def test_malformed_send_and_upstream_failures_return_useful_errors(

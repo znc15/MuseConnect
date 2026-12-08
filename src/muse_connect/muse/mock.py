@@ -29,6 +29,7 @@ from muse_connect.models import (
     MuseSearchHit,
     MuseSession,
     MuseTaskInfo,
+    PollEventsResult,
     utc_now,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseGatewayError, ProgressCallback
@@ -222,14 +223,32 @@ class MockMuseGateway(MuseClient):
         ).model_copy(deep=True)
 
     def enqueue_proactive_message(self, text: str) -> MuseMessage:
-        return self._add_message(None, role="assistant", text=text).model_copy(deep=True)
+        return self.inject_proactive_message(text)
+
+    def inject_proactive_message(self, text: str, *, session_id: str | None = None) -> MuseMessage:
+        sid = self._require_session(session_id)
+        return self._add_message(sid, role="assistant", text=text).model_copy(deep=True)
 
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
-        return [
-            msg.model_copy(deep=True)
-            for msg in self._histories[None]
-            if msg.seq > after_seq and msg.role == "assistant" and not msg.is_commentary
-        ]
+        return (await self.poll_session_events(None, after_seq, include_quoted=False)).messages
+
+    async def poll_session_events(
+        self,
+        session_id: str | None,
+        after_seq: int,
+        *,
+        include_quoted: bool = True,
+    ) -> PollEventsResult:
+        history = self._histories[self._require_session(session_id)]
+        pending = [msg for msg in history if msg.seq > after_seq]
+        return PollEventsResult(
+            messages=[
+                msg.model_copy(deep=True)
+                for msg in pending
+                if msg.role == "assistant" and not msg.is_commentary
+            ],
+            safe_cursor=max((msg.seq for msg in pending), default=after_seq),
+        )
 
     def enqueue_approval(self, title: str, description: str) -> ApprovalRequest:
         approval = ApprovalRequest(

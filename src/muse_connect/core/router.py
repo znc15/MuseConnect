@@ -8,7 +8,7 @@ from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
@@ -17,6 +17,12 @@ from muse_connect.core.formatter import (
     format_for_channel,
     split_telegram_markdown,
     telegram_approval_text,
+)
+from muse_connect.core.push import (
+    PushConfigManager,
+    make_route_id,
+    normalize_push_route,
+    parse_thread_id_from_conversation_key,
 )
 from muse_connect.models import (
     ApprovalRequest,
@@ -30,6 +36,9 @@ from muse_connect.models import (
     MuseReply,
     MuseSession,
     OutboundMessage,
+    PollEventsResult,
+    PushDeliveryItem,
+    PushRoute,
     ReactionEvent,
     SessionBinding,
     VoiceMode,
@@ -50,7 +59,7 @@ if TYPE_CHECKING:
     from muse_connect.media.tts import TTSClient
 
 _PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open", "/use"}
-_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy", "/sync"}
+_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy", "/sync", "/push"}
 _INFO_ALIASES = {
     "overview": "",
     "account": "muse",
@@ -100,6 +109,11 @@ _APPROVAL_CARD_LIMIT = 200
 _THINKING = "Muse 正在思考…"
 _AUTH_ALERT = "Muse Cookie 已失效或未配置。请在 Web 控制台更新 hatch_sess。"
 _MUSE_FAILURE = "Muse 请求失败，请稍后重试或在 Web 控制台检查连接。"
+_PUSH_PREFIX = "[Muse 主动消息]"
+_PUSH_USAGE = (
+    "/push on｜off · /push here [标签] · /push unbind\n"
+    "/push mode all｜proactive · /push test [内容]"
+)
 
 
 def _uptime_text(started_at: datetime) -> str:
@@ -143,6 +157,7 @@ class MessageRouter:
         tts: TTSClient | None = None,
         proxy_manager: ProxyManager | None = None,
         started_at: datetime | None = None,
+        push_manager: PushConfigManager | None = None,
     ) -> None:
         self.settings = settings
         self.muse = muse
@@ -150,10 +165,12 @@ class MessageRouter:
         self.channels = channels
         self.stt = stt
         self.tts = tts
+        self.push_manager = push_manager or PushConfigManager(settings)
         self.started_at = started_at if started_at is not None else utc_now()
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._main_chat_lock = asyncio.Lock()
         self._main_requests = 0
+        self._active_sessions: dict[str | None, int] = {}
         self._conversation_locks: dict[str, asyncio.Lock] = {}
         self._session_lists: dict[str, list[MuseSession]] = {}
         self._approval_messages: dict[tuple[ChannelType, str, str], str] = {}
@@ -176,10 +193,8 @@ class MessageRouter:
         return user_id in self._allowlists(channel)[0]
 
     def _conversation_key(self, message: InboundMessage) -> str:
-        key = self.store.make_conversation_key(message.channel, message.scope, message.chat_id)
-        if message.scope == ChatScope.GROUP and message.thread_id:
-            key += f":topic:{message.thread_id}"
-        return key
+        thread_id = message.thread_id if message.scope == ChatScope.GROUP else None
+        return make_route_id(message.channel, message.scope, message.chat_id, thread_id)
 
     @staticmethod
     async def _react(adapter: ChannelAdapter, message: InboundMessage, emoji: str) -> None:
@@ -199,7 +214,8 @@ class MessageRouter:
             command = words[0].partition("@")[0].lower()
             argument = words[1] if len(words) > 1 else ""
 
-        allowed = (
+        # An administrator can subscribe a group without allowing conversation in that group.
+        allowed = (command == "/push" and is_admin) or (
             message.chat_id in groups and (message.mentioned_bot or bool(command))
             if is_group
             else message.user_id in users
@@ -281,6 +297,8 @@ class MessageRouter:
             return await self._say(adapter, message, response) and ok
         if command == "/status":
             return await self._say(adapter, message, await self._status_reply())
+        if command == "/push":
+            return await self._push_command(adapter, message, key, argument)
         if command == "/sync":
             if message.channel != ChannelType.TELEGRAM:
                 await self._say(adapter, message, "请在 Telegram 使用 /sync 同步命令菜单。")
@@ -399,6 +417,7 @@ class MessageRouter:
                 if is_admin:
                     lines.append("/status 服务状态 · /approve <ID> <yes|no|选项ID> 处理审批")
                     lines.append("/proxy 查看代理 · /proxy only on|off 切换仅走代理")
+                    lines.append("/push 查看推送状态 · /push here 订阅当前聊天")
                     if telegram:
                         lines.append("/sync 同步 Telegram 命令菜单")
                     if message.scope == ChatScope.PRIVATE:
@@ -470,6 +489,92 @@ class MessageRouter:
                 response = "未知命令。发送 /help 查看可用命令。"
                 ok = False
         return await self._say(adapter, message, response, buttons=buttons) and ok
+
+    async def _push_command(
+        self, adapter: ChannelAdapter, message: InboundMessage, route_id: str, argument: str
+    ) -> bool:
+        words = argument.split(maxsplit=1)
+        subcommand = words[0].lower() if words else "status"
+        value = words[1] if len(words) > 1 else ""
+        manager = self.push_manager
+        if subcommand == "status" and not value:
+            bindings = await self.store.list_bindings()
+            config = manager.config
+            subscribed = any(route.route_id == route_id and route.enabled for route in config.routes)
+            targets = manager.resolve_targets(self.channels, known_bindings=bindings)
+            buttons = None
+            if message.channel == ChannelType.TELEGRAM:
+                buttons = [
+                    [
+                        {
+                            "text": "关闭推送" if config.enabled else "开启推送",
+                            "callback_data": "push:off" if config.enabled else "push:on",
+                        },
+                        {
+                            "text": "取消订阅" if subscribed else "订阅此处",
+                            "callback_data": "push:unbind" if subscribed else "push:here",
+                        },
+                        {"text": "发送测试", "callback_data": "push:test"},
+                    ]
+                ]
+            response = (
+                f"Muse 主动推送：{'已开启' if config.enabled else '已关闭'}\n"
+                f"转发模式：{config.forward_mode}\n"
+                f"推送频道：{'、'.join(config.channels) or '未选择'}\n"
+                f"可达接收目标：{len(targets)}\n"
+                f"当前聊天：{'已订阅' if subscribed else '未订阅'}"
+            )
+            if message.channel != ChannelType.TELEGRAM:
+                response += f"\n{_PUSH_USAGE}"
+            return await self._say(adapter, message, response, buttons=buttons)
+
+        try:
+            if subcommand == "test":
+                result = await self.send_proactive_manual(
+                    value or "系统测试通知：Muse 主动推送通道已就绪",
+                    include_prefix=manager.config.include_source_prefix,
+                )
+                return await self._say(
+                    adapter,
+                    message,
+                    f"测试发送：成功 {result['sent_count']} 个，失败 {result['failed_count']} 个。",
+                ) and result["ok"]
+            if subcommand in ("on", "off") and not value:
+                config = await manager.update(self.store, {"enabled": subcommand == "on"})
+                response = f"Muse 主动推送已{'开启' if config.enabled else '关闭'}。"
+            elif subcommand == "here":
+                route, created = await manager.add_route(
+                    self.store,
+                    PushRoute(
+                        route_id=route_id,
+                        channel=message.channel,
+                        scope=message.scope,
+                        chat_id=message.chat_id,
+                        thread_id=parse_thread_id_from_conversation_key(route_id),
+                        label=value,
+                    ),
+                )
+                label = f"：{route.label}" if route.label else ""
+                response = f"{'已订阅' if created else '已更新'}当前聊天{label}。"
+            elif subcommand == "unbind" and not value:
+                if not await manager.remove_route(self.store, route_id):
+                    return await self._say(adapter, message, "当前聊天未订阅。")
+                response = "已取消当前聊天的订阅。"
+            elif subcommand == "mode" and value.lower() in ("all", "proactive"):
+                mode = "all_unhandled" if value.lower() == "all" else "proactive_only"
+                await manager.update(self.store, {"forward_mode": mode})
+                response = f"转发模式已切换为 {mode}。"
+            else:
+                await self._say(adapter, message, f"用法：/push status\n{_PUSH_USAGE}")
+                return False
+        except ValueError as exc:
+            await self._say(adapter, message, str(exc))
+            return False
+
+        await self.store.record_activity(
+            kind="push", title="已更新主动推送配置", detail=response, channel=message.channel.value
+        )
+        return await self._say(adapter, message, response)
 
     async def _info_reply(
         self,
@@ -992,10 +1097,19 @@ class MessageRouter:
         *,
         message: InboundMessage | None = None,
     ) -> MuseReply:
-        async def send() -> MuseReply:
-            return await self.muse.send_message(
+        async def send_and_attribute() -> MuseReply:
+            reply = await self.muse.send_message(
                 text, session_id=session_id, attachments=attachments, on_progress=on_progress
             )
+            seqs = {message.seq for message in reply.messages if message.role == "assistant"}
+            if session_id is None:
+                seqs.add(reply.last_seq)
+            prefix = "main" if session_id is None else f"session:{session_id}"
+            for seq in sorted(seqs):
+                await self.store.mark_event_handled(
+                    f"{prefix}:seq:{seq}", origin_channel=channel.value
+                )
+            return reply
 
         heartbeat = None
         if (
@@ -1004,24 +1118,22 @@ class MessageRouter:
             and (adapter := self.channels.get(channel))
         ):
             heartbeat = asyncio.create_task(self._typing_heartbeat(adapter, message))
+        self._active_sessions[session_id] = self._active_sessions.get(session_id, 0) + 1
+        if session_id is None:
+            self._main_requests += 1
         try:
             if session_id is None:
-                self._main_requests += 1
-                try:
-                    async with self._main_chat_lock:
-                        reply = await send()
-                        seqs = {m.seq for m in reply.messages if m.role == "assistant"} | {
-                            reply.last_seq
-                        }
-                        for seq in sorted(seqs):
-                            await self.store.mark_event_handled(
-                                f"main:seq:{seq}", origin_channel=channel.value
-                            )
-                finally:
-                    self._main_requests -= 1
+                async with self._main_chat_lock:
+                    reply = await send_and_attribute()
             else:
-                reply = await send()
+                reply = await send_and_attribute()
         finally:
+            if session_id is None:
+                self._main_requests -= 1
+            if remaining := self._active_sessions[session_id] - 1:
+                self._active_sessions[session_id] = remaining
+            else:
+                del self._active_sessions[session_id]
             if heartbeat is not None:
                 heartbeat.cancel()
                 with suppress(asyncio.CancelledError):
@@ -1037,12 +1149,29 @@ class MessageRouter:
         return reply
 
     async def poll_main_for_watcher(self, after_seq: int) -> list[MuseMessage]:
+        return (await self.poll_session_for_watcher(None, after_seq, include_quoted=False)).messages
+
+    async def poll_session_for_watcher(
+        self, session_id: str | None, after_seq: int, *, include_quoted: bool = True
+    ) -> PollEventsResult:
         # Hold Main Chat reads until the router has attributed every reply sequence.
         # The watcher can still poll approvals during an outstanding chat request.
-        if self._main_requests:
-            return []
-        async with self._main_chat_lock:
-            return await self.muse.poll_main_events(after_seq)
+        if session_id is None:
+            if self._main_requests:
+                return PollEventsResult(messages=[], safe_cursor=after_seq)
+            async with self._main_chat_lock:
+                return await self.muse.poll_session_events(
+                    None, after_seq, include_quoted=include_quoted
+                )
+        if self._active_sessions.get(session_id, 0):
+            return PollEventsResult(messages=[], safe_cursor=after_seq)
+        result = await self.muse.poll_session_events(
+            session_id, after_seq, include_quoted=include_quoted
+        )
+        # A turn can start while the side-chat poll awaits the gateway response.
+        if self._active_sessions.get(session_id, 0):
+            return PollEventsResult(messages=[], safe_cursor=after_seq)
+        return result
 
     async def send_from_web(
         self,
@@ -1191,13 +1320,9 @@ class MessageRouter:
     async def _notify_admins(
         self,
         deliver: Callable[[ChannelAdapter, str], Awaitable[object]],
-        *,
-        push_only: bool = False,
     ) -> None:
         for adapter in self.channels.all():
             channel = adapter.channel_type
-            if push_only and channel.value not in self.settings.push_targets:
-                continue
             status = adapter.status()
             if not status.enabled or not status.connected:
                 continue
@@ -1213,20 +1338,148 @@ class MessageRouter:
                         channel=channel.value,
                     )
 
-    async def handle_proactive_message(self, message: MuseMessage) -> None:
-        await self._notify_admins(
-            lambda adapter, chat_id: self._deliver(
-                adapter, chat_id, message.text, message.attachments
-            ),
-            push_only=True,
+    def _connected_adapter(self, channel: ChannelType) -> ChannelAdapter | None:
+        if adapter := self.channels.get(channel):
+            status = adapter.status()
+            if status.enabled and status.connected:
+                return adapter
+        return None
+
+    async def _deliver_push(
+        self, targets: list[dict[str, Any]], text: str, attachments: list[Attachment] | None = None
+    ) -> dict[str, Any]:
+        deliveries: list[PushDeliveryItem] = []
+        for target in targets:
+            error = None
+            try:
+                adapter = self._connected_adapter(target["channel"])
+                if adapter is None:
+                    raise ValueError(f"{target['channel']} 频道未启用或未连接。")
+                await self._deliver(
+                    adapter,
+                    target["chat_id"],
+                    text,
+                    attachments,
+                    scope=target["scope"],
+                    thread_id=target["thread_id"],
+                )
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            deliveries.append(PushDeliveryItem(**target, ok=error is None, error=error))
+        sent = sum(item.ok for item in deliveries)
+        failed = len(deliveries) - sent
+        return {
+            "ok": sent > 0 and failed == 0,
+            "sent_count": sent,
+            "failed_count": failed,
+            "deliveries": [item.model_dump(mode="json") for item in deliveries],
+        }
+
+    async def _record_push(
+        self,
+        title: str,
+        result: dict[str, Any],
+        *,
+        message: MuseMessage | None = None,
+        binding: SessionBinding | None = None,
+    ) -> None:
+        sent, failed = result["sent_count"], result["failed_count"]
+        detail = (
+            f"已发送 {sent} 个，失败 {failed} 个。"
+            if result["deliveries"]
+            else "未找到可达的 IM 接收对象。"
         )
+        metadata = {"sent_count": sent, "failed_count": failed, "targets": result["deliveries"]}
+        if message is not None:
+            metadata.update(seq=message.seq, message_id=message.message_id)
+            if message.text:
+                preview = message.text[:200]
+                detail = preview if result["ok"] else f"{detail} {preview}"
+        session_id = message.session_id if message is not None else None
         await self.store.record_activity(
+            level="info" if result["ok"] else "warn",
             kind="push",
-            title="Muse 主动消息",
-            detail=message.text[:200],
-            session_id=message.session_id,
-            metadata={"seq": message.seq, "message_id": message.message_id},
+            title=title,
+            detail=detail,
+            channel=binding.channel.value if binding else None,
+            session_id=binding.muse_session_id if binding else session_id,
+            metadata=metadata,
         )
+
+    async def handle_proactive_message(self, message: MuseMessage) -> None:
+        if not self.push_manager.config.enabled:
+            return
+        bindings = await self.store.list_bindings()
+        config = self.push_manager.config
+        if not config.enabled:
+            return
+        targets = self.push_manager.resolve_targets(self.channels, known_bindings=bindings)
+        text = message.text
+        if config.include_source_prefix and text:
+            text = f"{_PUSH_PREFIX}\n{text}"
+        result = await self._deliver_push(targets, text, message.attachments)
+        await self._record_push("Muse 主动消息", result, message=message)
+
+    async def handle_bound_session_message(self, binding: SessionBinding, message: MuseMessage) -> None:
+        config = self.push_manager.config
+        if (
+            not config.enabled
+            or binding.channel.value not in config.channels
+            or self._connected_adapter(binding.channel) is None
+        ):
+            return
+        target = dict(
+            channel=binding.channel,
+            scope=binding.scope,
+            chat_id=binding.chat_id,
+            thread_id=parse_thread_id_from_conversation_key(binding.conversation_key),
+            label=binding.muse_session_title,
+            source="binding",
+        )
+        text = message.text
+        if config.include_source_prefix and text:
+            text = f"[Muse 子对话推送 · {binding.muse_session_title}]\n{text}"
+        result = await self._deliver_push([target], text, message.attachments)
+        await self._record_push("Muse 子对话主动消息", result, message=message, binding=binding)
+
+    async def send_proactive_manual(
+        self,
+        text: str,
+        *,
+        channels: list[str] | None = None,
+        route_ids: list[str] | None = None,
+        include_prefix: bool = False,
+        target: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not text.strip():
+            raise ValueError("请输入要发送的消息。")
+        if target is not None:
+            fields = ("channel", "scope", "chat_id", "thread_id")
+            destination = normalize_push_route(
+                {key: target[key] for key in fields if key in target}
+            )
+            if self._connected_adapter(destination.channel) is None:
+                raise ValueError(f"{destination.channel.value} 频道未启用或未连接，请检查连接。")
+            targets = [
+                destination.model_dump(include={"channel", "scope", "chat_id", "thread_id"})
+                | {"label": "", "source": "manual"}
+            ]
+        else:
+            targets = self.push_manager.resolve_targets(
+                self.channels,
+                only_channels=channels,
+                only_route_ids=route_ids,
+                known_bindings=await self.store.list_bindings(),
+            )
+        if not targets:
+            raise ValueError(
+                "未找到可达的 IM 接收对象。请检查频道连接，或添加接收对象（/push here）。"
+            )
+        if include_prefix:
+            text = f"{_PUSH_PREFIX}\n{text}"
+        result = await self._deliver_push(targets, text)
+        await self._record_push("主动发送 IM 消息", result)
+        return result
 
     async def handle_approval_event(self, approval: ApprovalRequest) -> None:
         async def send_card(adapter: ChannelAdapter, chat_id: str) -> None:

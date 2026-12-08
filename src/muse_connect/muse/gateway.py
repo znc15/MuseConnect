@@ -43,6 +43,7 @@ from muse_connect.models import (
     MuseSearchHit,
     MuseSession,
     MuseTaskInfo,
+    PollEventsResult,
     utc_now,
 )
 from muse_connect.muse.base import (
@@ -267,7 +268,7 @@ def _history_page(
     timeout: float | None = None,
 ) -> tuple[list[dict[str, Any]], bool]:
     body: dict[str, Any] = {"limit": limit}
-    if session_id:
+    if session_id is not None:
         body["session_id"] = session_id
     if before_seq is not None:
         body["before_seq"] = before_seq
@@ -847,31 +848,69 @@ class MuseGateway(MuseClient):
         )
 
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
+        # Legacy readers expect completed pushes even when an earlier draft exists.
+        result = await self._poll_session_events(
+            None, after_seq, include_quoted=False, stop_at_draft=False
+        )
+        return result.messages
+
+    async def poll_session_events(
+        self,
+        session_id: str | None,
+        after_seq: int,
+        *,
+        include_quoted: bool = True,
+    ) -> PollEventsResult:
+        return await self._poll_session_events(
+            session_id, after_seq, include_quoted=include_quoted, stop_at_draft=True
+        )
+
+    async def _poll_session_events(
+        self,
+        session_id: str | None,
+        after_seq: int,
+        *,
+        include_quoted: bool,
+        stop_at_draft: bool,
+    ) -> PollEventsResult:
         before = None
         pending: dict[int, dict[str, Any]] = {}
         while True:
             events, more = await self._rpc(
                 "读取主动消息",
-                lambda gw, page=before: _history_page(gw, None, _PAGE_SIZE, before_seq=page),
+                lambda gw, page=before: _history_page(gw, session_id, _PAGE_SIZE, before_seq=page),
             )
             pending.update((_seq(event), event) for event in events if _seq(event) > after_seq)
-            oldest = _seq(events[0]) if events else 0
-            if not more or oldest <= after_seq or (before is not None and oldest >= before):
+            if not events or not more:
+                break
+            oldest = _seq(events[0])
+            if oldest <= after_seq or (before is not None and oldest >= before):
                 break
             before = oldest
 
         messages = []
-        for _, event in sorted(pending.items()):
-            if _role(event) != "assistant":
-                continue
-            target, _ = sdk_cli.reply_relation(event, _object(event.get("payload")))
-            if target or _commentary(event):
-                continue
-            # The SDK distinguishes a proactive event (target == its own id)
-            # from a background update referencing another event.
-            if (message := await self._message(event, None)) is not None:
+        safe_cursor = after_seq
+        has_in_flight = False
+        for seq, event in sorted(pending.items()):
+            eligible = _role(event) == "assistant"
+            if eligible and not include_quoted:
+                # The SDK treats a self-reference as a push, leaving no external target.
+                target, _ = sdk_cli.reply_relation(event, _object(event.get("payload")))
+                eligible = not target
+            if eligible and stop_at_draft and _streaming_draft(event):
+                # Keep this sequence and any later events available for the next poll.
+                has_in_flight = True
+                break
+            safe_cursor = seq
+            if (
+                eligible
+                and not _commentary(event)
+                and (message := await self._message(event, session_id)) is not None
+            ):
                 messages.append(message)
-        return messages
+        return PollEventsResult(
+            messages=messages, safe_cursor=safe_cursor, has_in_flight=has_in_flight
+        )
 
     async def list_pending_approvals(self) -> list[ApprovalRequest]:
         def fetch(gw: sdk.Gateway) -> dict[str, Any]:
