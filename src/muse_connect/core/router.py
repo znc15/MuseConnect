@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
 
+from muse_connect import __version__
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.formatter import format_for_channel
@@ -20,11 +22,13 @@ from muse_connect.models import (
     ChatScope,
     InboundMessage,
     MuseMessage,
+    MuseOverviewInfo,
     MuseReply,
     MuseSession,
     OutboundMessage,
     SessionBinding,
     VoiceMode,
+    utc_now,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError, MuseGatewayError
 from muse_connect.proxy import (
@@ -42,6 +46,22 @@ if TYPE_CHECKING:
 
 _PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open"}
 _ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy"}
+_INFO_ALIASES = {
+    "会话": "session",
+    "文件": "files",
+    "账号": "muse",
+    "任务": "tasks",
+    "目标": "goals",
+    "邮件": "mail",
+    "连接器": "connectors",
+    "动态": "activity",
+    "搜索": "search",
+}
+_INFO_ACCOUNT = {"muse", "tasks", "goals", "mail", "connectors", "activity", "search"}
+_INFO_PUBLIC_HINT = "session | files"
+_INFO_ADMIN_HINT = (
+    f"{_INFO_PUBLIC_HINT} | muse | tasks | goals | mail | connectors [all] | activity | search <关键词>"
+)
 _AUDIO_KINDS = {AttachmentKind.VOICE, AttachmentKind.AUDIO}
 _DECISIONS = dict.fromkeys(("yes", "y", "同意", "approve"), "approve") | dict.fromkeys(
     ("no", "n", "拒绝", "deny"), "deny"
@@ -56,6 +76,35 @@ _THINKING = "Muse 正在思考…"
 _AUTH_ALERT = "Muse Cookie 已失效或未配置。请在 Web 控制台更新 hatch_sess。"
 
 
+def _uptime_text(started_at: datetime) -> str:
+    minutes, seconds = divmod(max(0, int((utc_now() - started_at).total_seconds())), 60)
+    if minutes == 0:
+        return f"{seconds} 秒"
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    parts = [
+        f"{value} {unit}"
+        for value, unit in ((days, "天"), (hours, "小时"), (minutes, "分"))
+        if value
+    ]
+    return " ".join(parts[:2])
+
+
+def _info_list(label: str, rows: list[str]) -> str:
+    if not rows:
+        return f"暂无{label}。"
+    return "\n".join([f"{label}：", *(f"{i}. {row}" for i, row in enumerate(rows, 1))])
+
+
+def _muse_info_text(info: MuseOverviewInfo) -> str:
+    return (
+        f"Muse 账号：{info.identity or '—'}\n"
+        f"VM ID：{info.vm_id or '—'}\n"
+        f"会话：{info.session_count} · 未读：{info.unread_count} · 待审批：{info.pending_approvals_count}\n"
+        f"Muse 音色：{info.active_voice or '—'}"
+    )
+
+
 class MessageRouter:
     def __init__(
         self,
@@ -67,6 +116,7 @@ class MessageRouter:
         stt: STTClient | None = None,
         tts: TTSClient | None = None,
         proxy_manager: ProxyManager | None = None,
+        started_at: datetime | None = None,
     ) -> None:
         self.settings = settings
         self.muse = muse
@@ -74,6 +124,7 @@ class MessageRouter:
         self.channels = channels
         self.stt = stt
         self.tts = tts
+        self.started_at = started_at if started_at is not None else utc_now()
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._main_chat_lock = asyncio.Lock()
         self._main_requests = 0
@@ -145,6 +196,10 @@ class MessageRouter:
             lock = self._conversation_locks.setdefault(key, asyncio.Lock())
             async with lock:
                 binding = await self.store.get_binding(key)
+                if command == "/info":
+                    response = await self._info_reply(message, binding, is_admin, argument)
+                    await self._say(adapter, message, response)
+                    return
                 new_binding = binding is None
                 if binding is None:
                     binding = SessionBinding(
@@ -227,7 +282,10 @@ class MessageRouter:
     ) -> None:
         match command:
             case "/help":
-                lines = ["/help 帮助 · /new [标题] 新建会话 · /voice [auto|on|off] 语音模式"]
+                lines = [
+                    "/help 帮助 · /new [标题] 新建会话 · /voice [auto|on|off] 语音模式",
+                    "/info [子项] 信息查询",
+                ]
                 if is_admin:
                     lines.append("/status 服务状态 · /approve <ID> <yes|no|选项ID> 处理审批")
                     lines.append("/proxy 查看代理 · /proxy only on|off 切换仅走代理")
@@ -274,6 +332,121 @@ class MessageRouter:
             case _:
                 response = "未知命令。发送 /help 查看可用命令。"
         await self._say(adapter, message, response)
+
+    async def _info_reply(
+        self,
+        message: InboundMessage,
+        binding: SessionBinding | None,
+        is_admin: bool,
+        argument: str,
+    ) -> str:
+        words = argument.split(maxsplit=1)
+        subcommand = words[0].casefold() if words else ""
+        subcommand = _INFO_ALIASES.get(subcommand, subcommand)
+        value = words[1].strip() if len(words) > 1 else ""
+        admin_private = is_admin and message.scope == ChatScope.PRIVATE
+        if subcommand in _INFO_ACCOUNT and not admin_private:
+            return "此信息查询仅供管理员私聊使用。"
+
+        def usage() -> str:
+            return f"用法：/info [{_INFO_ADMIN_HINT if admin_private else _INFO_PUBLIC_HINT}]"
+
+        if subcommand in ("", "session", "files"):
+            # A read-only query leaves new chats unbound and hides old admin bindings
+            # until normal routing gives the caller a dedicated side chat.
+            if binding is not None and not admin_private:
+                if not (binding.muse_session_id or "").strip() or await self._needs_side_chat(binding):
+                    binding = None
+            title = (
+                binding.muse_session_title if binding else ("Main Chat" if admin_private else "未绑定")
+            )
+            voice_mode = binding.voice_mode if binding else self.settings.tts_default_mode
+            session_id = binding.muse_session_id if binding else None
+            if subcommand == "session":
+                identifier = session_id or ("主对话" if admin_private else "—")
+                updated = binding.updated_at.isoformat(timespec="seconds") if binding else "—"
+                scope = "群聊" if message.scope == ChatScope.GROUP else "私聊"
+                return (
+                    f"渠道：{message.channel.value} · 范围：{scope} · 角色：{'管理员' if is_admin else '成员'}\n"
+                    f"当前会话：{title}\n会话 ID：{identifier}\n"
+                    f"语音模式：{voice_mode.value}\n更新时间：{updated}"
+                )
+            if subcommand == "files":
+                if not admin_private and session_id is None:
+                    return "当前聊天尚未绑定会话。发送消息后可查询文件。"
+                files = await self.muse.list_session_files(session_id)
+                return _info_list("会话文件", [file.filename for file in files])
+
+            summary = f"MuseConnect v{__version__}\n当前会话：{title}\n语音模式：{voice_mode.value}"
+            if not admin_private:
+                return f"{summary}\n{usage()}"
+
+            muse_info = await self.muse.get_overview_info()
+            proxy = self._proxy_manager.summary()
+            proxy_mode = "仅走代理" if proxy.proxy_only else ("已启用" if proxy.enabled else "直连")
+            online = "、".join(
+                status.channel.value
+                for status in self.channels.statuses()
+                if status.enabled and status.connected
+            )
+            return (
+                f"{summary}\n运行时长：{_uptime_text(self.started_at)}\n"
+                f"在线渠道：{online or '无'}\n代理：{proxy_mode}\n"
+                f"{_muse_info_text(muse_info)}\n{usage()}"
+            )
+
+        match subcommand:
+            case "muse":
+                return _muse_info_text(await self.muse.get_overview_info())
+            case "tasks":
+                rows = []
+                for task in await self.muse.list_tasks():
+                    state = "已暂停" if task.paused else ("已启用" if task.enabled else "已停用")
+                    fields = (task.title, state, task.schedule, task.next_run_at)
+                    rows.append(" · ".join(filter(None, fields)))
+                return _info_list("任务", rows)
+            case "goals":
+                goals = await self.muse.list_goals()
+                return _info_list(
+                    "目标", [" · ".join(filter(None, (g.title, g.status, g.summary))) for g in goals]
+                )
+            case "mail":
+                mail = await self.muse.get_mail_info()
+                if not mail.available:
+                    return mail.note or "Muse Mail 暂不可用。"
+                rows = [
+                    " · ".join(filter(None, (t.subject, t.sender, "未读" if t.unread else "", t.snippet)))
+                    for t in mail.threads
+                ]
+                inbox = f"Muse Mail：{mail.address}" if mail.address else "Muse Mail"
+                return f"{inbox}\n{_info_list('邮件', rows)}"
+            case "connectors":
+                connected_only = value.casefold() != "all"
+                connectors = await self.muse.list_connectors(connected_only=connected_only)
+                states = {"connected": "已连接", "disconnected": "未连接"}
+                return _info_list(
+                    "已连接的连接器" if connected_only else "连接器",
+                    [f"{item.name} · {states.get(item.state, item.state)}" for item in connectors],
+                )
+            case "activity":
+                activities = await self.muse.list_cloud_activity()
+                return _info_list(
+                    "云端动态",
+                    [
+                        " · ".join(filter(None, (a.title, a.status, a.detail, a.created_at)))
+                        for a in activities
+                    ],
+                )
+            case "search":
+                if not value:
+                    return "用法：/info search <关键词>"
+                hits = await self.muse.search_messages(value)
+                return _info_list(
+                    "搜索结果",
+                    [f"{h.session_title or h.session_id or 'Main Chat'} · {h.snippet}" for h in hits],
+                )
+            case _:
+                return usage()
 
     async def _status_reply(self) -> str:
         gateway = await self.muse.get_status()

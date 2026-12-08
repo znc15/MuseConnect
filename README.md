@@ -27,7 +27,7 @@
 
 ## 界面一览
 
-内置控制台基于 **[beUI](https://beui.dev/)** 构建，编译为静态产物直接由同一个单容器托管，支持浅色 / 深色 / 跟随系统主题、Token 鉴权与 SSE 实时事件流。
+内置控制台基于 **[beUI](https://beui.dev/)** 构建，编译为静态产物直接由同一个单容器托管，支持浅色 / 深色 / 跟随系统主题、Token 鉴权与 SSE 实时事件流。「信息查询」页汇集运行概览、Muse 账号、任务、目标、邮件、连接器与云端动态，也可查询会话文件和搜索消息。
 
 <p align="center">
   <img src="./assets/readme/console-overview.png" width="100%" alt="MuseConnect beUI 控制台总览页：展示 Muse 上游网关、QQ/Telegram 渠道、语音多模态与仅走代理状态">
@@ -228,6 +228,13 @@ ONEBOT_MEDIA_PROXY=
 | `/new [标题]` | 新建并切换到一个独立侧边对话 | 白名单私聊 / 群聊 |
 | `/voice [auto\|on\|off]` | 查看或切换当前聊天的语音回复策略 | 白名单私聊 / 群聊 |
 | `/status` | 查看 Muse 网关认证、在线渠道、语音与代理模式 | 管理员 |
+| `/info` | 查看当前会话与语音模式；管理员私聊另显示运行与账号概览 | 白名单私聊 / 群聊 |
+| `/info session`（`会话`）、`/info files`（`文件`） | 查看当前绑定详情或该会话的最近文件 | 白名单私聊 / 群聊 |
+| `/info muse`（`账号`） | 查看 Muse 身份、VM、会话数、未读、待审批与音色 | 管理员私聊 |
+| `/info tasks`（`任务`）、`/info goals`（`目标`） | 查看计划任务与目标 | 管理员私聊 |
+| `/info mail`（`邮件`）、`/info activity`（`动态`） | 查看 Muse Mail 或云端动态 | 管理员私聊 |
+| `/info connectors [all]`（`连接器`） | 查看已连接的集成；加 `all` 查看全部 | 管理员私聊 |
+| `/info search <关键词>`（`搜索`） | 搜索 Muse 消息 | 管理员私聊 |
 | `/proxy` / `/proxy only on\|off` | 查看各服务代理路由，或远程切换「仅走代理」模式 | 管理员 |
 | `/main` | 切回 Muse 主对话 | 管理员私聊 |
 | `/chats` | 列出最近的 Muse 会话及序号 | 管理员私聊 |

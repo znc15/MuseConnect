@@ -16,6 +16,7 @@ const ActivityPage = lazy(() => import("@/pages/activity").then(({ ActivityPage 
 const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
 const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ default: ChatPage })));
 const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => ({ default: CookiePage })));
+const InfoPage = lazy(() => import("@/pages/info").then(({ InfoPage }) => ({ default: InfoPage })));
 const ProxyPage = lazy(() => import("@/pages/proxy").then(({ ProxyPage }) => ({ default: ProxyPage })));
 
 function Console({
@@ -97,6 +98,7 @@ function Console({
       onLogout={healthInfo.auth_required ? onLogout : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
+        {page === "info" && <InfoPage api={api} go={go} />}
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}

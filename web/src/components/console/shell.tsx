@@ -1,6 +1,6 @@
 import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import {
-  Activity, ChevronRight, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
+  Activity, ChevronRight, Compass, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
   Monitor, Moon, Network, ShieldCheck, Sun,
 } from "lucide-react";
 import { motion } from "motion/react";
@@ -13,6 +13,7 @@ import { Mark, StreamIndicator } from "./primitives";
 const pages = [
   { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
   { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
+  { id: "info", path: "/info", title: "信息查询", icon: Compass },
   { id: "cookie", path: "/cookie", title: "Cookie 凭证", icon: KeyRound },
   { id: "proxy", path: "/proxy", title: "网络代理", icon: Network },
   { id: "approvals", path: "/approvals", title: "人工审批", icon: ShieldCheck },

@@ -166,3 +166,78 @@ class SessionBinding(BaseModel):
     muse_session_title: str = "Main Chat"
     voice_mode: VoiceMode = VoiceMode.AUTO
     updated_at: datetime = Field(default_factory=utc_now)
+
+
+class MuseOverviewInfo(BaseModel):
+    vm_id: str = ""
+    identity: str = ""
+    session_count: int = 0
+    unread_count: int = 0
+    pending_approvals_count: int = 0
+    active_voice: str = ""
+
+
+class MuseTaskInfo(BaseModel):
+    task_id: str
+    title: str
+    schedule: str = ""
+    enabled: bool = True
+    paused: bool = False
+    next_run_at: str = ""
+    last_status: str = ""
+
+
+class MuseGoalInfo(BaseModel):
+    goal_id: str
+    title: str
+    status: str = ""
+    summary: str = ""
+
+
+class MuseMailThreadInfo(BaseModel):
+    thread_id: str
+    subject: str
+    sender: str = ""
+    snippet: str = ""
+    updated_at: str = ""
+    unread: bool = False
+
+
+class MuseMailInfo(BaseModel):
+    available: bool = True
+    address: str = ""
+    note: str = ""
+    threads: list[MuseMailThreadInfo] = Field(default_factory=list)
+
+
+class MuseConnectorInfo(BaseModel):
+    connector_id: str
+    name: str
+    state: str = "disconnected"
+    description: str = ""
+
+
+class MuseActivityInfo(BaseModel):
+    activity_id: str = ""
+    title: str
+    status: str = ""
+    detail: str = ""
+    created_at: str = ""
+
+
+class MuseSearchHit(BaseModel):
+    session_id: str | None = None
+    session_title: str = ""
+    seq: int = 0
+    role: str = ""
+    snippet: str = ""
+    created_at: str = ""
+
+
+class MuseFileInfo(BaseModel):
+    filename: str
+    kind: AttachmentKind = AttachmentKind.FILE
+    mime_type: str = "application/octet-stream"
+    source_ref: str = ""
+    seq: int = 0
+    url: str | None = None

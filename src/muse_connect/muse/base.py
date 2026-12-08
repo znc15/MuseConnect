@@ -9,9 +9,17 @@ from muse_connect.models import (
     ApprovalRequest,
     Attachment,
     GatewayStatus,
+    MuseActivityInfo,
+    MuseConnectorInfo,
+    MuseFileInfo,
+    MuseGoalInfo,
+    MuseMailInfo,
     MuseMessage,
+    MuseOverviewInfo,
     MuseReply,
+    MuseSearchHit,
     MuseSession,
+    MuseTaskInfo,
 )
 
 
@@ -83,3 +91,48 @@ class MuseClient(ABC):
     @abstractmethod
     async def decide_approval(self, approval_id: str, decision: str) -> ApprovalRequest:
         """Submit an approval decision (e.g., approve/yes or deny/no)."""
+
+    async def get_overview_info(self) -> MuseOverviewInfo:
+        """Fetch aggregated Muse account & VM overview metrics."""
+        status = await self.get_status()
+        sessions = await self.list_sessions() if status.authenticated else []
+        approvals = await self.list_pending_approvals() if status.authenticated else []
+        return MuseOverviewInfo(
+            vm_id=status.vm_id,
+            identity=status.identity,
+            session_count=len(sessions),
+            unread_count=0,
+            pending_approvals_count=len(approvals),
+        )
+
+    async def list_tasks(self) -> list[MuseTaskInfo]:
+        """List scheduled tasks configured in Muse."""
+        return []
+
+    async def list_goals(self) -> list[MuseGoalInfo]:
+        """List personal goals in Muse."""
+        return []
+
+    async def get_mail_info(self, limit: int = 10) -> MuseMailInfo:
+        """Fetch Muse Mail mailbox address and recent threads."""
+        return MuseMailInfo(available=False, note="当前网关不支持查询 Muse Mail。")
+
+    async def list_connectors(self, *, connected_only: bool = True) -> list[MuseConnectorInfo]:
+        """List connected (or all) external Muse integrations."""
+        return []
+
+    async def list_cloud_activity(self, limit: int = 10) -> list[MuseActivityInfo]:
+        """Fetch recent cloud agent activity entries."""
+        return []
+
+    async def search_messages(
+        self, query: str, *, session_id: str | None = None, limit: int = 10
+    ) -> list[MuseSearchHit]:
+        """Search message history across Muse chats (or one side chat)."""
+        return []
+
+    async def list_session_files(
+        self, session_id: str | None = None, limit: int = 15
+    ) -> list[MuseFileInfo]:
+        """List generated images/files in the given session."""
+        return []

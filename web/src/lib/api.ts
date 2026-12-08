@@ -1,6 +1,8 @@
 import type {
-  ActivityEvent, ApprovalRequest, GatewayStatus, Health, MuseMessage, MuseReply,
-  MuseSession, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest, SessionId, Status,
+  ActivityEvent, ApprovalRequest, GatewayStatus, Health, InfoOverview, MuseActivityInfo,
+  MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage, MuseReply,
+  MuseSearchHit, MuseSession, MuseTaskInfo, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
+  SessionId, Status,
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
@@ -95,6 +97,27 @@ export function createApi(token: string) {
       post<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}/decide`, { decision }),
     activities: async (signal?: AbortSignal) =>
       (await get<{ activities: ActivityEvent[] }>("/api/activities?limit=100", signal)).activities,
+    infoOverview: (signal?: AbortSignal) => get<InfoOverview>("/api/info/overview", signal),
+    infoTasks: (signal?: AbortSignal) =>
+      get<{ tasks: MuseTaskInfo[] }>("/api/info/tasks", signal).then((r) => r.tasks),
+    infoGoals: (signal?: AbortSignal) =>
+      get<{ goals: MuseGoalInfo[] }>("/api/info/goals", signal).then((r) => r.goals),
+    infoMail: (limit = 10, signal?: AbortSignal) => get<MuseMailInfo>(`/api/info/mail?limit=${limit}`, signal),
+    infoConnectors: (connectedOnly = true, signal?: AbortSignal) =>
+      get<{ connectors: MuseConnectorInfo[] }>(`/api/info/connectors?connected_only=${connectedOnly}`, signal)
+        .then((r) => r.connectors),
+    infoActivity: (limit = 15, signal?: AbortSignal) =>
+      get<{ activities: MuseActivityInfo[] }>(`/api/info/activity?limit=${limit}`, signal).then((r) => r.activities),
+    infoFiles: (sessionId: SessionId = null, limit = 20, signal?: AbortSignal) => {
+      const query = new URLSearchParams({ limit: String(limit) });
+      if (sessionId !== null) query.set("session_id", sessionId);
+      return get<{ session_id: SessionId; files: MuseFileInfo[] }>(`/api/info/files?${query}`, signal);
+    },
+    infoSearch: (q: string, sessionId: SessionId = null, limit = 15, signal?: AbortSignal) => {
+      const query = new URLSearchParams({ q, limit: String(limit) });
+      if (sessionId !== null) query.set("session_id", sessionId);
+      return get<{ query: string; session_id: SessionId; hits: MuseSearchHit[] }>(`/api/info/search?${query}`, signal);
+    },
     eventsUrl: () => withToken(new URL("/api/events", location.origin), token),
     mediaUrl,
     downloadMedia: async (path: string, filename: string) => {

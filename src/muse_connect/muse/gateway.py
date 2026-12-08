@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -17,7 +18,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import Any, Literal, TypeVar
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from weakref import WeakValueDictionary
 
 from muse_cli import cli as sdk_cli
@@ -30,9 +31,18 @@ from muse_connect.models import (
     ApprovalRequest,
     Attachment,
     GatewayStatus,
+    MuseActivityInfo,
+    MuseConnectorInfo,
+    MuseFileInfo,
+    MuseGoalInfo,
+    MuseMailInfo,
+    MuseMailThreadInfo,
     MuseMessage,
+    MuseOverviewInfo,
     MuseReply,
+    MuseSearchHit,
     MuseSession,
+    MuseTaskInfo,
     utc_now,
 )
 from muse_connect.muse.base import (
@@ -43,6 +53,8 @@ from muse_connect.muse.base import (
     ProgressCallback,
 )
 from muse_connect.muse.media import (
+    _basename,
+    _kind,
     attachment_resources,
     extract_attachments_from_event,
     prepare_outbound_items,
@@ -63,11 +75,17 @@ _PROXY_ENV = tuple(
 _NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
 _POLL_INTERVAL = 0.5
 _PAGE_SIZE = 50
+_MAIL_DISABLED_CODES = ("email_not_enabled", "email_upstream_rejected", "emailMailboxNotFound")
 _T = TypeVar("_T")
 
 
 def _object(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _rows(data: Any, key: str) -> list[dict[str, Any]]:
+    rows = _object(data).get(key)
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
 
 
 def _text(value: Any) -> str:
@@ -182,6 +200,12 @@ def _upstream_error(operation: str, exc: Exception, *, opening: bool = False) ->
 
 def _seq(event: dict[str, Any]) -> int:
     return _int(event.get("seq"))
+
+
+def _media_key(
+    gw: sdk.Gateway, event: dict[str, Any], session_id: str | None
+) -> tuple[str, str | None, int, str]:
+    return gw.vm_id, session_id, _seq(event), _text(sdk_cli.fmt_event(event)["message_id"])
 
 
 def _time_ms(value: Any) -> datetime | None:
@@ -608,7 +632,7 @@ class MuseGateway(MuseClient):
 
         async def load() -> list[Attachment]:
             gw = await asyncio.to_thread(self._ensure_gateway)
-            key = (gw.vm_id, session_id, _seq(event), _text(sdk_cli.fmt_event(event)["message_id"]))
+            key = _media_key(gw, event, session_id)
             cached = self._media_cache.get(key)
             if cached is not None and cached[0] == resources:
                 self._media_cache.move_to_end(key)
@@ -947,3 +971,257 @@ class MuseGateway(MuseClient):
             )
 
         return await self._rpc("提交审批", decide)
+
+    async def get_overview_info(self) -> MuseOverviewInfo:
+        def fetch(gw: sdk.Gateway) -> MuseOverviewInfo:
+            sessions = _rows(gw.call_json("sessions.list"), "sessions")
+            unread = gw.call_json("chat.unread_count")
+            if isinstance(unread, dict):
+                unread = next(
+                    (
+                        unread[key]
+                        for key in ("unread_count", "count", "unread")
+                        if type(unread.get(key)) is int
+                    ),
+                    0,
+                )
+            identity = self._status.identity
+            if not identity:
+                identity = self._identity(gw)
+                self._status = self._status.model_copy(update={"identity": identity})
+
+            voice = None
+            # Voice is optional; a rejected voice request must leave the chat gateway alone.
+            with suppress(Exception):
+                voice = gw.call_json("voice.active_voice", timeout=5)
+            voice = _object(voice).get("active_voice") or _object(voice).get("voice") or voice
+            return MuseOverviewInfo(
+                vm_id=gw.vm_id,
+                identity=identity,
+                session_count=len(sessions),
+                unread_count=max(0, _int(unread)),
+                active_voice=(
+                    _text(voice)
+                    or _text(_object(voice).get("name"))
+                    or _text(_object(voice).get("voice_name"))
+                ),
+            )
+
+        overview = await self._rpc("读取账号概览", fetch)
+        try:
+            overview.pending_approvals_count = len(await self.list_pending_approvals())
+        except MuseAuthError:
+            raise
+        except MuseError:
+            pass
+        return overview
+
+    async def list_tasks(self) -> list[MuseTaskInfo]:
+        data = await self._rpc("读取任务", lambda gw: gw.call_json("tasks.list"))
+        tasks = []
+        for raw in _rows(data, "schedules"):
+            row = sdk_cli.task_row(raw)
+            if not (task_id := _text(row["id"])):
+                continue
+            enabled = row["enabled"] is not False
+            tasks.append(
+                MuseTaskInfo(
+                    task_id=task_id,
+                    title=_text(row["title"]) or "未命名任务",
+                    schedule=_text(row["schedule"]),
+                    enabled=enabled,
+                    paused=raw.get("paused", row["pausable"] and not enabled) is True,
+                    next_run_at=_text(row["next_run"]),
+                    last_status=(
+                        _text(raw.get("last_status"))
+                        or _text(raw.get("last_run_status"))
+                        or _text(_object(raw.get("last_run")).get("status"))
+                    ),
+                )
+            )
+        return tasks
+
+    async def list_goals(self) -> list[MuseGoalInfo]:
+        data = await self._rpc("读取目标", lambda gw: gw.call_json("goals.list"))
+        rows = map(sdk_cli.goal_row, _rows(data, "goals"))
+        return [
+            MuseGoalInfo(
+                goal_id=goal_id,
+                title=_text(row["title"]) or "未命名目标",
+                status=_text(row["status"]),
+                summary=_text(row["subtitle"]),
+            )
+            for row in rows
+            if (goal_id := _text(row["id"]))
+        ]
+
+    async def get_mail_info(self, limit: int = 10) -> MuseMailInfo:
+        unavailable = MuseMailInfo(available=False, note="当前 Muse 账号未开通 Muse Mail。")
+
+        def fetch(gw: sdk.Gateway) -> MuseMailInfo:
+            try:
+                mailbox = _object(gw.call_json("email.mailbox.get"))
+                if mailbox.get("enabled") is False:
+                    return unavailable
+
+                threads: list[MuseMailThreadInfo] = []
+                cursor = ""
+                seen_cursors: set[str] = set()
+                while len(threads) < limit:
+                    body = {"cursor": cursor} if cursor else {}
+                    data = _object(gw.call_json("email.threads.list", body=body))
+                    page = _rows(data, "data")
+                    for raw in page:
+                        row = sdk_cli.email_thread_row(
+                            raw | {"last_message": _object(raw.get("last_message"))}
+                        )
+                        if not (thread_id := _text(row["id"])):
+                            continue
+                        threads.append(
+                            MuseMailThreadInfo(
+                                thread_id=thread_id,
+                                subject=_text(row["subject"]) or "无主题",
+                                sender=_text(row["last_from"]),
+                                snippet=_text(row["preview"]),
+                                updated_at=_text(row["last_date"]),
+                                unread=(
+                                    raw.get("unread") is True
+                                    or raw.get("is_unread") is True
+                                    or _int(raw.get("unread_count")) > 0
+                                ),
+                            )
+                        )
+                        if len(threads) == limit:
+                            break
+                    cursors = _object(_object(data.get("paging")).get("cursors"))
+                    cursor = _text(cursors.get("after"))
+                    if not page or not cursor or cursor in seen_cursors:
+                        break
+                    seen_cursors.add(cursor)
+            except sdk.GatewayError as exc:
+                # The SDK exposes HTTP bodies as strings and API errors as a text wrapper.
+                payload = str(exc.payload)
+                if exc.status == 404 or any(code in payload for code in _MAIL_DISABLED_CODES):
+                    return unavailable
+                if exc.status in (403, 501):
+                    # Check core chat before classifying a mail-only failure as unavailable.
+                    gw.call_json("chat.unread_count", timeout=5)
+                    return unavailable
+                raise
+
+            return MuseMailInfo(
+                address=_text(mailbox.get("address")) or _text(mailbox.get("email_address")),
+                threads=threads,
+            )
+
+        return await self._rpc("读取邮件", fetch)
+
+    async def list_connectors(self, *, connected_only: bool = True) -> list[MuseConnectorInfo]:
+        data = await self._rpc("读取连接器", lambda gw: gw.call_json("connectors.list"))
+        connectors = []
+        for raw in _rows(data, "connectors"):
+            row = sdk_cli.connector_row(raw)
+            connector_id = _text(row["id"])
+            state = _text(row["state"]) or "disconnected"
+            if connector_id and (not connected_only or state == "connected"):
+                connectors.append(
+                    MuseConnectorInfo(
+                        connector_id=connector_id,
+                        name=_text(row["name"]) or connector_id,
+                        state=state,
+                        description=_text(row["description"]),
+                    )
+                )
+        return connectors
+
+    async def list_cloud_activity(self, limit: int = 10) -> list[MuseActivityInfo]:
+        data = await self._rpc("读取云端动态", lambda gw: gw.call_json("activity.list"))
+        days = [day | {"activities": _rows(day, "activities")} for day in _rows(data, "days")]
+        return [
+            MuseActivityInfo(
+                activity_id=_text(row["message_id"]),
+                title=_text(row["title"]) or "未命名动态",
+                status=_text(row["status"]),
+                detail=_text(row["subtitle"]) or _text(row["task_label"]),
+                created_at=(
+                    _text(row["timestamp"]) or sdk_cli._when(row["timestamp"]) or _text(row["date"])
+                ),
+            )
+            for row in sdk_cli.activity_rows({"days": days})[:limit]
+        ]
+
+    async def search_messages(
+        self, query: str, *, session_id: str | None = None, limit: int = 10
+    ) -> list[MuseSearchHit]:
+        if not (query := query.strip()):
+            return []
+        params: dict[str, Any] = {"query": query, "limit": limit}
+        if session_id:
+            params["session_id"] = session_id
+        data = await self._rpc("搜索消息", lambda gw: gw.call_json("chat.search", query=params))
+        hits = []
+        for raw in _rows(data, "hits")[:limit]:
+            row = sdk_cli.search_hit_row(raw)
+            hits.append(
+                MuseSearchHit(
+                    session_id=_text(row["session_id"]) or session_id or None,
+                    session_title=(
+                        _text(_object(raw.get("session")).get("title"))
+                        or _text(raw.get("session_title"))
+                    ),
+                    seq=_int(row["seq"]),
+                    role=_text(row["role"]),
+                    snippet=_text(row["snippet"]) or _text(row["text"]),
+                    created_at=_text(row["at"]),
+                )
+            )
+        return hits
+
+    async def list_session_files(
+        self, session_id: str | None = None, limit: int = 15
+    ) -> list[MuseFileInfo]:
+        if limit <= 0:
+            return []
+        session_id = session_id or None
+
+        def fetch(gw: sdk.Gateway) -> list[MuseFileInfo]:
+            # A file may be several events back, even if the caller only wants one row.
+            events, _ = _history_page(gw, session_id, max(_PAGE_SIZE, limit))
+            files: list[MuseFileInfo] = []
+            seen: set[str] = set()
+            for event in reversed(events):
+                resources = attachment_resources(event)
+                if not resources:
+                    continue
+                cached = self._media_cache.get(_media_key(gw, event, session_id))
+                urls = (
+                    {file.source_ref: file.url for file in cached[1]}
+                    if cached is not None and cached[0] == resources
+                    else {}
+                )
+                for resource in resources:
+                    canonical = resource["canonical"]
+                    if canonical in seen:
+                        continue
+                    seen.add(canonical)
+                    filename = _basename(resource.get("filename") or unquote(canonical))
+                    mime = (
+                        resource.get("mime")
+                        or mimetypes.guess_type(filename)[0]
+                        or "application/octet-stream"
+                    )
+                    files.append(
+                        MuseFileInfo(
+                            filename=filename,
+                            kind=_kind(mime, resource["kind"]),
+                            mime_type=mime,
+                            source_ref=resource["path"],
+                            seq=_seq(event),
+                            url=urls.get(resource["path"]),
+                        )
+                    )
+                    if len(files) == limit:
+                        return files
+            return files
+
+        return await self._rpc("读取会话文件", fetch)

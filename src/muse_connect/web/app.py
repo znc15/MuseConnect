@@ -10,7 +10,8 @@ import re
 import shutil
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import quote
@@ -31,8 +32,11 @@ from muse_connect.models import (
     AttachmentKind,
     ChannelStatus,
     ChannelType,
+    MuseMailInfo,
     MuseMessage,
+    MuseOverviewInfo,
     MuseReply,
+    utc_now,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
 from muse_connect.proxy import (
@@ -71,6 +75,7 @@ class AppContext:
     tts: TTSClient | None = None
     onebot_adapter: OneBotV11Adapter | None = None
     proxy_manager: ProxyManager | None = None
+    started_at: datetime = field(default_factory=utc_now)
 
 
 class _TokenRequest(BaseModel):
@@ -297,17 +302,9 @@ def create_app(
             verify_admin_request(request, settings)
         return {"ok": True, "auth_required": bool(settings.admin_token)}
 
-    @api.get("/status")
-    async def status() -> dict[str, Any]:
-        gateway = await context.muse.get_status()
-        approvals = []
-        if gateway.authenticated:
-            try:
-                approvals = await context.muse.list_pending_approvals()
-            except MuseError:
-                approvals = []
+    def channel_statuses() -> list[ChannelStatus]:
         statuses = {status.channel: status for status in context.channels.statuses()}
-        channels = [
+        return [
             statuses[channel]
             if channel in statuses
             else ChannelStatus(
@@ -320,23 +317,108 @@ def create_app(
                 (ChannelType.TELEGRAM, settings.telegram_enabled),
             )
         ]
+
+    def media_status() -> dict[str, Any]:
+        return {
+            "stt_configured": context.stt is not None and context.stt.is_configured(),
+            "stt_model": settings.stt_model,
+            "tts_voice": settings.tts_voice,
+            "tts_default_mode": settings.tts_default_mode,
+            "ffmpeg_available": shutil.which("ffmpeg") is not None,
+        }
+
+    @api.get("/status")
+    async def status() -> dict[str, Any]:
+        gateway = await context.muse.get_status()
+        approvals = []
+        if gateway.authenticated:
+            try:
+                approvals = await context.muse.list_pending_approvals()
+            except MuseError:
+                approvals = []
         return {
             "version": __version__,
             "mock_mode": settings.muse_connect_mock,
             "gateway": gateway,
-            "channels": channels,
-            "media": {
-                "stt_configured": context.stt is not None and context.stt.is_configured(),
-                "stt_model": settings.stt_model,
-                "tts_voice": settings.tts_voice,
-                "tts_default_mode": settings.tts_default_mode,
-                "ffmpeg_available": shutil.which("ffmpeg") is not None,
-            },
+            "channels": channel_statuses(),
+            "media": media_status(),
             "push_targets": settings.push_targets,
             "proxy_configured": proxy_manager.is_configured,
             "proxy": proxy_manager.summary().model_dump(mode="json"),
             "pending_approvals_count": len(approvals),
             "active_bindings_count": len(await context.store.list_bindings()),
+        }
+
+    @api.get("/info/overview")
+    async def info_overview() -> dict[str, Any]:
+        gateway = await context.muse.get_status()
+        muse = MuseOverviewInfo()
+        if gateway.authenticated:
+            try:
+                muse = await context.muse.get_overview_info()
+            except MuseError:
+                pass
+            # The request may have filled in the identity or detected an expired cookie.
+            gateway = await context.muse.get_status()
+        bindings = await context.store.list_bindings()
+        return {
+            "version": __version__,
+            "mock_mode": settings.muse_connect_mock,
+            "started_at": context.started_at.isoformat().replace("+00:00", "Z"),
+            "uptime_sec": max(0, int((utc_now() - context.started_at).total_seconds())),
+            "gateway": gateway,
+            "muse": muse,
+            "channels": channel_statuses(),
+            "proxy": proxy_manager.summary().model_dump(mode="json"),
+            "media": media_status(),
+            "active_bindings_count": len(bindings),
+            "bindings": bindings,
+        }
+
+    @api.get("/info/tasks")
+    async def info_tasks() -> dict[str, Any]:
+        return {"tasks": await context.muse.list_tasks()}
+
+    @api.get("/info/goals")
+    async def info_goals() -> dict[str, Any]:
+        return {"goals": await context.muse.list_goals()}
+
+    @api.get("/info/mail")
+    async def info_mail(limit: int = Query(10, ge=1, le=50)) -> MuseMailInfo:
+        return await context.muse.get_mail_info(limit=limit)
+
+    @api.get("/info/connectors")
+    async def info_connectors(connected_only: bool = Query(True)) -> dict[str, Any]:
+        return {"connectors": await context.muse.list_connectors(connected_only=connected_only)}
+
+    @api.get("/info/activity")
+    async def info_activity(limit: int = Query(15, ge=1, le=50)) -> dict[str, Any]:
+        return {"activities": await context.muse.list_cloud_activity(limit=limit)}
+
+    @api.get("/info/files")
+    async def info_files(
+        session_id: str | None = None, limit: int = Query(20, ge=1, le=100)
+    ) -> dict[str, Any]:
+        session_id = session_id or None
+        return {
+            "session_id": session_id,
+            "files": await context.muse.list_session_files(session_id=session_id, limit=limit),
+        }
+
+    @api.get("/info/search")
+    async def info_search(
+        q: str = Query(""),
+        session_id: str | None = None,
+        limit: int = Query(15, ge=1, le=50),
+    ) -> dict[str, Any]:
+        query = q.strip()
+        if not query:
+            raise HTTPException(400, "请输入搜索关键词。")
+        session_id = session_id or None
+        return {
+            "query": query,
+            "session_id": session_id,
+            "hits": await context.muse.search_messages(query, session_id=session_id, limit=limit),
         }
 
     @api.get("/proxy")

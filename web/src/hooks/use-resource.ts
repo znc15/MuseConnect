@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /** Keep the last confirmed read visible while revalidating it. A successful
- * mutation invalidates any read that started before that mutation settled. */
-export function useResource<T>(read: (signal: AbortSignal) => Promise<T>) {
+ * mutation invalidates any read that started before that mutation settled.
+ * Disabled resources stay idle until their first enabled render. */
+export function useResource<T>(read: (signal: AbortSignal) => Promise<T>, enabled = true) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<unknown>();
   const [loading, setLoading] = useState(true);
@@ -10,6 +11,7 @@ export function useResource<T>(read: (signal: AbortSignal) => Promise<T>) {
   const inFlight = useRef<AbortController>(null);
 
   const refresh = useCallback(async () => {
+    if (!enabled) return;
     inFlight.current?.abort();
     const controller = new AbortController();
     inFlight.current = controller;
@@ -25,7 +27,7 @@ export function useResource<T>(read: (signal: AbortSignal) => Promise<T>) {
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
-  }, [read]);
+  }, [enabled, read]);
 
   const update = useCallback((apply: (value: T | undefined) => T | undefined) => {
     inFlight.current?.abort();
@@ -38,7 +40,7 @@ export function useResource<T>(read: (signal: AbortSignal) => Promise<T>) {
     return () => inFlight.current?.abort();
   }, [refresh]);
 
-  return { data, error, loading, updatedAt, refresh, update };
+  return { data, error, loading: enabled && loading, updatedAt, refresh, update };
 }
 
 export type Resource<T> = ReturnType<typeof useResource<T>>;

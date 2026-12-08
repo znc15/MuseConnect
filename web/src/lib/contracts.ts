@@ -121,6 +121,106 @@ export interface Attachment {
   size_bytes?: number | null;
 }
 
+export interface MuseOverviewInfo {
+  vm_id: string;
+  identity: string;
+  session_count: number;
+  unread_count: number;
+  pending_approvals_count: number;
+  active_voice: string;
+}
+
+export interface MuseTaskInfo {
+  task_id: string;
+  title: string;
+  schedule: string;
+  enabled: boolean;
+  paused: boolean;
+  next_run_at: string;
+  last_status: string;
+}
+
+export interface MuseGoalInfo {
+  goal_id: string;
+  title: string;
+  status: string;
+  summary: string;
+}
+
+export interface MuseMailThreadInfo {
+  thread_id: string;
+  subject: string;
+  sender: string;
+  snippet: string;
+  updated_at: string;
+  unread: boolean;
+}
+
+export interface MuseMailInfo {
+  available: boolean;
+  address: string;
+  note: string;
+  threads: MuseMailThreadInfo[];
+}
+
+export interface MuseConnectorInfo {
+  connector_id: string;
+  name: string;
+  state: string;
+  description: string;
+}
+
+export interface MuseActivityInfo {
+  activity_id: string;
+  title: string;
+  status: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface MuseSearchHit {
+  session_id: SessionId;
+  session_title: string;
+  seq: number;
+  role: string;
+  snippet: string;
+  created_at: string;
+}
+
+export interface MuseFileInfo {
+  filename: string;
+  kind: Attachment["kind"];
+  mime_type: string;
+  source_ref: string;
+  seq: number;
+  url: string | null;
+}
+
+export interface SessionBinding {
+  conversation_key: string;
+  channel: Channel;
+  chat_id: string;
+  scope: "private" | "group";
+  muse_session_id: SessionId;
+  muse_session_title: string;
+  voice_mode: Status["media"]["tts_default_mode"];
+  updated_at: string;
+}
+
+export interface InfoOverview {
+  version: string;
+  mock_mode: boolean;
+  started_at: string;
+  uptime_sec: number;
+  gateway: GatewayStatus;
+  muse: MuseOverviewInfo;
+  channels: ChannelStatus[];
+  proxy: ProxyStatusSummary;
+  media: Status["media"];
+  active_bindings_count: number;
+  bindings: SessionBinding[];
+}
+
 export interface MuseMessage {
   seq: number;
   message_id: string;

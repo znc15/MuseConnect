@@ -6,6 +6,7 @@ import asyncio
 import math
 import struct
 import zlib
+from datetime import timedelta
 from typing import Literal
 from uuid import uuid4
 
@@ -16,9 +17,18 @@ from muse_connect.models import (
     Attachment,
     AttachmentKind,
     GatewayStatus,
+    MuseActivityInfo,
+    MuseConnectorInfo,
+    MuseFileInfo,
+    MuseGoalInfo,
+    MuseMailInfo,
+    MuseMailThreadInfo,
     MuseMessage,
+    MuseOverviewInfo,
     MuseReply,
+    MuseSearchHit,
     MuseSession,
+    MuseTaskInfo,
     utc_now,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseGatewayError, ProgressCallback
@@ -252,3 +262,150 @@ class MockMuseGateway(MuseClient):
             raise MuseGatewayError("请选择该审批提供的选项。")
         approval.decided_at = utc_now()
         return approval.model_copy(deep=True)
+
+    async def get_overview_info(self) -> MuseOverviewInfo:
+        return MuseOverviewInfo(
+            vm_id=self._status.vm_id,
+            identity=self._status.identity,
+            session_count=len(self._sessions),
+            unread_count=1,
+            pending_approvals_count=len(await self.list_pending_approvals()),
+            active_voice="Calm",
+        )
+
+    async def list_tasks(self) -> list[MuseTaskInfo]:
+        now = utc_now().astimezone()
+        next_briefing = now.replace(hour=8, minute=30, second=0, microsecond=0)
+        if next_briefing <= now:
+            next_briefing += timedelta(days=1)
+        return [
+            MuseTaskInfo(
+                task_id="mock-morning-briefing",
+                title="每日早报汇总",
+                schedule="每天 08:30",
+                next_run_at=next_briefing.isoformat(timespec="seconds"),
+                last_status="succeeded",
+            ),
+            MuseTaskInfo(
+                task_id="mock-weekly-report",
+                title="周报整理提醒",
+                schedule="每周五 18:00",
+                enabled=False,
+                paused=True,
+            ),
+        ]
+
+    async def list_goals(self) -> list[MuseGoalInfo]:
+        return [
+            MuseGoalInfo(
+                goal_id="mock-release-v02",
+                title="完成 MuseConnect v0.2 发布",
+                status="active",
+                summary="已整理功能清单，正在验证信息查询和权限隔离。",
+            ),
+            MuseGoalInfo(
+                goal_id="mock-weekly-review",
+                title="每周技术复盘",
+                status="active",
+                summary="本周复盘聚焦消息路由和上游异常处理。",
+            ),
+        ]
+
+    async def get_mail_info(self, limit: int = 10) -> MuseMailInfo:
+        now = utc_now()
+        threads = [
+            MuseMailThreadInfo(
+                thread_id="mock-mail-release",
+                subject="v0.2 发布说明待核对",
+                sender="release@example.com",
+                snippet="请核对新增查询项、权限范围和模拟模式截图。",
+                updated_at=(now - timedelta(minutes=25)).isoformat(timespec="seconds"),
+                unread=True,
+            ),
+            MuseMailThreadInfo(
+                thread_id="mock-mail-review",
+                subject="本周技术复盘议程",
+                sender="engineering@example.com",
+                snippet="先看消息路由回归，再复盘邮件服务未开通时的处理。",
+                updated_at=(now - timedelta(hours=3)).isoformat(timespec="seconds"),
+            ),
+        ]
+        return MuseMailInfo(address=self._status.identity, threads=threads[:limit])
+
+    async def list_connectors(self, *, connected_only: bool = True) -> list[MuseConnectorInfo]:
+        connectors = [
+            MuseConnectorInfo(
+                connector_id="gmail", name="Gmail", state="connected", description="查找邮件及会话。"
+            ),
+            MuseConnectorInfo(
+                connector_id="github", name="GitHub", state="connected", description="查询仓库和拉取请求。"
+            ),
+            MuseConnectorInfo(
+                connector_id="google-calendar",
+                name="Google Calendar",
+                description="查询日程和会议。",
+            ),
+        ]
+        return [item for item in connectors if not connected_only or item.state == "connected"]
+
+    async def list_cloud_activity(self, limit: int = 10) -> list[MuseActivityInfo]:
+        now = utc_now()
+        rows = [
+            ("briefing", "早报已整理", "completed", "汇总了今日待办和两条项目更新。", 15),
+            ("research", "项目资料检索", "running", "正在比对竞品的搜索功能。", 40),
+            ("review", "归档上周复盘笔记", "completed", "已按主题整理 3 条行动项。", 180),
+        ]
+        return [
+            MuseActivityInfo(
+                activity_id=f"mock-activity-{key}",
+                title=title,
+                status=status,
+                detail=detail,
+                created_at=(now - timedelta(minutes=minutes)).isoformat(timespec="seconds"),
+            )
+            for key, title, status, detail, minutes in rows[:limit]
+        ]
+
+    async def search_messages(
+        self, query: str, *, session_id: str | None = None, limit: int = 10
+    ) -> list[MuseSearchHit]:
+        if not (keyword := query.strip().casefold()):
+            return []
+        histories = (
+            [self._histories[self._require_session(session_id)]]
+            if session_id is not None
+            else self._histories.values()
+        )
+        matches = sorted(
+            (msg for history in histories for msg in history if keyword in msg.text.casefold()),
+            key=lambda msg: msg.seq,
+            reverse=True,
+        )
+        return [
+            MuseSearchHit(
+                session_id=msg.session_id,
+                session_title=self._sessions[msg.session_id].title,
+                seq=msg.seq,
+                role=msg.role,
+                snippet=msg.text,
+                created_at=msg.created_at.isoformat(timespec="seconds"),
+            )
+            for msg in matches[:limit]
+        ]
+
+    async def list_session_files(
+        self, session_id: str | None = None, limit: int = 15
+    ) -> list[MuseFileInfo]:
+        files = [
+            MuseFileInfo(
+                filename=file.filename,
+                kind=file.kind,
+                mime_type=file.mime_type,
+                source_ref=file.source_ref or "",
+                seq=msg.seq,
+                url=file.url,
+            )
+            for msg in reversed(self._histories[self._require_session(session_id)])
+            for file in msg.attachments
+        ]
+        return files[:limit]

@@ -23,7 +23,7 @@ from muse_connect import __version__
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
-from muse_connect.models import GatewayStatus, MuseMessage
+from muse_connect.models import GatewayStatus, MuseMessage, utc_now
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
 from muse_connect.proxy import (
     ProxyManager,
@@ -77,6 +77,7 @@ def build_runtime(settings: Settings) -> FastAPI:
     from muse_connect.media.tts import TTSClient
     from muse_connect.muse.watcher import MuseWatcher
 
+    started_at = utc_now()
     # Mock sessions and sequences start over on each run, so their bindings and
     # watcher cursor must start over with them and stay out of the live database.
     store = StateStore(Path(":memory:") if settings.muse_connect_mock else settings.db_path)
@@ -103,7 +104,10 @@ def build_runtime(settings: Settings) -> FastAPI:
     if (reload_muse := getattr(muse, "reload_proxy", None)) is not None:
         proxy_manager.add_change_listener(reload_muse)
 
-    router = MessageRouter(settings, muse, store, channels, stt=stt, tts=tts, proxy_manager=proxy_manager)
+    router = MessageRouter(
+        settings, muse, store, channels, stt=stt, tts=tts,
+        proxy_manager=proxy_manager, started_at=started_at,
+    )
     watcher = MuseWatcher(
         cast(MuseClient, _WatcherGateway(router)),
         store,
@@ -135,6 +139,7 @@ def build_runtime(settings: Settings) -> FastAPI:
         AppContext(
             settings, store, muse, channels, router, watcher, stt, tts, onebot,
             proxy_manager=proxy_manager,
+            started_at=started_at,
         ),
         lifespan,
     )
