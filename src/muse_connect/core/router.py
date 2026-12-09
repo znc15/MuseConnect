@@ -121,10 +121,7 @@ _PUSH_USAGE = (
 def _outbound_chunks(text: str, channel: ChannelType) -> list[str]:
     if not text.strip():
         return []
-    if channel in (ChannelType.QQ, ChannelType.TELEGRAM, ChannelType.WEB):
-        return format_for_channel(text, channel)
-    # The other IM adapters apply their own platform limits when sending.
-    return [text]
+    return format_for_channel(text, channel)
 
 
 def _uptime_text(started_at: datetime) -> str:

@@ -26,6 +26,7 @@ from muse_cli import gateway as sdk
 from muse_cli.bridge import approval_row
 
 from muse_connect.config import Settings
+from muse_connect.core.formatter import strip_muse_placeholders
 from muse_connect.models import (
     ApprovalChoice,
     ApprovalRequest,
@@ -231,7 +232,6 @@ def _role(event: dict[str, Any]) -> Literal["user", "assistant", "system"] | Non
             return None
 
 
-_WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?")
 _UPLOAD_PLACEHOLDER_RE = re.compile(r"[ \t]*\[(?:image|video|audio|file|document):[^\]\s]+ [^\]]+\]")
 _EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
 
@@ -273,7 +273,7 @@ def _event_text(event: dict[str, Any]) -> str:
     text = _text(sdk_cli.fmt_event(event)["text"])
     if not text:
         return ""
-    cleaned = _WIDGET_PLACEHOLDER_RE.sub("", text)
+    cleaned = strip_muse_placeholders(text)
     if attachment_resources(event):
         cleaned = _UPLOAD_PLACEHOLDER_RE.sub("", cleaned)
     cleaned = _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned)

@@ -129,7 +129,16 @@ class ChannelAdapter(ABC):
         thread_id: str | None = None,
     ) -> str | None:
         """Send a human approval prompt card/message to the user."""
-        choices_text = " / ".join(f"`{c.id}` ({c.label})" for c in approval.choices) or "yes / no"
+        from muse_connect.core.formatter import PLAIN_TEXT_CHANNELS, markdown_to_plain_text
+
+        is_plain = self.channel_type in PLAIN_TEXT_CHANNELS
+        choices_text = (
+            " / ".join(
+                f"{c.id} ({c.label})" if is_plain else f"`{c.id}` ({c.label})"
+                for c in approval.choices
+            )
+            or "yes / no"
+        )
         body = (
             f"[Muse 人工审批请求]\n"
             f"标题：{approval.title}\n"
@@ -137,6 +146,8 @@ class ChannelAdapter(ABC):
             f"审批 ID：{approval.approval_id}\n"
             f"可回复：/approve {approval.approval_id} yes 或 no（选项：{choices_text}）"
         )
+        if is_plain:
+            body = markdown_to_plain_text(body)
         return await self.send(
             OutboundMessage(
                 channel=self.channel_type,

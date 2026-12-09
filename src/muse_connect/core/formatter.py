@@ -1,4 +1,4 @@
-"""Split channel messages and render safe Telegram HTML."""
+"""Split channel messages and render Telegram HTML or plain-text IM output."""
 
 from __future__ import annotations
 
@@ -8,12 +8,24 @@ from html import escape
 
 from muse_connect.models import ApprovalRequest, ChannelType
 
+PLAIN_TEXT_CHANNELS = frozenset({ChannelType.QQ, ChannelType.QQ_BOT, ChannelType.FEISHU})
 _LIMITS = {ChannelType.TELEGRAM: 3800, ChannelType.QQ: 2800, ChannelType.WEB: 8000}
+_WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?\s*hatch_widget:[^\]\r\n]+\]\]?")
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
 _FENCE_LINE = re.compile(r"(?m)^( {0,3})(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)")
 _PROSE_BREAKS = tuple(
     re.compile(pattern)
     for pattern in (r"\n(?:[ \t\r]*\n)+", r"\n", r"[。！？；]|[.!?](?=\s)", r"[ \t]+")
 )
+
+
+def strip_muse_placeholders(text: str) -> str:
+    """Remove Muse internal inline widget placeholders such as [[hatch_widget:...]]."""
+    cleaned, count = _WIDGET_PLACEHOLDER_RE.subn("", text)
+    if not count:
+        return text
+    cleaned = _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _split_prose(text: str, limit: int) -> Iterator[str]:
@@ -134,9 +146,27 @@ def split_message(text: str, max_len: int) -> list[str]:
 
 
 def format_for_channel(text: str, channel: ChannelType) -> list[str]:
+    cleaned = strip_muse_placeholders(text)
+    if not cleaned.strip():
+        return []
     if channel == ChannelType.TELEGRAM:
-        return split_telegram_markdown(text, limit=_LIMITS[channel])
-    return split_message(text, _LIMITS[channel])
+        return split_telegram_markdown(cleaned, limit=_LIMITS[channel])
+    if channel in PLAIN_TEXT_CHANNELS:
+        plain = markdown_to_plain_text(cleaned)
+        if not plain.strip():
+            return []
+        if channel not in _LIMITS:
+            # QQ Bot and Feishu adapters apply their own platform limits when sending.
+            return [plain]
+        limit = _LIMITS[channel]
+        try:
+            return split_message(plain, limit)
+        except ValueError:
+            return list(_split_prose(plain, limit))
+    if channel in _LIMITS:
+        return split_message(cleaned, _LIMITS[channel])
+    # Markdown-capable adapters (DingTalk, Discord) apply their own limits when sending.
+    return [cleaned]
 
 
 _LANGUAGE = re.compile(r"[A-Za-z0-9_+-]+")
@@ -263,3 +293,219 @@ def split_telegram_html(text: str, *, limit: int = 3900) -> list[str]:
 def telegram_approval_text(approval: ApprovalRequest) -> str:
     title = " ".join(approval.title.splitlines()).strip() or "Muse 人工审批"
     return "\n\n".join(filter(None, (f"### {title}", approval.description)))
+
+
+_HRULE = re.compile(r"^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_TASK_ITEM = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+\[(?P<state>[ xX])\][ \t]+(?P<item>.+)$")
+_BULLET_ITEM = re.compile(r"^(?P<indent>[ \t]*)[-*+][ \t]+(?P<item>.+)$")
+_TABLE_SEP = re.compile(
+    r"^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$"
+    r"|^[ \t]*\|[ \t]*:?-{2,}:?[ \t]*\|[ \t]*$"
+)
+_PLAIN_STYLE_MARKS = frozenset({"*", "**", "***", "_", "__", "___", "~~"})
+_PLAIN_INLINE = re.compile(
+    r"(?<!`)(?P<ticks>`+)(?!`)(?P<code>[^\r\n]+?)(?<!`)(?P=ticks)(?!`)"
+    r"|\\(?P<escaped>[\\`*_\[\]~#>|-])"
+    rf"|(?P<bang>!?)\[(?P<label>[^\]\r\n]*)\]\((?P<href>(?i:https?://|tg://|sandbox://)"
+    rf"(?:{_URL_CHAR}|\({_URL_CHAR}*\))+)\)"
+    r"|(?P<url>(?i:https?://|tg://)(?:[A-Za-z0-9\-.:/?#@!$&'()+,;=%]"
+    r"|[*_~]+(?=[A-Za-z0-9\-.:/?#@!$&'+,;=%]))+)"
+    r"|(?P<br>(?i:<br\s*/?>))"
+    r"|(?P<mark>\*+|_+|~+)"
+)
+
+
+def _is_ascii_alnum(char: str) -> bool:
+    return bool(char) and char.isascii() and char.isalnum()
+
+
+def _plain_inline(text: str, *, br_replacement: str = "\n") -> str:
+    frames: list[tuple[str, list[str]]] = [("", [])]
+    start = 0
+    for match in _PLAIN_INLINE.finditer(text):
+        parts = frames[-1][1]
+        parts.append(text[start : match.start()])
+        start = match.end()
+        if (code := match["code"]) is not None:
+            if len(code) >= 2 and code[0] == " " and code[-1] == " " and code.strip(" "):
+                code = code[1:-1]
+            parts.append(code)
+        elif (href := match["href"]) is not None:
+            rendered_label = _plain_inline(match["label"], br_replacement=br_replacement).strip()
+            is_image = match["bang"] == "!"
+            if href.lower().startswith("sandbox://"):
+                if is_image:
+                    if rendered_label:
+                        parts.append(f"[图片：{rendered_label}]")
+                elif rendered_label:
+                    parts.append(rendered_label)
+            elif is_image:
+                parts.append(f"[图片：{rendered_label}] ({href})" if rendered_label else f"[图片] {href}")
+            elif not rendered_label or rendered_label == href:
+                parts.append(href)
+            else:
+                parts.append(f"{rendered_label} ({href})")
+        elif (url := match["url"]) is not None:
+            parts.append(url)
+        elif (literal := match["escaped"]) is not None:
+            parts.append(literal)
+        elif match["br"] is not None:
+            parts.append(br_replacement)
+        elif (mark := match["mark"]) in _PLAIN_STYLE_MARKS:
+            before = text[match.start() - 1] if match.start() else ""
+            after = text[start : start + 1]
+            if mark[0] == "_":
+                opens = bool(after) and not after.isspace() and not before.isalnum()
+                closes = bool(before) and not before.isspace() and not after.isalnum()
+            elif mark == "*":
+                opens = bool(after) and not after.isspace() and not _is_ascii_alnum(before)
+                closes = bool(before) and not before.isspace() and not _is_ascii_alnum(after)
+            else:
+                opens = bool(after) and not after.isspace()
+                closes = bool(before) and not before.isspace()
+            if closes and frames[-1][0] == mark:
+                frames.pop()
+                frames[-1][1].append("".join(parts))
+            elif (
+                closes
+                and len(frames) >= 3
+                and mark == frames[-1][0] + frames[-2][0]
+            ):
+                inner = "".join(frames.pop()[1])
+                frames[-1][1].append(inner)
+                outer = "".join(frames.pop()[1])
+                frames[-1][1].append(outer)
+            elif opens and all(opener != mark for opener, _ in frames):
+                frames.append((mark, []))
+            else:
+                parts.append(mark)
+        else:
+            parts.append(match[0])
+    frames[-1][1].append(text[start:])
+    while len(frames) > 1:
+        mark, parts = frames.pop()
+        frames[-1][1].extend((mark, *parts))
+    return "".join(frames[0][1])
+
+
+def _split_table_row(line: str) -> list[str] | None:
+    stripped = line.strip()
+    if "|" not in stripped:
+        return None
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith(r"\|"):
+        stripped = stripped[:-1]
+    cells = re.split(r"(?<!\\)\|", stripped)
+    return [cell.replace(r"\|", "|").strip() for cell in cells]
+
+
+def _render_table(headers: list[str], rows: list[list[str]], ending: str) -> str:
+    clean_headers = [_plain_inline(cell, br_replacement=" / ").strip() for cell in headers]
+    if not rows:
+        header_line = " · ".join(cell for cell in clean_headers if cell)
+        return f"{header_line}{ending}" if header_line else ""
+    out_lines: list[str] = []
+    for row in rows:
+        clean_cells = [_plain_inline(cell, br_replacement=" / ").strip() for cell in row]
+        if not any(clean_cells):
+            continue
+        if len(clean_cells) == len(clean_headers) and all(clean_headers):
+            pairs = [
+                f"{head}：{value}"
+                for head, value in zip(clean_headers, clean_cells, strict=True)
+                if value
+            ]
+            out_lines.append("• " + " · ".join(pairs))
+        else:
+            out_lines.append("• " + " · ".join(value for value in clean_cells if value))
+    return ("\n".join(out_lines) + ending) if out_lines else ""
+
+
+def _plain_prose(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    rendered: list[str] = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        line = lines[index]
+        content = line.rstrip("\r\n")
+        ending = line[len(content) :]
+
+        if index + 1 < total and _TABLE_SEP.match(lines[index + 1].rstrip("\r\n")):
+            headers = _split_table_row(content)
+            if headers is not None and any(headers):
+                last_ending = lines[index + 1][len(lines[index + 1].rstrip("\r\n")) :]
+                rows: list[list[str]] = []
+                index += 2
+                while index < total:
+                    row_line = lines[index]
+                    row_content = row_line.rstrip("\r\n")
+                    if not row_content.strip() or "|" not in row_content:
+                        break
+                    if _TABLE_SEP.match(row_content):
+                        last_ending = row_line[len(row_content) :]
+                        index += 1
+                        continue
+                    parsed_row = _split_table_row(row_content)
+                    if parsed_row is None:
+                        break
+                    rows.append(parsed_row)
+                    last_ending = row_line[len(row_content) :]
+                    index += 1
+                rendered.append(_render_table(headers, rows, last_ending))
+                continue
+
+        if _HRULE.match(content):
+            rendered.append("────────" + ending)
+        elif _QUOTE.match(content):
+            depth = 0
+            rest = content
+            while quote_match := _QUOTE.match(rest):
+                depth += 1
+                rest = rest[quote_match.end() :]
+            inner = _plain_inline(rest)
+            prefix = "▎ " * depth
+            rendered.append((f"{prefix}{inner}" if inner else prefix.rstrip()) + ending)
+        elif heading := _HEADING.match(content):
+            title = _plain_inline(re.sub(r"[ \t]+#+[ \t]*$", "", heading[1]).strip()).strip()
+            if title:
+                if not (title.startswith("【") and title.endswith("】")):
+                    title = f"【{title}】"
+                rendered.append(title + ending)
+            else:
+                rendered.append(ending)
+        elif task := _TASK_ITEM.match(content):
+            marker = "☑" if task["state"].lower() == "x" else "☐"
+            rendered.append(f"{task['indent']}{marker} {_plain_inline(task['item'])}{ending}")
+        elif bullet := _BULLET_ITEM.match(content):
+            rendered.append(f"{bullet['indent']}• {_plain_inline(bullet['item'])}{ending}")
+        else:
+            rendered.append(_plain_inline(content) + ending)
+        index += 1
+    return "".join(rendered)
+
+
+def markdown_to_plain_text(text: str) -> str:
+    """Convert Markdown to clean plain text for IMs that do not render Markdown."""
+    cleaned = strip_muse_placeholders(text)
+    if not cleaned:
+        return ""
+    rendered: list[str] = []
+    for opening, body, closing in _blocks(cleaned):
+        if opening is None:
+            rendered.append(_plain_prose(body))
+            continue
+        info = opening[3].strip()
+        lang_match = _LANGUAGE.match(info)
+        lang = lang_match[0] if lang_match else ""
+        ending = closing[len(closing.rstrip("\r\n")) :] if closing else ""
+        code = body.rstrip("\r\n")
+        if not code:
+            rendered.append(ending)
+        elif lang:
+            rendered.append(f"[{lang}]\n{code}{ending}")
+        else:
+            rendered.append(f"{code}{ending}")
+    result = _EXCESS_BLANK_LINES_RE.sub("\n\n", "".join(rendered).replace("\r\n", "\n"))
+    return result.strip()
