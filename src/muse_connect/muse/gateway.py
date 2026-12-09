@@ -32,6 +32,7 @@ from muse_connect.models import (
     Attachment,
     GatewayStatus,
     MuseActivityInfo,
+    MuseChoiceGroup,
     MuseConnectorInfo,
     MuseFileInfo,
     MuseGoalInfo,
@@ -230,13 +231,53 @@ def _role(event: dict[str, Any]) -> Literal["user", "assistant", "system"] | Non
             return None
 
 
+_WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?hatch_widget:[^\]\s]+\]\]?")
+_UPLOAD_PLACEHOLDER_RE = re.compile(r"[ \t]*\[(?:image|video|audio|file|document):[^\]\s]+ [^\]]+\]")
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+
+def _extract_choices(event: dict[str, Any]) -> list[MuseChoiceGroup]:
+    """Extract interactive option widgets attached to a Muse message payload."""
+    payload = _object(event.get("payload"))
+    widgets = payload.get("widgets")
+    if not isinstance(widgets, list):
+        return []
+    groups: list[MuseChoiceGroup] = []
+    for widget in widgets:
+        if not isinstance(widget, dict):
+            continue
+        kind = _text(widget.get("kind") or widget.get("type")).lower()
+        if kind != "option":
+            continue
+        raw_options = _object(widget.get("data")).get("options")
+        if not isinstance(raw_options, list):
+            continue
+        options = [item.strip() for item in raw_options if isinstance(item, str) and item.strip()]
+        if not options:
+            continue
+        selected = _text(_object(_object(widget.get("state")).get("data")).get("selectedText"))
+        groups.append(
+            MuseChoiceGroup(
+                widget_id=_text(widget.get("widget_id") or widget.get("id")),
+                options=options,
+                selected=selected or None,
+            )
+        )
+    return groups
+
+
 def _event_text(event: dict[str, Any]) -> str:
     # Presentations supply files or widgets; their labels aren't another text reply.
-    return (
-        ""
-        if event.get("event_name") == "delta.presentation"
-        else _text(sdk_cli.fmt_event(event)["text"])
-    )
+    if event.get("event_name") == "delta.presentation":
+        return ""
+    text = _text(sdk_cli.fmt_event(event)["text"])
+    if not text:
+        return ""
+    cleaned = _WIDGET_PLACEHOLDER_RE.sub("", text)
+    if attachment_resources(event):
+        cleaned = _UPLOAD_PLACEHOLDER_RE.sub("", cleaned)
+    cleaned = _EXCESS_BLANK_LINES_RE.sub("\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _explicit_commentary(event: dict[str, Any]) -> bool:
@@ -668,7 +709,8 @@ class MuseGateway(MuseClient):
         payload = _object(event.get("payload"))
         text = _event_text(event)
         attachments = await self._attachments(event, session_id)
-        if not text and not attachments:
+        choices = _extract_choices(event)
+        if not text and not attachments and not choices:
             return None
         return MuseMessage(
             seq=_seq(event),
@@ -677,6 +719,7 @@ class MuseGateway(MuseClient):
             role=role,
             text=text,
             attachments=attachments,
+            choices=choices,
             is_commentary=_commentary(event),
             created_at=_time_ms(
                 event.get("occurred_at_ms")
@@ -783,7 +826,7 @@ class MuseGateway(MuseClient):
                 target, push = sdk_cli.reply_relation(event, payload)
                 if push or (target and _text(target) not in own_message_ids):
                     continue
-                if not text and not attachment_resources(event):
+                if not text and not attachment_resources(event) and not _extract_choices(event):
                     continue
                 if mid:
                     own_message_ids.add(mid)
@@ -840,6 +883,7 @@ class MuseGateway(MuseClient):
             text="\n\n".join(msg.text for msg in messages if msg.text),
             messages=messages,
             attachments=list(unique_files.values()),
+            choices=[choice for msg in messages for choice in msg.choices],
             commentaries=progress,
             # The router uses this as a dedup key. Neither the previous turn's
             # baseline nor a draft that may complete later belongs to this reply.

@@ -301,6 +301,7 @@ def test_history_uses_exact_session_limit_and_public_attachment_fields(
                         "url": "/api/media/demo%20%E5%9B%BE.png",
                     }
                 ],
+                "choices": [],
                 "is_commentary": False,
                 "created_at": "2026-12-08T00:00:00Z",
             }
@@ -329,6 +330,7 @@ def test_chat_send_json_and_main_chat_dedup(web: tuple[TestClient, AppContext]) 
         "text",
         "messages",
         "attachments",
+        "choices",
         "commentaries",
         "last_seq",
         "timed_out",

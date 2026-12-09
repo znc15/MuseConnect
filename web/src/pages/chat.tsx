@@ -2,7 +2,7 @@ import {
   useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode,
 } from "react";
 import {
-  AtSign, ChevronDown, ChevronRight, Download, FileText, ImageIcon, MessageSquare,
+  AtSign, Check, ChevronDown, ChevronRight, Download, FileText, ImageIcon, MessageSquare,
   Paperclip, Plus, RefreshCw, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
@@ -18,7 +18,7 @@ import { sessionKey, type useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource, type Resource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import { normalizeChatMarkdown } from "@/lib/chat-markdown";
-import type { Attachment, MuseMessage, MuseReply, MuseSession, SessionId } from "@/lib/contracts";
+import type { Attachment, MuseChoiceGroup, MuseMessage, MuseReply, MuseSession, SessionId } from "@/lib/contracts";
 import { dayLabel, fileSize, sessionTitle, stampLabel, timeLabel } from "@/lib/presentation";
 import { cn } from "@/lib/utils";
 
@@ -46,19 +46,21 @@ function replyMessages(reply: MuseReply, outgoing: MuseMessage) {
   if (!items.some((item) => item.role === "user")) items.unshift(outgoing);
   let lastAnswer = items.length - 1;
   while (lastAnswer >= 0 && (items[lastAnswer].role !== "assistant" || items[lastAnswer].is_commentary)) lastAnswer--;
-  if (lastAnswer === -1 && (reply.text || reply.attachments.length)) {
+  if (lastAnswer === -1 && (reply.text || reply.attachments.length || reply.choices?.length)) {
     items.push({
       session_id: reply.session_id, message_id: `reply-${outgoing.message_id}`, seq: reply.last_seq,
-      role: "assistant", text: reply.text, attachments: reply.attachments, is_commentary: false, created_at: new Date().toISOString(),
+      role: "assistant", text: reply.text, attachments: reply.attachments, choices: reply.choices ?? [],
+      is_commentary: false, created_at: new Date().toISOString(),
     });
-  } else if (lastAnswer >= 0 && reply.attachments.length) {
+  } else if (lastAnswer >= 0 && (reply.attachments.length || reply.choices?.length)) {
     const item = items[lastAnswer];
     const attachments = [...item.attachments];
     const primaryAttachments = items.flatMap((message) => message.attachments);
     attachments.push(...reply.attachments.filter((file) => !primaryAttachments.some(
       (existing) => existing.filename === file.filename && existing.url === file.url,
     )));
-    items[lastAnswer] = { ...item, attachments };
+    const choices = item.choices?.length ? item.choices : (reply.choices ?? []);
+    items[lastAnswer] = { ...item, attachments, choices };
   }
   return items;
 }
@@ -109,10 +111,62 @@ function AttachmentLink({ attachment, api }: { attachment: Attachment; api: Cons
   );
 }
 
-function Message({ item, api, optimistic }: { item: MuseMessage; api: ConsoleApi; optimistic?: boolean }) {
+function MessageChoices({
+  choices, onPick, disabled,
+}: {
+  choices: MuseChoiceGroup[];
+  onPick?: (option: string) => void;
+  disabled?: boolean;
+}) {
+  const [picked, setPicked] = useState<Record<string, string>>({});
+  if (!choices.length) return null;
+  return (
+    <div className="message-choices" role="group" aria-label="快捷选项">
+      {choices.map((group, groupIndex) => {
+        const groupId = group.widget_id || `group-${groupIndex}`;
+        const chosen = group.selected ?? picked[groupId] ?? null;
+        return (
+          <div key={groupId} className="choice-group">
+            {group.options.map((option, optionIndex) => {
+              const selected = chosen === option;
+              return (
+                <button
+                  key={`${groupId}-${optionIndex}`}
+                  type="button"
+                  className={cn("choice-option", selected && "is-selected", chosen && !selected && "is-dimmed")}
+                  disabled={disabled || !!chosen || !onPick}
+                  aria-pressed={selected}
+                  onClick={() => {
+                    if (chosen || disabled || !onPick) return;
+                    setPicked((prev) => ({ ...prev, [groupId]: option }));
+                    onPick(option);
+                  }}
+                >
+                  <span className="choice-option-text">{option}</span>
+                  {selected && <Check size={15} className="choice-option-check" aria-hidden="true" />}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function Message({
+  item, api, optimistic, onPickChoice, sending,
+}: {
+  item: MuseMessage;
+  api: ConsoleApi;
+  optimistic?: boolean;
+  onPickChoice?: (option: string) => void;
+  sending?: boolean;
+}) {
   const own = item.role === "user";
   const name = own ? "你" : item.role === "assistant" ? "Muse" : "系统";
   const mediaUrl = api.mediaUrl;
+  const choices = item.choices ?? [];
   return (
     <article className={cn("chat-message", own && "chat-message-own", item.is_commentary && "chat-commentary")}>
       {!own && (item.role === "assistant" ? <Mark className="message-avatar" /> : <span className="system-avatar"><AtSign size={16} /></span>)}
@@ -142,6 +196,9 @@ function Message({ item, api, optimistic }: { item: MuseMessage; api: ConsoleApi
               {item.attachments.map((attachment, index) => <AttachmentLink
                 key={`${attachment.url || attachment.filename}-${index}`} attachment={attachment} api={api} />)}
             </div>}
+            {!own && !item.is_commentary && !!choices.length && (
+              <MessageChoices choices={choices} onPick={onPickChoice} disabled={sending} />
+            )}
           </MessageBubbleContent>
         </MessageBubble>
       </div>
@@ -149,7 +206,14 @@ function Message({ item, api, optimistic }: { item: MuseMessage; api: ConsoleApi
   );
 }
 
-function MessageDays({ items, api }: { items: MuseMessage[]; api: ConsoleApi }) {
+function MessageDays({
+  items, api, onPickChoice, sending,
+}: {
+  items: MuseMessage[];
+  api: ConsoleApi;
+  onPickChoice: (option: string) => void;
+  sending: boolean;
+}) {
   let previousDay = "";
   return items.map((item) => {
     const date = dayLabel(item.created_at);
@@ -158,7 +222,7 @@ function MessageDays({ items, api }: { items: MuseMessage[]; api: ConsoleApi }) 
     return (
       <div key={messageKey(item)} className="message-entry">
         {divider && <div className="chat-date">{date}</div>}
-        <Message item={item} api={api} />
+        <Message item={item} api={api} onPickChoice={onPickChoice} sending={sending} />
       </div>
     );
   });
@@ -380,22 +444,23 @@ export function ChatPage({ api, live, active, notify }: {
     if (sendNotes[key]) setSendNotes((previous) => ({ ...previous, [key]: "" }));
   }
 
-  async function send(text: string) {
-    if (sessionId === undefined || sends.current.has(key) || !text && !draft.files.length) return;
+  async function send(text: string, includeDraftFiles = true) {
+    const files = includeDraftFiles ? draft.files : [];
+    if (sessionId === undefined || sends.current.has(key) || !text && !files.length) return;
     sends.current.add(key);
-    const next: Turn = { id: ++nextTurn.current, draft: { text, files: draft.files }, createdAt: new Date().toISOString() };
+    const next: Turn = { id: ++nextTurn.current, draft: { text, files }, createdAt: new Date().toISOString() };
     followTail.current = true;
     setPending((previous) => ({ ...previous, [key]: next }));
     setSendNotes((previous) => ({ ...previous, [key]: "" }));
     try {
-      const { reply } = await api.send(text, sessionId, draft.files);
+      const { reply } = await api.send(text, sessionId, files);
       const updates = replyMessages(reply, toOutgoing(next, sessionId));
       setHistory((previous) => {
         const unique = new Map((previous[key] ?? []).map((item) => [messageKey(item), item]));
         for (const item of updates) unique.set(messageKey(item), item);
         return { ...previous, [key]: [...unique.values()].slice(-50) };
       });
-      setDrafts((previous) => ({ ...previous, [key]: emptyDraft }));
+      if (includeDraftFiles) setDrafts((previous) => ({ ...previous, [key]: emptyDraft }));
       if (reply.timed_out) {
         setSendNotes((previous) => ({ ...previous, [key]: "等待 Muse 回复超时。可刷新消息查看后续回复。" }));
       }
@@ -461,7 +526,8 @@ export function ChatPage({ api, live, active, notify }: {
               <EmptyState icon={<Mark className="chat-empty-mark" />} title="开始对话">发送消息或添加附件。</EmptyState>
             )}
             {!selected && !!available && !available.length && <EmptyState icon={<MessageSquare size={22} />} title="暂无对话" />}
-            {!!messages?.length && <MessageDays items={messages} api={api} />}
+            {!!messages?.length && <MessageDays items={messages} api={api}
+              onPickChoice={(option) => void send(option, false)} sending={!!turn} />}
             {turn && sessionId !== undefined && <>
               <Message item={toOutgoing(turn, sessionId)} api={api} optimistic />
               <div className="thinking-row" role="status"><Mark className="message-avatar" />

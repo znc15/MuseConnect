@@ -169,6 +169,8 @@ def _callback_command(data: str) -> str | None:
         return f"/voice {body}"
     if prefix == "push" and body in ("status", "on", "off", "here", "unbind", "test"):
         return f"/push {body}"
+    if prefix == "pick" and body:
+        return f"/pick {body}"
     if prefix == "cmd" and body in _CALLBACK_COMMANDS:
         return f"/{body}"
     return None

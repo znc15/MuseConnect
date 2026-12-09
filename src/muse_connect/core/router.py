@@ -32,6 +32,7 @@ from muse_connect.models import (
     ChannelType,
     ChatScope,
     InboundMessage,
+    MuseChoiceGroup,
     MuseMessage,
     MuseOverviewInfo,
     MuseReply,
@@ -187,6 +188,9 @@ class MessageRouter:
         self._approval_requests: dict[str, ApprovalRequest] = {}
         self._deciding_approvals: set[str] = set()
         self._settled_approvals: dict[str, str] = {}
+        self._pick_seq = 0
+        self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
+        self._chat_choices: dict[str, list[str]] = {}
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
         if channel not in IM_CHANNELS:
@@ -371,6 +375,39 @@ class MessageRouter:
                 await self._new_side_chat(binding, title)
             elif new_binding:
                 await self.store.upsert_binding(binding)
+
+            if command == "/pick":
+                picked, base_text, is_token = self._resolve_pick(key, argument)
+                if picked is None:
+                    await self._say(
+                        adapter, message, "该选项已失效或编号无效，请直接回复选项文字。"
+                    )
+                    return False
+                if (
+                    is_token
+                    and message.channel == ChannelType.TELEGRAM
+                    and "callback_query" in message.raw
+                    and message.message_id
+                ):
+                    settled = f"{base_text}\n\n✓ 已选择：{picked}" if base_text else f"✓ 已选择：{picked}"
+                    await self._edit(
+                        adapter,
+                        message.chat_id,
+                        message.message_id,
+                        settled,
+                        message.scope,
+                        buttons=[],
+                    )
+                synthetic = message.model_copy(
+                    update={
+                        "text": picked,
+                        "message_id": "" if "callback_query" in message.raw else message.message_id,
+                        "reply_to_message_id": None,
+                        "reply_to_text": "",
+                        "reply_to_sender": "",
+                    }
+                )
+                return await self._relay(adapter, synthetic, binding)
 
             if command:
                 return await self._handle_command(
@@ -982,14 +1019,81 @@ class MessageRouter:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音合成失败", channel=message.channel.value
                 )
-        if not reply_text.strip() and not outbound:
+        if not reply_text.strip() and not outbound and not reply.choices:
             reply_text = (
                 "Muse 回复超时，请稍后查看会话。" if reply.timed_out else "Muse 暂未返回内容。"
             )
+        reply_text, choice_buttons = self._format_choices_for_channel(
+            message.channel, binding.conversation_key, reply_text, reply.choices
+        )
         delivered = await self._say(
-            adapter, message, reply_text, attachments=outbound, progress_id=progress_id
+            adapter,
+            message,
+            reply_text,
+            attachments=outbound,
+            progress_id=progress_id,
+            buttons=choice_buttons,
         )
         return delivered and ok
+
+    def _format_choices_for_channel(
+        self,
+        channel: ChannelType,
+        conversation_key: str,
+        text: str,
+        choices: list[MuseChoiceGroup] | None,
+    ) -> tuple[str, list[list[dict[str, str]]] | None]:
+        options: list[str] = []
+        for group in choices or []:
+            if group.selected:
+                continue
+            for item in group.options:
+                cleaned = item.strip()
+                if cleaned and cleaned not in options:
+                    options.append(cleaned)
+        if not options:
+            return text, None
+
+        self._chat_choices.pop(conversation_key, None)
+        self._chat_choices[conversation_key] = options
+        if len(self._chat_choices) > _APPROVAL_CARD_LIMIT:
+            self._chat_choices.pop(next(iter(self._chat_choices)))
+
+        base_text = text.strip() or "请选择以下选项："
+        if channel == ChannelType.TELEGRAM:
+            self._pick_seq += 1
+            batch_id = f"b{self._pick_seq}"
+            buttons: list[list[dict[str, str]]] = []
+            for idx, option in enumerate(options, 1):
+                token = f"{batch_id}_{idx}"
+                self._pick_tokens[token] = (conversation_key, batch_id, option, base_text)
+                if len(self._pick_tokens) > _APPROVAL_CARD_LIMIT * 2:
+                    self._pick_tokens.pop(next(iter(self._pick_tokens)))
+                buttons.append([{"text": option, "callback_data": f"pick:{token}"}])
+            return base_text, buttons
+
+        numbered = "\n".join(f"{idx}. {option}" for idx, option in enumerate(options, 1))
+        suffix = f"可选项（直接回复选项文字，或发送 /pick 序号）：\n{numbered}"
+        return f"{base_text}\n\n{suffix}", None
+
+    def _resolve_pick(self, conversation_key: str, argument: str) -> tuple[str | None, str, bool]:
+        raw = argument.strip()
+        if not raw:
+            return None, "", False
+        entry = self._pick_tokens.get(raw)
+        if entry is not None:
+            owner_key, batch_id, option, base_text = entry
+            if owner_key != conversation_key:
+                return None, "", True
+            for token in [k for k, v in self._pick_tokens.items() if v[1] == batch_id]:
+                self._pick_tokens.pop(token, None)
+            return option, base_text, True
+        if raw.isascii() and raw.isdecimal():
+            index = int(raw)
+            options = self._chat_choices.get(conversation_key) or []
+            if 1 <= index <= len(options):
+                return options[index - 1], "", False
+        return None, "", False
 
     @staticmethod
     async def _edit(
@@ -1355,7 +1459,12 @@ class MessageRouter:
         return None
 
     async def _deliver_push(
-        self, targets: list[dict[str, Any]], text: str, attachments: list[Attachment] | None = None
+        self,
+        targets: list[dict[str, Any]],
+        text: str,
+        attachments: list[Attachment] | None = None,
+        *,
+        choices: list[MuseChoiceGroup] | None = None,
     ) -> dict[str, Any]:
         deliveries: list[PushDeliveryItem] = []
         for target in targets:
@@ -1364,13 +1473,21 @@ class MessageRouter:
                 adapter = self._connected_adapter(target["channel"])
                 if adapter is None:
                     raise ValueError(f"{target['channel']} 频道未启用或未连接。")
+                target_thread = target["thread_id"] if target["scope"] == ChatScope.GROUP else None
+                target_key = make_route_id(
+                    target["channel"], target["scope"], target["chat_id"], target_thread
+                )
+                delivery_text, choice_buttons = self._format_choices_for_channel(
+                    target["channel"], target_key, text, choices
+                )
                 await self._deliver(
                     adapter,
                     target["chat_id"],
-                    text,
+                    delivery_text,
                     attachments,
                     scope=target["scope"],
                     thread_id=target["thread_id"],
+                    buttons=choice_buttons,
                 )
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
@@ -1426,7 +1543,9 @@ class MessageRouter:
         text = message.text
         if config.include_source_prefix and text:
             text = f"{_PUSH_PREFIX}\n{text}"
-        result = await self._deliver_push(targets, text, message.attachments)
+        result = await self._deliver_push(
+            targets, text, message.attachments, choices=message.choices
+        )
         await self._record_push("Muse 主动消息", result, message=message)
 
     async def handle_bound_session_message(self, binding: SessionBinding, message: MuseMessage) -> None:
@@ -1448,7 +1567,9 @@ class MessageRouter:
         text = message.text
         if config.include_source_prefix and text:
             text = f"[Muse 子对话推送 · {binding.muse_session_title}]\n{text}"
-        result = await self._deliver_push([target], text, message.attachments)
+        result = await self._deliver_push(
+            [target], text, message.attachments, choices=message.choices
+        )
         await self._record_push("Muse 子对话主动消息", result, message=message, binding=binding)
 
     async def send_proactive_manual(

@@ -476,6 +476,12 @@ export interface InfoOverview {
   bindings: SessionBinding[];
 }
 
+export interface MuseChoiceGroup {
+  widget_id: string;
+  options: string[];
+  selected: string | null;
+}
+
 export interface MuseMessage {
   seq: number;
   message_id: string;
@@ -483,6 +489,7 @@ export interface MuseMessage {
   role: "user" | "assistant" | "system";
   text: string;
   attachments: Attachment[];
+  choices?: MuseChoiceGroup[];
   is_commentary: boolean;
   created_at: string;
 }
@@ -492,6 +499,7 @@ export interface MuseReply {
   text: string;
   messages: MuseMessage[];
   attachments: Attachment[];
+  choices?: MuseChoiceGroup[];
   commentaries: string[];
   last_seq: number;
   timed_out: boolean;

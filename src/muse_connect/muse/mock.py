@@ -18,6 +18,7 @@ from muse_connect.models import (
     AttachmentKind,
     GatewayStatus,
     MuseActivityInfo,
+    MuseChoiceGroup,
     MuseConnectorInfo,
     MuseFileInfo,
     MuseGoalInfo,
@@ -105,6 +106,7 @@ class MockMuseGateway(MuseClient):
         text: str,
         *,
         attachments: list[Attachment] | None = None,
+        choices: list[MuseChoiceGroup] | None = None,
         is_commentary: bool = False,
     ) -> MuseMessage:
         self._seq += 1
@@ -116,6 +118,7 @@ class MockMuseGateway(MuseClient):
             text=text,
             is_commentary=is_commentary,
             attachments=[item.model_copy(deep=True) for item in attachments or []],
+            choices=[item.model_copy(deep=True) for item in choices or []],
         )
         self._histories[session_id].append(msg)
         self._sessions[session_id].updated_at_ms = int(msg.created_at.timestamp() * 1000)
@@ -204,30 +207,50 @@ class MockMuseGateway(MuseClient):
                 )
             )
             lines.append("我生成了一张山景演示图，见附件。")
+        choices: list[MuseChoiceGroup] = []
         if any(word in prompt for word in ("审批", "approve", "发邮件", "email")):
             approval = self.enqueue_approval("确认执行操作", text)
             self._approvals[approval.approval_id].session_id = sid
             lines.append("审批已提交，请在审批面板选择是否继续。")
+        if any(word in prompt for word in ("选项", "widget", "核对", "choice")):
+            choices.append(
+                MuseChoiceGroup(
+                    widget_id=f"widget-mock-{self._seq + 1}",
+                    options=["是我本人操作的", "不是我操作的"],
+                )
+            )
+            lines.append("请直接点击下方选项确认。")
         if len(lines) == 1:
             lines.append("我可以先列要点，再整理成一份可核对的行动清单。")
         reply = self._add_message(
-            sid, role="assistant", text="\n\n".join(lines), attachments=output
+            sid, role="assistant", text="\n\n".join(lines), attachments=output, choices=choices
         )
         return MuseReply(
             session_id=sid,
             text=reply.text,
             messages=[reply],
             attachments=output,
+            choices=reply.choices,
             commentaries=[commentary],
             last_seq=reply.seq,
         ).model_copy(deep=True)
 
-    def enqueue_proactive_message(self, text: str) -> MuseMessage:
-        return self.inject_proactive_message(text)
+    def enqueue_proactive_message(
+        self, text: str, *, choices: list[MuseChoiceGroup] | None = None
+    ) -> MuseMessage:
+        return self.inject_proactive_message(text, choices=choices)
 
-    def inject_proactive_message(self, text: str, *, session_id: str | None = None) -> MuseMessage:
+    def inject_proactive_message(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        choices: list[MuseChoiceGroup] | None = None,
+    ) -> MuseMessage:
         sid = self._require_session(session_id)
-        return self._add_message(sid, role="assistant", text=text).model_copy(deep=True)
+        return self._add_message(sid, role="assistant", text=text, choices=choices).model_copy(
+            deep=True
+        )
 
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
         return (await self.poll_session_events(None, after_seq, include_quoted=False)).messages

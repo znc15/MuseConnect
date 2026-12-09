@@ -117,6 +117,12 @@ class MuseSession(BaseModel):
     archived: bool = False
 
 
+class MuseChoiceGroup(BaseModel):
+    widget_id: str = ""
+    options: list[str] = Field(default_factory=list)
+    selected: str | None = None
+
+
 class MuseMessage(BaseModel):
     seq: int = 0
     message_id: str = ""
@@ -124,6 +130,7 @@ class MuseMessage(BaseModel):
     role: Literal["user", "assistant", "system"] = "assistant"
     text: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
+    choices: list[MuseChoiceGroup] = Field(default_factory=list)
     is_commentary: bool = False
     created_at: datetime = Field(default_factory=utc_now)
     raw: dict[str, Any] = Field(default_factory=dict)
@@ -134,6 +141,7 @@ class MuseReply(BaseModel):
     text: str = ""
     messages: list[MuseMessage] = Field(default_factory=list)
     attachments: list[Attachment] = Field(default_factory=list)
+    choices: list[MuseChoiceGroup] = Field(default_factory=list)
     commentaries: list[str] = Field(default_factory=list)
     last_seq: int = 0
     timed_out: bool = False
