@@ -4,6 +4,18 @@
 
 ---
 
+## [0.5.1] - 2026-12-09
+
+### 修复与增强（Fixed & Enhanced）
+- **清理 Muse 内联 Widget 占位符**：自动剥离 `message.assistant` 正文与流式进度中的 `[[hatch_widget:...]]` 及附件占位符，不再向 Web 控制台或 IM 暴露原始标签。
+- **全端支持 Muse 快捷选项组件（`kind: "option"`）**：
+  - 网关自动从 `payload.widgets` 解析 `MuseChoiceGroup`（`widget_id`、`options`、`selected`）并随 `MuseMessage` / `MuseReply` 传递。
+  - **beUI Web 对话台**：在回复下方渲染可点击的堆叠选项卡片，点击后自动勾选高亮并将选项内容发给 Muse。
+  - **Telegram**：普通回复与主动推送均自动转为每行一个原生 Inline Keyboard 按钮（使用短 Token 避开 64 字节 `callback_data` 限制），点击后清空按钮并标记 `✓ 已选择`。
+  - **QQ / 官方 QQ Bot / 飞书 / 钉钉 / Discord**：自动渲染清晰编号选项列表，支持直接回复选项文字或发送 `/pick <序号>` 快捷选择。
+
+---
+
 ## [0.5.0] - 2026-12-08
 
 **多平台 IM 全量扩展、运行期热更新设置中心与关于/检查更新版本**：MuseConnect 现已一站支持 6 大 IM 平台，并支持在 Web 控制台内免重启热启停渠道与一键检查 GitHub 新版本。
@@ -67,5 +79,6 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.5.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.5.1
 [0.5.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.5.0
 [0.4.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.4.0
