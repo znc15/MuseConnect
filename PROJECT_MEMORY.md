@@ -1,5 +1,12 @@
 # MuseConnect 项目接续
 
+## 2026-12-14 v0.9.2 工具调用可靠性
+
+- 承接 v0.9.1 与 #6 第一批改动（`a893e3a`），本轮补齐 `auto` 模式下的推卸式回复：模型声称「读不到你本机」或让用户自己在终端跑命令再把输出贴回时，引擎判定为 stalled 并追问一次；追问后仍无工具调用则返回 `502 tool_call_required`，不再把空壳文本当作成功回合。`compat/prompt.py` 的 auto 分支说明工具由客户端在用户本机执行并返回真实结果，计划判定词扩充，新增 `looks_like_dodge()`（拒绝本机访问 / 让用户执行 + 要求贴回两类模式）；`compat/engine.py` 合并 plan/dodge 判定，日志区分原因；`tests/test_compat_reliability.py` 增补 `_PLANS`/`_DODGES` 样本与两条端到端用例，单文件 39 项通过，本地 compat 两文件 109 项、全量 1,165 项通过。
+- 端到端实测（真实 Muse 账号、Claude Code 与 Codex CLI 真机）：26 条 API 契约（`/v1/chat/completions` 12、`/v1/messages` 7、`/v1/responses` 5 + `/v1/models` 4）、10 条边界与并发（含 409 `tool_loop_detected`、200KB 工具结果、3 路并发）全绿；Claude Code 8 个任务全部 `exit=0`，含 Bash→Read→Edit→Bash 修复测试的 5 轮任务；Codex CLI 0.177.3 经 `/v1/responses` 一次 `command_execution` 取得本机硬件信息。运行面 launchd 托管 8080，日志 ERROR 0、nudge 命中 2 次均落追问而非 502。
+- 发布：分支 `fix/issue-6-tool-reliability` 以快进方式合入 `main`（`7ec51d5`），打标签 `v0.9.2`，沿用源码发布。升级替换源码即可，无需迁移数据；`API_TOOL_NUDGE`（默认开启）与 `API_TOOL_REPEAT_LIMIT`（默认 3）无需改动。
+- [v0.9.2 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.9.2) / [与 v0.9.1 对比](https://github.com/znc15/MuseConnect/compare/v0.9.1...v0.9.2)。
+
 ## 2026-12-13 v0.9.1 默认网页登录
 
 - 用户要求在网页点登录，完成官网验证即自动识别，无需专用启动脚本或手动复制 Cookie。当前源码中「账号管理 → 登录 Muse」和续登直接开窗；添加账号可先填备注。确认绑定或更新后保存并请求额度，取消、超时和身份冲突保留原账号。手动导入仅作备选。

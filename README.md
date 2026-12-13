@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/Release-v0.9.1-17645b.svg?style=flat-square" alt="Release v0.9.1"></a>
+  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.9.2"><img src="https://img.shields.io/badge/Release-v0.9.2-17645b.svg?style=flat-square" alt="Release v0.9.2"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-17645b.svg?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-17645b.svg?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Docker-Compose-0f4c45.svg?style=flat-square" alt="Docker Compose">
@@ -21,7 +21,7 @@
 
 **MuseConnect** 是个人自托管的 [Muse](https://muse.ai/) 网关。你可以在浏览器里登录多个账号，分别管理工作和个人对话，再从 QQ、Telegram、飞书、钉钉、Discord、API 客户端或 IDE 继续聊天。
 
-**v0.9.1 默认开启网页登录。** 在「账号管理」点「登录 Muse」，完成官网验证后，控制台会自动显示账号和 ID。确认绑定后即可查看额度、开始对话，或[为聊天平台和 API Key 分配账号](#同时使用多个-muse-账号)。
+**v0.9.2 修正 API 工具调用链路。** 兼容层不再让模型把要执行的命令推回给你手动粘贴：需要动手时追问一次，追问后仍不调用工具则明确报错；同一工具、同一参数的重复调用会被熔断。网页登录沿用 v0.9.1 的默认体验，在「账号管理」点「登录 Muse」，完成官网验证后即可查看额度、开始对话，或[为聊天平台和 API Key 分配账号](#同时使用多个-muse-账号)。
 
 ## 界面一览
 
@@ -40,10 +40,10 @@
 
 ## 快速启动
 
-首次安装请[下载 v0.9.1 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.1.zip) 并解压，或用 Git 获取对应版本：
+首次安装请[下载 v0.9.2 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.2.zip) 并解压，或用 Git 获取对应版本：
 
 ```bash
-git clone --branch v0.9.1 https://github.com/znc15/MuseConnect.git
+git clone --branch v0.9.2 https://github.com/znc15/MuseConnect.git
 cd MuseConnect
 ```
 
@@ -155,9 +155,9 @@ uv run --locked muse-connect run --host 127.0.0.1
 ## 升级已有实例
 
 1. 等待正在执行的长任务结束，正常停止旧实例。**备份 `.env` 和完整的 `data/` 目录**。如果使用自定义数据目录，备份 `MUSE_CONNECT_DATA_DIR` 指向的位置，包含数据库、`muse-cli/`（含 `profiles.key`）和 `profiles/`。
-2. 下载并解压 [v0.9.1 源码](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.1.zip)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.9.1`。
+2. 下载并解压 [v0.9.2 源码](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.2.zip)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.9.2`。
 3. 本机按[快速启动](#快速启动)重新安装前端依赖、构建并启动服务。Docker 执行 `docker compose up -d --build`，原先使用独立登录桌面的实例也可用这条命令切换为页内登录。
-4. 打开[健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.9.1`。刷新控制台，核对服务账号、渠道分配和 YOLO 状态。点「添加账号」应默认选中「网页登录」。
+4. 打开[健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.9.2`。刷新控制台，核对服务账号、渠道分配和 YOLO 状态。点「添加账号」应默认选中「网页登录」。
 
 从 v0.8.0 升级后，原服务账号仍是默认服务账号，保留原有 YOLO 设置。附加账号可分别开启 YOLO。需要回退时，停止新实例，恢复旧版源码和升级前的整套备份。
 

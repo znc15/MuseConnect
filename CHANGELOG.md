@@ -7,12 +7,23 @@
 ## [未发布]
 
 ### 修复（Fixed）
+
+### 变更（Changed）
+
+## [0.9.2] - 2026-12-14
+
+### 修复（Fixed）
 - **2API 工具调用不再静默降级（修复 #6）**：`tool_choice` 为 `required` 或指定工具时，上游只回计划或开场白、不产生调用的回复不再当作成功回合返回。服务先追加一次「直接调用工具」的追问（`API_TOOL_NUDGE`，默认开启），追问后仍无调用则返回 `502 tool_call_required`，不再让客户端误以为本轮已经执行完。`auto` 下明确的文本答案照常返回；但若回复只是计划式短句（「我先看看…」「Checking for note.txt…」），追问一次后仍无调用同样返回 `502 tool_call_required`，不再让客户端把「将要执行」当成「已经执行」。
 - **重复工具调用熔断（修复 #6）**：工具结果里出现同一工具、同一参数的连续重复时，第 2 次起在结果文本末尾追加 `[熔断]` 提示，要求换参数或说明阻塞点；新请求进入时若历史中相同调用连续次数已达 `API_TOOL_REPEAT_LIMIT`（默认 3），本轮直接返回 `409 tool_loop_detected`，避免继续消耗整轮等待复现同一个失败命令。判定不再要求工具结果带 `is_error`，OpenAI 与 Responses 协议的错误输出同样计入。
+- **本机操作不再被推回用户（修复 #6）**：`auto` 下若回复声称「读不到你的本机环境」，或让用户自己在终端运行命令再把输出贴回，服务先追问一次；追问后仍未产生工具调用则返回 `502 tool_call_required`，不再把看起来完成、实际一条命令都没执行的回复交给客户端。
 
 ### 变更（Changed）
 - 参数修正提示的首句改为「上轮回复不符合客户端工具协议」，与新增的追问路径区分。
 - 单个请求向上游发送的次数上界明确为 `1 + API_TOOL_REPAIR_RETRIES + 1`（默认 3 次）。
+- 系统提示补充说明工具由客户端在用户本机执行并返回真实结果；计划式回复的判定范围扩充（`Fetching`、`Gathering`、`Reviewing`、「马上」「稍等」「正在读取…」等），引擎日志区分「只回计划」与「推卸执行」。
+
+### 升级说明
+源码替换即可，无需迁移数据。备份 `.env` 与 `data/` 后按[升级指南](https://github.com/znc15/MuseConnect/blob/v0.9.2/README.md#升级已有实例)切换；Docker 用户执行 `docker compose up -d --build`，健康检查应显示 `version` 为 `0.9.2`。新增的追问与熔断由 `API_TOOL_NUDGE`（默认开启）和 `API_TOOL_REPEAT_LIMIT`（默认 3）控制，不需要改配置。
 
 ## [0.9.1] - 2026-12-13
 
@@ -247,6 +258,7 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.9.2]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.2
 [0.9.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.1
 [0.9.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.0
 [0.5.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.5.1
