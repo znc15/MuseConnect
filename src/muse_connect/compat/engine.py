@@ -27,6 +27,7 @@ from muse_connect.compat.prompt import (
     ToolPolicy,
     Transcript,
     assistant_history,
+    looks_like_dodge,
     looks_like_plan,
     parse_reply,
 )
@@ -449,11 +450,26 @@ class CompatEngine:
                     return result
                 if repaired:
                     raise InvalidToolReply(["上轮未返回修正后的工具调用。"])
-                if nudges and (policy.requires_call or looks_like_plan(result.text)):
+                stalled = looks_like_plan(result.text) or looks_like_dodge(result.text)
+                if policy.names:
+                    _LOG.debug(
+                        "Muse 文本回复未带工具调用（timeout=%s, len=%d）：%r",
+                        reply.timed_out,
+                        len(result.text),
+                        result.text[:120],
+                    )
+                    if stalled:
+                        _LOG.info(
+                            "Muse 文本回复像预告或推卸，判定 stalled（timeout=%s, len=%d）",
+                            reply.timed_out,
+                            len(result.text),
+                        )
+                if nudges and (policy.requires_call or stalled):
                     nudges -= 1
                     _LOG.info(
-                        "Muse 未返回工具调用，追问一次（tool_choice=%s）",
+                        "Muse 未返回工具调用，追问一次（tool_choice=%s, %s）",
                         policy.request.tool_choice.mode,
+                        "推卸执行" if looks_like_dodge(result.text) else "只回计划",
                     )
                     reply = await self._reply(TOOL_NUDGE[:limit], sid)
                     nudged = True
@@ -472,6 +488,16 @@ class CompatEngine:
                         )
                         raise CompatError(
                             "Muse 只回复了计划而没有调用工具；请重试，或改用会催促模型的客户端。",
+                            502,
+                            "tool_call_required",
+                        )
+                    if looks_like_dodge(result.text):
+                        _LOG.warning(
+                            "Muse 追问后仍把任务推回用户、未调用工具（tool_choice=%s）",
+                            policy.request.tool_choice.mode,
+                        )
+                        raise CompatError(
+                            "Muse 把本机操作推回给用户而没有调用工具；请重试，或改用会催促模型的客户端。",
                             502,
                             "tool_call_required",
                         )

@@ -32,7 +32,8 @@ _RESULT_LIMIT = 12_000
 _NO_TOOLS = "本轮没有可用的客户端工具；请直接用文本回复。"
 _TOOL_END = "</muse_tool>"
 TOOL_NUDGE = (
-    "上一轮你只输出了说明文字，没有产生任何工具调用。本轮请不要复述计划或开场白："
+    "上一轮你只输出了说明文字，没有产生任何工具调用。本轮请不要复述计划或开场白，"
+    "也不要声称读不到用户的本机环境，或把命令交给用户手动执行再贴回结果："
     '如果完成任务需要调用工具，立即输出 <muse_tool name="NAME">JSON_OBJECT</muse_tool>；'
     "只有确实无需任何工具时才用文本回答。"
 )
@@ -44,10 +45,30 @@ _EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "ima
 _PLAN_ONLY = re.compile(
     r"(?:\bI(?:'ll| will| am going to)\b|\bI'm going to\b|\bLet me\b"
     r"|\b(?:Checking|Creating|Updating|Writing|Reading|Running|Searching"
-    r"|Looking|Loading|Applying|Verifying|Inspecting)\b"
-    r"|我先|我来|我这就|让我|接下来|现在开始|将要|即将)"
+    r"|Looking|Loading|Applying|Verifying|Inspecting|Fetching|Gathering|Reviewing)\b"
+    r"|我先|我来|我这就|让我|接下来|现在开始|将要|即将|马上|稍等|稍候"
+    r"|正在(?:读取|查看|检查|整理|汇总|分析|执行|运行|获取|收集|扫描|处理|加载|准备))"
 )
 _PLAN_LIMIT = 1200
+_DODGE_LIMIT = 4000
+_NO_LOCAL_ACCESS = re.compile(
+    r"(?:我(?:这边|这里)?[^。！？\n]{0,6}?"
+    r"(?:读不到|看不到|没法(?:直接)?(?:读|读取|访问|获取|查看)"
+    r"|无法(?:直接)?(?:读|读取|访问|获取|查看)|没有(?:办法|权限|能力)[^。！？\n]{0,4}?(?:读|读取|访问|获取|查看)))"
+    r"|(?:读不到|看不到|无法访问|没法访问)[^。！？\n]{0,8}?(?:你(?:的)?)?(?:本机|电脑|机器|设备|本地环境)"
+    r"|(?:只能|仅能)(?:看到|获取|拿到)[^。！？\n]{0,6}?(?:会话|对话|上下文|提示词)"
+    r"|\bI (?:can(?:no|')t|cannot|don't have|do not have)\b[^.\n]{0,50}?\b(?:access|read|see)\b"
+    r"[^.\n]{0,30}?\b(?:your|this machine|local machine|the local)\b"
+    r"|\b(?:I'm|I am) (?:unable|not able) to (?:access|read|see)\b"
+)
+_HAND_OFF = re.compile(
+    r"(?:请|你|麻烦|需要你)[^。！？\n]{0,10}?(?:在|用|打开|到)[^。！？\n]{0,10}?"
+    r"(?:本机|本地|终端|命令行|PowerShell|CMD|cmd|Windows|电脑上)[^。！？\n]{0,12}?(?:运行|执行|敲)"
+    r"|(?:把|将)[^。！？\n]{0,8}?(?:输出|结果|回显)[^。！？\n]{0,6}?(?:贴|发|粘|回)"
+    r"|\b(?:run|execute) (?:it|this|that|the command)\b[^.\n]{0,24}?(?:yourself|in your \w+)"
+    r"|\b(?:you'll|you will|you need to) (?:run|execute)\b"
+)
+_PASTE_BACK = re.compile(r"(?:贴|发|粘)(?:回来|给我|过来)|paste (?:it|the output|the result)s? back", re.I)
 _LOG = logging.getLogger(__name__)
 
 
@@ -57,6 +78,16 @@ def looks_like_plan(text: str) -> bool:
     if not body or len(body) > _PLAN_LIMIT or "```" in body:
         return False
     return _PLAN_ONLY.search(body) is not None
+
+
+def looks_like_dodge(text: str) -> bool:
+    """Whether a reply hands an actionable step back to the user instead of calling a tool."""
+    body = text.strip()
+    if not body or len(body) > _DODGE_LIMIT:
+        return False
+    if _NO_LOCAL_ACCESS.search(body):
+        return True
+    return _HAND_OFF.search(body) is not None and _PASTE_BACK.search(body) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +140,10 @@ class ToolPolicy:
                 "需要动手时必须直接调用工具，不要只回复计划、开场白或将要做什么；"
                 "工具尚未执行前，不要声称已经创建、修改或运行了任何东西。"
             )
+        lines.append(
+            "这些工具由客户端在用户本机执行并返回真实结果；需要读取环境或执行命令时直接调用工具，"
+            "不要声称读不到用户的本机，也不要把命令交给用户手动执行再把结果贴回来。"
+        )
         if not self.request.parallel_tool_calls:
             lines.append("本轮最多调用一个工具。")
         for tool in self.request.tools:

@@ -7,7 +7,12 @@ from typing import Any
 
 import pytest
 
-from muse_connect.compat.prompt import TOOL_NUDGE, _call_streaks, looks_like_plan
+from muse_connect.compat.prompt import (
+    TOOL_NUDGE,
+    _call_streaks,
+    looks_like_dodge,
+    looks_like_plan,
+)
 from muse_connect.compat.schema import CompatCall, CompatMessage, CompatToolResult
 from tests.test_compat_api import (
     _ANSWER,
@@ -40,6 +45,8 @@ _PLANS = (
     "Creating `calc.js` and running it with Node.",
     "我先找到 patch.txt 看它要改什么，再动手喵。",
     "好的喵，我来写好并运行验证。",
+    "正在读取你本机的硬件信息喵。",
+    "Gathering the build logs before editing.",
 )
 _ANSWERS = (
     _ANSWER,
@@ -58,6 +65,31 @@ def test_plan_shaped_replies_are_detected(text: str) -> None:
 @pytest.mark.parametrize("text", _ANSWERS)
 def test_answers_and_deliverables_are_not_plans(text: str) -> None:
     assert not looks_like_plan(text)
+
+
+_DODGES = (
+    "我这边直接读不到你本机的 CPU、内存、显卡和硬盘喵，目前只能看到会话环境是 "
+    "Windows 11 Pro 10.0.26300，目录在 C:\\Users\\littl。",
+    "我这边没法直接读你本机的东西喵。\n\n你在本机 PowerShell 里运行下面这条，把输出贴回来："
+    '\n\n```powershell\npowershell -NoProfile -Command "Get-CimInstance Win32_Processor"\n```',
+    "I can't access your local machine, so please run this in your terminal and paste the output back.",
+)
+_NOT_DODGES = (
+    _ANSWER,
+    "可以。这个仓库使用 MIT 许可证。",
+    "安装依赖：请在你的电脑运行 npm install，然后执行 npm test 验证。",
+    "```python\nprint(1)\n```",
+)
+
+
+@pytest.mark.parametrize("text", _DODGES)
+def test_handing_actionable_work_back_to_the_user_is_detected(text: str) -> None:
+    assert looks_like_dodge(text)
+
+
+@pytest.mark.parametrize("text", _NOT_DODGES)
+def test_answers_and_instructions_are_not_dodges(text: str) -> None:
+    assert not looks_like_dodge(text)
 
 
 def test_call_streaks_count_identical_calls_without_is_error() -> None:
@@ -135,6 +167,26 @@ def test_answer_without_tool_need_is_returned_without_extra_round_trip(
     assert one.is_success, one.text
     assert len(runtime.sent) == 1
     assert _ANSWER in one.text
+
+
+@pytest.mark.parametrize("path", [_CHAT, _MESSAGES, _RESPONSES])
+def test_dodge_reply_is_nudged_before_the_client_sees_it(runtime: Harness, path: str) -> None:
+    runtime.replies.extend((_DODGES[0], _CALL))
+    body = _body(path, tools=_tools(path), tool_choice="auto")
+    body["messages" if path != _RESPONSES else "input"] = [_message("看一下我电脑配置")]
+    one = runtime.client.post(path, json=body)
+    assert one.is_success, one.text
+    assert len(runtime.sent) == 2
+    assert runtime.sent[1][0] == TOOL_NUDGE
+    assert _DODGES[0] not in one.text and "weather" in one.text
+
+
+def test_dodge_twice_after_the_nudge_fails_loudly(runtime: Harness) -> None:
+    runtime.replies.extend((_DODGES[0], _DODGES[1]))
+    reply = runtime.client.post(_CHAT, json=_body(_CHAT, tools=_TOOLS, tool_choice="auto"))
+    assert reply.status_code == 502, reply.text
+    assert reply.json()["error"]["code"] == "tool_call_required"
+    assert len(runtime.sent) == 2
 
 
 @pytest.mark.parametrize("path", [_CHAT, _MESSAGES, _RESPONSES])
