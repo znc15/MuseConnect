@@ -71,6 +71,10 @@ export const apiSettingsFields = {
     { key: "tool_validation", label: "校验工具参数", kind: "switch", hint: "按工具定义检查模型返回的参数。" },
     { key: "tool_repair_retries", label: "校验失败修复重试次数", kind: "number", min: 0, max: 3, integer: true,
       hint: "参数校验失败时，让模型重新生成；0 表示跳过修复。" },
+    { key: "tool_repeat_limit", label: "重复调用上限", kind: "number", min: 0, max: 20, integer: true,
+      hint: "同一工具在本轮内的最大调用次数；0 表示不限。" },
+    { key: "tool_nudge", label: "工具调用提醒", kind: "switch",
+      hint: "模型只描述操作而未调用工具时，追加一次提醒。" },
   ],
   sessions: [
     { key: "conversations_enabled", label: "启用 conversation_id", kind: "switch", hint: "让客户端通过会话 ID 继续同一场 Muse 对话。" },
@@ -220,7 +224,22 @@ export const settingsFields = {
     { key: "compact_threshold_chars", label: "上下文压缩阈值（字符）", kind: "number", min: 20000, max: 2000000, integer: true },
     { key: "warm_pool_size", label: "预热会话数", kind: "number", min: 0, max: 10, integer: true },
   ],
-  update: [{ key: "repo", label: "GitHub 更新仓库", kind: "text", placeholder: "znc15/MuseConnect", hint: "填写 owner/repo，例如 znc15/MuseConnect。" }],
+  update: [
+    { key: "repo", label: "GitHub 更新仓库", kind: "text", placeholder: "znc15/MuseConnect",
+      hint: "填写 owner/repo，例如 znc15/MuseConnect。" },
+    { key: "channel", label: "更新通道", kind: "select", options: [["stable", "稳定版"], ["prerelease", "预览版"]] },
+    { key: "github_token", label: "GitHub Token", kind: "secret",
+      hint: "可选；提高 GitHub API 限额，私有仓库需要读写权限。" },
+    { key: "check_interval_hours", label: "检查间隔（小时）", kind: "number", min: 0, max: 168, integer: true,
+      hint: "0 表示仅手动检查。" },
+    { key: "webhook_mode", label: "在线更新方式", kind: "select",
+      options: [["watchtower", "Watchtower API"], ["custom_post", "自定义 Webhook"]] },
+    { key: "webhook_url", label: "更新 Webhook 地址", kind: "text", wide: true,
+      placeholder: "http://watchtower:8080/v1/update" },
+    { key: "webhook_secret", label: "Webhook 密钥", kind: "secret", wide: true },
+    { key: "backup_keep", label: "备份保留份数", kind: "number", min: 1, max: 30, integer: true,
+      hint: "在线更新前创建的数据备份最多保留此数量。" },
+  ],
   api: [
     apiSettingsFields.enabled, apiSettingsFields.keys, ...apiSettingsFields.basics,
     ...apiSettingsFields.files, ...apiSettingsFields.tools, ...apiSettingsFields.sessions,
@@ -238,9 +257,26 @@ export function settingsSectionLabel(section: string) {
   return Object.hasOwn(sectionLabels, section) ? sectionLabels[section as keyof typeof sectionLabels] : section;
 }
 
+const sectionDefaults: Partial<Record<SettingsSection, SettingValues>> = {
+  update: {
+    repo: "", channel: "stable", github_token: "", check_interval_hours: 6,
+    webhook_mode: "watchtower", webhook_url: "", webhook_secret: "", backup_keep: 5,
+  },
+  api: { tool_repeat_limit: 3, tool_nudge: true },
+};
+
+function withDefaults(values: Record<string, unknown>, defaults?: SettingValues): SettingValues {
+  const merged: SettingValues = { ...defaults };
+  for (const [key, value] of Object.entries(values)) {
+    if (value !== undefined && value !== null) merged[key] = value as SettingValues[string];
+  }
+  return merged;
+}
+
 export function readSection(view: SettingsView, section: SettingsSection): SettingValues {
   if (section === "voice" && view.voice.tts_provider === undefined) return { ...view.voice, tts_provider: "edge" };
-  return isImChannel(section) ? view.channels[section] : view[section];
+  const saved = isImChannel(section) ? view.channels[section] : view[section];
+  return withDefaults(saved, sectionDefaults[section]);
 }
 
 export function isSettingFieldVisible({ when }: SettingField, saved: SettingValues, edits?: Record<string, SettingValue>) {

@@ -1,10 +1,11 @@
 import type {
-  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, ChatSendResponse, CompatCleanupResponse, CompatStatus,
-  AccountRouting, GatewayStatus, Health, InfoOverview, LoginOptions, LoginProgress, MuseAccount, MuseActivityInfo, RoutingChange,
-  MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
-  MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
-  PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
-  SettingsView, Status, TelegramSyncCommandsResponse, TTSTestResponse, UpdateCheckResult,
+  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, BackupInfo, ChatSendResponse, CompatCleanupResponse, CompatStatus,
+  AccountRouting, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
+  Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, MemberAccentColor,
+  MuseAccount, MuseActivityInfo, RoutingChange, MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
+  MuseSearchHit, MuseSession, MuseTaskInfo, OrchestrationMode, OutputSyncMode, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
+  PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, ReplyStrategy, SessionId, SettingsUpdateResponse,
+  SettingsView, Status, TelegramSyncCommandsResponse, TTSTestResponse, UpdateChannel, UpdateCheckResult, UpdateJobStatus,
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
@@ -45,13 +46,69 @@ async function request<T>(url: string, token: string, options: RequestInit = {})
       typeof detail === "string" && detail ? detail : `请求失败（HTTP ${response.status}）。`,
     );
   }
-  if (payload === undefined) throw new ApiError(response.status, "服务返回了无效的响应。");
+  if (payload === undefined) {
+    if (response.status === 204) return undefined as T;
+    throw new ApiError(response.status, "服务返回了无效的响应。");
+  }
   return payload as T;
 }
 
-function json(method: "POST" | "PUT", body: object, signal?: AbortSignal): RequestInit {
+function json(method: "POST" | "PUT" | "PATCH", body: object, signal?: AbortSignal): RequestInit {
   return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal };
 }
+
+type UpdateJobEnvelope = UpdateJobStatus | {
+  ok?: boolean;
+  job?: UpdateJobStatus;
+  status?: UpdateJobStatus;
+};
+
+function readUpdateJob(result: UpdateJobEnvelope) {
+  if ("state" in result) return result;
+  return result.job ?? result.status;
+}
+
+export type GroupCreateRequest = {
+  name: string;
+  description?: string;
+  orchestration_mode?: OrchestrationMode;
+  reply_strategy?: ReplyStrategy;
+};
+
+export type GroupUpdateRequest = {
+  name?: string;
+  description?: string;
+  orchestration_mode?: OrchestrationMode;
+  reply_strategy?: ReplyStrategy;
+  max_auto_rounds?: number;
+  moderator_member_id?: string | null;
+  archived?: boolean;
+};
+
+export type GroupMemberRequest = {
+  account_id?: string;
+  display_name?: string;
+  role_prompt?: string;
+  accent_color?: MemberAccentColor;
+  auto_reply?: boolean;
+  enabled?: boolean;
+  sort_order?: number;
+};
+
+export type GroupOutputRequest = {
+  channel: ImChannel;
+  scope: "group" | "private";
+  chat_id: string;
+  thread_id?: string | null;
+  label?: string;
+  enabled?: boolean;
+  sync_mode?: OutputSyncMode;
+  include_user_messages?: boolean;
+  include_attachments?: boolean;
+  inbound_enabled?: boolean;
+  inbound_trigger?: InboundTriggerMode;
+  inbound_prefix?: string;
+};
 
 export const health = (signal?: AbortSignal) => request<Health>("/healthz", "", { signal });
 export const verify = (token: string, signal?: AbortSignal) =>
@@ -71,6 +128,8 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
   const get = <T>(path: string, signal?: AbortSignal) => scoped<T>(path, { signal });
   const post = <T>(path: string, body: object) => scoped<T>(path, json("POST", body));
   const put = <T>(path: string, body: object) => scoped<T>(path, json("PUT", body));
+  const patch = <T>(path: string, body: object) => scoped<T>(path, json("PATCH", body));
+  const remove = <T>(path: string) => scoped<T>(path, { method: "DELETE" });
   function browserLogin<T>(action: string, ticket: string, body: object = {}) {
     return scoped<T>(`/api/browser-login/${action}`, {
       ...json("POST", body), keepalive: action === "cancel",
@@ -117,8 +176,106 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     resetSettings: (section?: string) => post<SettingsUpdateResponse>("/api/settings/reset", section === undefined ? {} : { section }),
     testTts: (body?: { text?: string; voice?: Record<string, unknown> }) => post<TTSTestResponse>("/api/settings/tts/test", body ?? {}),
     getAbout: (signal?: AbortSignal) => get<AboutInfo>("/api/system/about", signal),
-    checkUpdate: (force = false, signal?: AbortSignal) => get<UpdateCheckResult>(
-      `/api/system/update-check?force=${force ? "true" : "false"}`, signal),
+    checkUpdate: (force = false, signal?: AbortSignal, channel?: UpdateChannel) => {
+      const query = new URLSearchParams({ force: force ? "true" : "false" });
+      if (channel) query.set("channel", channel);
+      return get<UpdateCheckResult>(`/api/system/update-check?${query}`, signal);
+    },
+    getUpdateStatus: async (signal?: AbortSignal) => {
+      const result = await get<UpdateJobEnvelope>("/api/system/update/status", signal);
+      return readUpdateJob(result);
+    },
+    applyUpdate: async (body?: { target_version?: string; create_backup?: boolean }) => {
+      const result = await post<UpdateJobEnvelope>("/api/system/update/apply", body ?? {});
+      return readUpdateJob(result);
+    },
+    updateEventsUrl: () => streamUrl(new URL("/api/system/update/events", location.origin)),
+    listBackups: async (signal?: AbortSignal) => {
+      const result = await get<BackupInfo[] | { backups: BackupInfo[] }>("/api/system/backups", signal);
+      return Array.isArray(result) ? result : result.backups;
+    },
+    createBackup: async (note?: string) => {
+      const result = await post<BackupInfo | { backup: BackupInfo }>("/api/system/backups", { note: note ?? "" });
+      return "backup_id" in result ? result : result.backup;
+    },
+    downloadBackup: async (backupId: string, filename: string) => {
+      const response = await fetch(`/api/system/backups/${encodeURIComponent(backupId)}/download`, {
+        cache: "no-store",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!response.ok) throw new ApiError(response.status, `下载失败（HTTP ${response.status}）。`);
+      const blobUrl = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = filename;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    },
+    deleteBackup: (backupId: string) => remove<{ ok: boolean }>(`/api/system/backups/${encodeURIComponent(backupId)}`),
+    groups: async (includeArchived = false, signal?: AbortSignal) => {
+      const result = await get<GroupChat[] | { groups: GroupChat[] }>(
+        `/api/groups?include_archived=${includeArchived ? "true" : "false"}`, signal);
+      return Array.isArray(result) ? result : result.groups;
+    },
+    createGroup: async (body: GroupCreateRequest) => {
+      const result = await post<GroupChat | { group: GroupChat }>("/api/groups", body);
+      return "group_id" in result ? result : result.group;
+    },
+    getGroup: (groupId: string, signal?: AbortSignal) =>
+      get<GroupChat>(`/api/groups/${encodeURIComponent(groupId)}`, signal),
+    updateGroup: (groupId: string, body: GroupUpdateRequest) =>
+      patch<GroupChat>(`/api/groups/${encodeURIComponent(groupId)}`, body),
+    deleteGroup: (groupId: string) => remove<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}`),
+    addGroupMember: (groupId: string, body: GroupMemberRequest) =>
+      post<GroupMember>(`/api/groups/${encodeURIComponent(groupId)}/members`, body),
+    updateGroupMember: (groupId: string, memberId: string, body: GroupMemberRequest) =>
+      patch<GroupMember>(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, body),
+    removeGroupMember: (groupId: string, memberId: string) =>
+      remove<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`),
+    groupMessages: (groupId: string, signal?: AbortSignal, { beforeId, limit = 40 }: {
+      beforeId?: number; limit?: number;
+    } = {}) => {
+      const query = new URLSearchParams({ limit: String(limit) });
+      if (beforeId !== undefined) query.set("before_id", String(beforeId));
+      return get<{ messages: GroupMessage[]; has_more: boolean }>(
+        `/api/groups/${encodeURIComponent(groupId)}/messages?${query}`, signal);
+    },
+    sendGroupMessage: (groupId: string, text: string, mentionedMemberIds: string[], files: File[]) => {
+      if (!files.length) {
+        return post<GroupChat | { ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+          text, mentioned_member_ids: mentionedMemberIds,
+        });
+      }
+      const body = new FormData();
+      body.set("text", text);
+      body.set("mentioned_member_ids", JSON.stringify(mentionedMemberIds));
+      for (const file of files) body.append("files", file);
+      return scoped<GroupChat | { ok: boolean }>(
+        `/api/groups/${encodeURIComponent(groupId)}/messages`, { method: "POST", body });
+    },
+    stopGroupRound: (groupId: string) =>
+      post<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/stop`, {}),
+    groupOutputCandidates: async (groupId: string, signal?: AbortSignal) => {
+      const result = await get<GroupOutputCandidate[] | { candidates: GroupOutputCandidate[] }>(
+        `/api/groups/${encodeURIComponent(groupId)}/outputs/candidates`, signal);
+      return Array.isArray(result) ? result : result.candidates;
+    },
+    addGroupOutput: (groupId: string, body: GroupOutputRequest) =>
+      post<GroupOutputBinding>(`/api/groups/${encodeURIComponent(groupId)}/outputs`, body),
+    updateGroupOutput: (groupId: string, bindingId: string, body: Partial<GroupOutputRequest>) =>
+      patch<GroupOutputBinding>(
+        `/api/groups/${encodeURIComponent(groupId)}/outputs/${encodeURIComponent(bindingId)}`, body),
+    removeGroupOutput: (groupId: string, bindingId: string) =>
+      remove<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/outputs/${encodeURIComponent(bindingId)}`),
+    testGroupOutput: (groupId: string, bindingId: string) =>
+      post<{ ok: boolean; error?: string | null }>(
+        `/api/groups/${encodeURIComponent(groupId)}/outputs/${encodeURIComponent(bindingId)}/test`, {}),
+    deliverGroupMessage: (groupId: string, messageId: number, bindingIds?: string[]) =>
+      post<{ deliveries?: GroupDeliveryRecord[] }>(
+        `/api/groups/${encodeURIComponent(groupId)}/messages/${messageId}/deliver`,
+        bindingIds?.length ? { binding_ids: bindingIds } : {}),
+    groupEventsUrl: (groupId: string) =>
+      streamUrl(new URL(`/api/groups/${encodeURIComponent(groupId)}/events`, location.origin)),
     getAcpStatus: (signal?: AbortSignal) => get<AcpStatusResponse>("/api/acp/status", signal),
     deleteAcpSession: (sessionId: string) => request<{ ok: boolean; session_id: string }>(
       `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),

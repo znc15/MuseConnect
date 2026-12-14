@@ -1,91 +1,59 @@
-import { ArrowRight, CircleAlert, CircleCheck, Code2, Copy, ExternalLink, Github, History, LoaderCircle, RefreshCw, Server, Terminal } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArchiveRestore, ArrowRight, CircleAlert, CircleCheck, Code2, Copy, DatabaseBackup, Download,
+  ExternalLink, Github, History, LoaderCircle, Plus, RefreshCw, Rocket, Server, Settings, ShieldCheck,
+  Terminal, Trash2,
+} from "lucide-react";
+import { AlertDialog } from "radix-ui";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { copyText } from "@/components/console/copy";
 import { Badge, Busy, Mark, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import { Button, ButtonLink } from "@/components/motion/button/base";
 import { useResource, type Resource } from "@/hooks/use-resource";
-import { errorText, type ConsoleApi } from "@/lib/api";
+import { errorText, health, type ConsoleApi } from "@/lib/api";
 import { channelLabel } from "@/lib/channels";
-import type { AboutInfo, ImChannel, UpdateCheckResult } from "@/lib/contracts";
-import { stampLabel, versionLabel } from "@/lib/presentation";
+import type {
+  AboutInfo, BackupInfo, DeployMode, ImChannel, UpdateChannel, UpdateCheckResult, UpdateJobStatus,
+} from "@/lib/contracts";
+import { fileSize, stampLabel, versionLabel } from "@/lib/presentation";
+import "@/styles/group-chat.css";
 
-const dockerUpgrade = "git pull origin main && docker compose up -d --build";
 type UpdateState = Pick<Resource<UpdateCheckResult>, "data" | "loading" | "error">;
 
-function AboutHero({ about, checking, onCheck }: { about: AboutInfo; checking: boolean; onCheck: () => void }) {
-  const CheckIcon = checking ? LoaderCircle : RefreshCw;
-  return <section className="about-hero" aria-labelledby="about-product-title">
-    <div className="about-hero-identity">
-      <Mark className="about-mark" />
-      <div>
-        <div className="about-product">
-          <h2 id="about-product-title">{about.name}</h2><span className="about-version technical">{versionLabel(about.version)}</span>
-        </div>
-        <p>{about.description}</p>
-      </div>
-    </div>
-    <div className="about-hero-actions">
-      <Button size="sm" className="action-button about-check" disabled={checking} aria-busy={checking} onClick={onCheck}>
-        <CheckIcon size={15} className={checking ? "motion-safe:animate-spin" : ""} aria-hidden="true" />检查更新
-      </Button>
-      <ButtonLink href={about.repo_url} target="_blank" rel="noreferrer" variant="outline" size="sm" className="action-button about-external">
-        <Github size={15} aria-hidden="true" />GitHub 仓库
-      </ButtonLink>
-      <ButtonLink href={about.releases_url} target="_blank" rel="noreferrer" variant="outline" size="sm" className="action-button about-external">
-        <History size={15} aria-hidden="true" />Releases 历史
-      </ButtonLink>
-    </div>
-  </section>;
+const deployLabels: Record<DeployMode, string> = {
+  docker: "Docker Compose", git_source: "Git 源码", pip: "Python 包",
+};
+const deployCommands: Record<DeployMode, string> = {
+  docker: "docker compose pull && docker compose up -d",
+  git_source: "git pull origin main && docker compose up -d --build",
+  pip: "pip install -U muse-connect",
+};
+const updateSteps: ReadonlyArray<{ state: UpdateJobStatus["state"]; label: string }> = [
+  { state: "preflight", label: "预检环境" },
+  { state: "backing_up", label: "自动备份" },
+  { state: "triggering", label: "触发更新" },
+  { state: "waiting_restart", label: "等待服务重启" },
+];
+const stateOrder: ReadonlyArray<UpdateJobStatus["state"]> = [
+  "idle", "preflight", "backing_up", "triggering", "waiting_restart", "completed",
+];
+
+function jobFromPayload(value: unknown): UpdateJobStatus | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if ("state" in value) return value as UpdateJobStatus;
+  const envelope = value as { job?: UpdateJobStatus; status?: UpdateJobStatus };
+  return envelope.job ?? envelope.status;
 }
 
-function Release({ result, notify }: { result: UpdateCheckResult; notify: Notify }) {
-  return <section className="panel about-release" aria-labelledby="about-release-title">
-    <header className="about-release-header">
-      <div>
-        <div className="about-release-versions">
-          <Badge tone="success">有新版本</Badge>
-          <span className="technical">{versionLabel(result.current_version)}</span>
-          <ArrowRight size={15} aria-label="升级至" />
-          <strong className="technical">{result.latest_version ? versionLabel(result.latest_version) : "—"}</strong>
-        </div>
-        <h2 id="about-release-title">{result.release_name || "新版本已发布"}</h2>
-        {result.published_at && <p className="about-release-date">发布于 <time dateTime={result.published_at}>{stampLabel(result.published_at)}</time></p>}
-      </div>
-      {result.release_url && <ButtonLink href={result.release_url} target="_blank" rel="noreferrer" variant="outline"
-        size="sm" className="action-button"><ExternalLink size={15} aria-hidden="true" />查看 Release</ButtonLink>}
-    </header>
-    {result.release_notes && <div className="markdown about-release-notes" aria-label="更新说明">
-      <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]} components={{
-        a: ({ node: _, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
-        table: ({ node: _, ...props }) => <div className="markdown-table" tabIndex={0}><table {...props} /></div>,
-      }}>{result.release_notes}</Markdown>
-    </div>}
-    <div className="about-docker">
-      <div><h3><Terminal size={15} aria-hidden="true" />Docker 升级</h3><code>{dockerUpgrade}</code></div>
-      <Button variant="outline" size="sm" className="action-button" aria-label="复制 Docker 升级命令"
-        onClick={() => void copyText(dockerUpgrade, "已复制 Docker 升级命令", notify)}><Copy size={14} aria-hidden="true" />复制命令</Button>
-    </div>
-  </section>;
-}
-
-function UpdateStatus({ update, notify, onCheck }: { update: UpdateState; notify: Notify; onCheck: () => void }) {
-  const result = update.data;
-  const error = update.error ? errorText(update.error, "检查更新失败，请重试。") : result?.error;
-  if (error) return <section className="about-update-warning" role="alert" aria-labelledby="about-update-error-title">
-    <CircleAlert size={19} aria-hidden="true" />
-    <div><h2 id="about-update-error-title">检查更新失败</h2><p>{error}</p></div>
-    <Button variant="ghost" size="sm" className="action-button" disabled={update.loading} onClick={onCheck}>
-      <RefreshCw size={15} className={update.loading ? "motion-safe:animate-spin" : ""} aria-hidden="true" />重试
-    </Button>
-  </section>;
-  if (!result) return update.loading ? <div className="panel about-update-loading"><Busy>正在检查更新</Busy></div> : null;
-  if (result.has_update) return <Release result={result} notify={notify} />;
-  return <section className="panel about-current" aria-label="版本状态" role="status">
-    <span className="icon-tile"><CircleCheck size={20} aria-hidden="true" /></span>
-    <Badge tone="success">已是最新版本</Badge>
-    <p>上次检查 <time dateTime={result.checked_at}>{stampLabel(result.checked_at)}</time></p>
-  </section>;
+function stepTone(job: UpdateJobStatus | undefined, state: UpdateJobStatus["state"]) {
+  if (!job) return "pending";
+  if (job.state === "completed") return "done";
+  if (job.state === "failed") return "pending";
+  const current = stateOrder.indexOf(job.state);
+  const index = stateOrder.indexOf(state);
+  if (current < 0 || index < 0) return "pending";
+  return index < current ? "done" : index === current ? "active" : "pending";
 }
 
 function uptimeLabel(seconds: number) {
@@ -100,6 +68,420 @@ function ChannelBadges({ channels, online }: { channels: ImChannel[]; online?: b
   return channels.length ? <div className="about-channel-badges">
     {channels.map((channel) => <Badge tone={online ? "success" : "neutral"} key={channel}>{channelLabel(channel)}</Badge>)}
   </div> : <span className="data-subtle">无</span>;
+}
+
+function AboutHero({ about, channel, onChannel, checking, configured, onCheck }: {
+  about: AboutInfo; channel: UpdateChannel; onChannel: (channel: UpdateChannel) => void;
+  checking: boolean; configured: boolean; onCheck: () => void;
+}) {
+  const CheckIcon = checking ? LoaderCircle : RefreshCw;
+  const deploy = about.deploy_mode ?? "docker";
+  return <section className="about-hero" aria-labelledby="about-product-title">
+    <div className="about-hero-identity">
+      <Mark className="about-mark" />
+      <div>
+        <div className="about-product">
+          <h2 id="about-product-title">{about.name}</h2><span className="about-version technical">{versionLabel(about.version)}</span>
+        </div>
+        <p>{about.description}</p>
+        <div className="about-hero-meta">
+          <span className="about-deploy" data-ready="true">部署方式 {deployLabels[deploy]}</span>
+          <span className="about-webhook-state" data-ready={configured}>
+            <ShieldCheck size={12} aria-hidden="true" />{configured ? "在线更新已就绪" : "在线更新未配置"}
+          </span>
+          <label className="about-channel-control">
+            更新通道
+            <select className="gc-select" value={channel} onChange={(event) => onChannel(event.target.value as UpdateChannel)}>
+              <option value="stable">稳定版</option>
+              <option value="prerelease">预览版</option>
+            </select>
+          </label>
+        </div>
+      </div>
+    </div>
+    <div className="about-hero-actions">
+      <Button size="sm" className="action-button about-check" disabled={checking} aria-busy={checking} onClick={onCheck}>
+        <CheckIcon size={15} className={checking ? "gc-spin" : ""} aria-hidden="true" />检查更新
+      </Button>
+      <ButtonLink href={about.repo_url} target="_blank" rel="noreferrer" variant="outline" size="sm" className="action-button about-external">
+        <Github size={15} aria-hidden="true" />GitHub 仓库
+      </ButtonLink>
+      <ButtonLink href={about.releases_url} target="_blank" rel="noreferrer" variant="outline" size="sm" className="action-button about-external">
+        <History size={15} aria-hidden="true" />Releases 历史
+      </ButtonLink>
+    </div>
+  </section>;
+}
+
+function JobProgress({ job }: { job: UpdateJobStatus }) {
+  return <div className="about-progress" aria-label="更新进度">
+    {updateSteps.map((step) => <div className="about-step" key={step.state}
+      data-state={step.state === job.state ? "active" : stepTone(job, step.state)}>
+      <span className="about-step-dot" aria-hidden="true">
+        {stepTone(job, step.state) === "done" ? <CircleCheck size={10} /> : null}
+      </span>
+      <span>{step.label}</span>
+    </div>)}
+    {job.message && <p className="about-job-message"><Terminal size={13} aria-hidden="true" />{job.message}</p>}
+    {job.error && <p className="about-job-message" data-error="true"><CircleAlert size={13} aria-hidden="true" />{job.error}</p>}
+  </div>;
+}
+
+function UpdateCenter({ api, about, result, error, checking, channel, notify, onCheck, go, backups }: {
+  api: ConsoleApi; about?: AboutInfo; result?: UpdateCheckResult; error?: string; checking: boolean;
+  channel: UpdateChannel; notify: Notify; onCheck: () => void; go?: (page: "settings") => void;
+  backups: Resource<BackupInfo[]>;
+}) {
+  const [job, setJob] = useState<UpdateJobStatus>();
+  const [applying, setApplying] = useState(false);
+  const [autoBackup, setAutoBackup] = useState(true);
+  const [serviceMessage, setServiceMessage] = useState("");
+  const handled = useRef("");
+  const initial = useResource(api.getUpdateStatus);
+  const deploy = result?.deploy_mode ?? about?.deploy_mode ?? "docker";
+  const configured = result?.webhook_configured ?? about?.webhook_configured ?? false;
+  const command = result?.upgrade_command || deployCommands[deploy];
+  const target = job?.target_version ?? result?.latest_version ?? null;
+
+  useEffect(() => {
+    if (initial.data) setJob(initial.data);
+  }, [initial.data]);
+
+  useEffect(() => {
+    if (!applying) return;
+    let source: EventSource | undefined;
+    let timer: number | undefined;
+    let disposed = false;
+    let delay = 2000;
+    const accept = (raw: string) => {
+      let value: unknown;
+      try {
+        value = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      const next = jobFromPayload(value);
+      if (next?.state) setJob(next);
+    };
+    const connect = () => {
+      if (disposed) return;
+      source = new EventSource(api.updateEventsUrl());
+      const listener = (message: MessageEvent) => {
+        if (typeof message.data === "string") accept(message.data);
+      };
+      source.onmessage = listener;
+      source.addEventListener("update", listener as EventListener);
+      source.addEventListener("update_status", listener as EventListener);
+      source.addEventListener("job", listener as EventListener);
+      source.onopen = () => { delay = 2000; };
+      source.onerror = () => {
+        if (source?.readyState === EventSource.CLOSED) {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(connect, delay);
+          delay = Math.min(delay * 2, 30_000);
+        }
+      };
+    };
+    connect();
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      source?.close();
+    };
+  }, [api, applying]);
+
+  useEffect(() => {
+    if (!applying) return;
+    let cancelled = false;
+    const read = () => {
+      void api.getUpdateStatus().then((next) => { if (!cancelled) setJob(next); }, () => undefined);
+    };
+    read();
+    const timer = window.setInterval(read, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [api, applying]);
+
+  useEffect(() => {
+    if (!applying || !job) return;
+    if (job.state === "completed" && handled.current !== "completed") {
+      handled.current = "completed";
+      setApplying(false);
+      notify({ title: "在线更新完成", description: job.target_version ? versionLabel(job.target_version) : undefined, status: "success" });
+      void backups.refresh();
+    }
+    if (job.state === "failed" && handled.current !== `failed:${job.error ?? job.message}`) {
+      handled.current = `failed:${job.error ?? job.message}`;
+      setApplying(false);
+      notify({ title: "在线更新失败", description: job.error ?? job.message, status: "error" });
+    }
+  }, [job, notify, backups.refresh]);
+
+  useEffect(() => {
+    if (job?.state !== "waiting_restart") return;
+    let cancelled = false;
+    let attempts = 0;
+    let timer: number | undefined;
+    const tick = async () => {
+      attempts += 1;
+      try {
+        const info = await health();
+        if (cancelled) return;
+        const same = !target || info.version.replace(/^v/i, "") === target.replace(/^v/i, "");
+        setServiceMessage(same
+          ? "更新完成，正在重新加载控制台。"
+          : `服务已恢复，当前版本 ${versionLabel(info.version)}，正在重新加载。`);
+        notify({
+          title: same ? "更新完成" : "服务已恢复",
+          description: `当前版本 ${versionLabel(info.version)}`,
+          status: "success",
+        });
+        window.setTimeout(() => { if (!cancelled) location.reload(); }, 1400);
+        return;
+      } catch {
+        // The service is still restarting.
+      }
+      if (attempts >= 90) {
+        setServiceMessage("等待服务重启超时，请稍后手动刷新。");
+        return;
+      }
+      timer = window.setTimeout(tick, 2000);
+    };
+    timer = window.setTimeout(tick, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [job?.state, target, notify]);
+
+  async function apply() {
+    if (applying || job && !["idle", "completed", "failed"].includes(job.state)) return;
+    setApplying(true);
+    setServiceMessage("");
+    handled.current = "";
+    try {
+      const next = await api.applyUpdate({
+        target_version: result?.latest_version ?? undefined,
+        create_backup: autoBackup,
+      });
+      setJob(next);
+      notify({ title: "在线更新已启动", description: autoBackup ? "先备份数据，再触发更新。" : "正在触发更新。", status: "info" });
+    } catch (failure) {
+      setApplying(false);
+      notify({ title: errorText(failure, "启动在线更新失败。"), status: "error" });
+    }
+  }
+
+  if (error) return <section className="about-update-warning" role="alert" aria-labelledby="about-update-error-title">
+    <CircleAlert size={19} aria-hidden="true" />
+    <div><h2 id="about-update-error-title">检查更新失败</h2><p>{error}</p></div>
+    <Button variant="ghost" size="sm" className="action-button" disabled={checking} onClick={onCheck}>
+      <RefreshCw size={15} className={checking ? "gc-spin" : ""} aria-hidden="true" />重试
+    </Button>
+  </section>;
+
+  if (!result) return checking ? <div className="panel about-update-loading"><Busy>正在检查更新</Busy></div>
+    : <section className="panel about-current-card" role="status">
+      <span className="icon-tile"><History size={18} aria-hidden="true" /></span>
+      <Badge tone="neutral">尚未检查</Badge>
+      <p>检查此通道的最新版本。</p>
+      <Button size="sm" variant="outline" className="action-button" onClick={onCheck}>检查更新</Button>
+    </section>;
+
+  const jobRunning = applying || !!job && !["idle", "completed", "failed"].includes(job.state);
+  if (!result.has_update && !jobRunning) {
+    return <section className="panel about-current-card" role="status">
+      <span className="icon-tile"><CircleCheck size={19} aria-hidden="true" /></span>
+      <Badge tone="success">已是最新版本</Badge>
+      <span className="data-subtle">{channel === "stable" ? "稳定版" : "预览版"}</span>
+      <p>上次检查 <time dateTime={result.checked_at}>{stampLabel(result.checked_at)}</time></p>
+    </section>;
+  }
+
+  return <div className="about-update-stack">
+    <section className="panel about-upgrade-card" aria-labelledby="about-upgrade-title">
+      <header className="about-upgrade-head">
+        <div>
+          <div className="about-upgrade-versions">
+            {result.has_update ? <Badge tone="success">有新版本</Badge> : <Badge tone="neutral">{channel === "stable" ? "稳定版" : "预览版"}</Badge>}
+            <span className="technical">{versionLabel(result.current_version)}</span>
+            {result.latest_version && <>
+              <ArrowRight size={14} aria-label="升级至" />
+              <strong className="technical">{versionLabel(result.latest_version)}</strong>
+            </>}
+          </div>
+          <h2 id="about-upgrade-title">{result.release_name || (result.has_update ? "新版本已发布" : "版本状态")}</h2>
+          {result.published_at && <p className="about-upgrade-date">发布于 <time dateTime={result.published_at}>{stampLabel(result.published_at)}</time></p>}
+        </div>
+        {result.release_url && <ButtonLink href={result.release_url} target="_blank" rel="noreferrer" variant="outline"
+          size="sm" className="action-button"><ExternalLink size={14} aria-hidden="true" />查看 Release</ButtonLink>}
+      </header>
+      {result.release_notes && <div className="about-upgrade-section">
+        <h3><History size={14} aria-hidden="true" />更新说明</h3>
+        <div className="markdown about-release-body">
+          <Markdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img"]} components={{
+            a: ({ node: _, ...props }) => <a {...props} target="_blank" rel="noreferrer" />,
+            table: ({ node: _, ...props }) => <div className="markdown-table" tabIndex={0}><table {...props} /></div>,
+          }}>{result.release_notes}</Markdown>
+        </div>
+      </div>}
+      {!!result.assets?.length && <div className="about-upgrade-section">
+        <h3><ArchiveRestore size={14} aria-hidden="true" />发布文件</h3>
+        <div className="about-assets">
+          {result.assets.map((asset) => <div className="about-asset" key={asset.name}>
+            <Download size={13} aria-hidden="true" />
+            <span title={asset.name}>{asset.name}</span>
+            <small>{fileSize(asset.size)}</small>
+            <a href={asset.download_url} target="_blank" rel="noreferrer">下载</a>
+          </div>)}
+        </div>
+      </div>}
+      <div className="about-upgrade-section">
+        <h3><Terminal size={14} aria-hidden="true" />升级命令</h3>
+        <div className="about-command">
+          <code>{command}</code>
+          <Button variant="outline" size="sm" className="action-button" aria-label="复制升级命令"
+            onClick={() => void copyText(command, "已复制升级命令", notify)}>
+            <Copy size={13} aria-hidden="true" />复制
+          </Button>
+        </div>
+      </div>
+      <div className="about-upgrade-section">
+        {configured ? <>
+          <div className="about-apply">
+            <label>
+              <input type="checkbox" checked={autoBackup} disabled={applying}
+                onChange={(event) => setAutoBackup(event.target.checked)} />
+              更新前自动备份数据
+            </label>
+            <Button className="action-button" disabled={jobRunning || !result.has_update}
+              onClick={() => void apply()}>
+              {jobRunning ? <LoaderCircle className="gc-spin" size={15} /> : <Rocket size={15} />}
+              {jobRunning ? "正在更新" : "备份并立即在线更新"}
+            </Button>
+          </div>
+          {jobRunning && job && <JobProgress job={job} />}
+          {serviceMessage && <p className="about-job-message" role="status">
+            <LoaderCircle className="gc-spin" size={13} aria-hidden="true" />{serviceMessage}
+          </p>}
+        </> : <>
+          <p className="about-apply-note">
+            <CircleAlert size={14} aria-hidden="true" />
+            {deploy === "pip"
+              ? "Python 包部署请使用升级命令完成更新。"
+              : "未配置在线更新回调。配置 Watchtower 或自定义 Webhook 后可在此一键更新。"}
+          </p>
+          <div className="about-apply">
+            {deploy !== "pip" && <Button variant="outline" className="action-button" disabled={!go}
+              onClick={() => go?.("settings")}><Settings size={15} />前往系统设置</Button>}
+          </div>
+        </>}
+      </div>
+    </section>
+  </div>;
+}
+
+function BackupPanel({ api, notify, backups }: {
+  api: ConsoleApi; notify: Notify; backups: Resource<BackupInfo[]>;
+}) {
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState("");
+  const [removing, setRemoving] = useState<BackupInfo>();
+  const list = backups.data ?? [];
+
+  async function create() {
+    setBusy("create");
+    try {
+      const created = await api.createBackup(note.trim());
+      setNote("");
+      await backups.refresh();
+      notify({ title: "备份已创建", description: created.filename, status: "success" });
+    } catch (error) {
+      notify({ title: errorText(error, "创建备份失败。"), status: "error" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function download(backup: BackupInfo) {
+    setBusy(backup.backup_id);
+    try {
+      await api.downloadBackup(backup.backup_id, backup.filename);
+    } catch (error) {
+      notify({ title: errorText(error, "下载备份失败。"), status: "error" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function remove(backup: BackupInfo) {
+    setBusy(backup.backup_id);
+    try {
+      await api.deleteBackup(backup.backup_id);
+      setRemoving(undefined);
+      await backups.refresh();
+      notify({ title: "备份已删除", description: backup.filename, status: "success" });
+    } catch (error) {
+      notify({ title: errorText(error, "删除备份失败。"), status: "error" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  return <section className="panel about-backup-panel" aria-labelledby="about-backup-title">
+    <header className="about-backup-head">
+      <div><DatabaseBackup size={17} aria-hidden="true" /><h2 id="about-backup-title">数据备份</h2></div>
+      <Button size="sm" variant="outline" className="action-button" disabled={busy === "create"}
+        onClick={() => void create()}>
+        {busy === "create" ? <LoaderCircle className="gc-spin" size={14} /> : <Plus size={14} />}立即创建备份
+      </Button>
+    </header>
+    <div className="about-backup-create">
+      <input value={note} placeholder="备份备注（可选）" aria-label="备份备注"
+        onChange={(event) => setNote(event.target.value)} />
+    </div>
+    {!!backups.error && <div className="about-upgrade-section">
+      <Trouble retry={() => void backups.refresh()}>{errorText(backups.error, "读取备份列表失败。")}</Trouble>
+    </div>}
+    {backups.loading && !backups.data && <Busy>正在读取备份</Busy>}
+    {!backups.loading && !backups.error && !list.length && <p className="about-backup-empty">还没有备份。</p>}
+    <div className="about-backup-list">
+      {list.map((backup) => <div className="about-backup-row" key={backup.backup_id}>
+        <div className="about-backup-identity">
+          <strong>{backup.filename}</strong>
+          <span>{versionLabel(backup.version)} / {fileSize(backup.size_bytes)} / {stampLabel(backup.created_at)}</span>
+          {backup.note && <span>{backup.note}</span>}
+        </div>
+        <div className="about-backup-actions">
+          <Button size="icon" variant="ghost" className="gc-icon-button" aria-label={`下载 ${backup.filename}`}
+            title="下载备份" disabled={busy === backup.backup_id} onClick={() => void download(backup)}>
+            {busy === backup.backup_id ? <LoaderCircle className="gc-spin" size={14} /> : <Download size={14} />}
+          </Button>
+          <Button size="icon" variant="ghost" className="gc-icon-button" aria-label={`删除 ${backup.filename}`}
+            title="删除备份" disabled={busy === backup.backup_id} onClick={() => setRemoving(backup)}>
+            <Trash2 size={14} />
+          </Button>
+        </div>
+      </div>)}
+    </div>
+    <AlertDialog.Root open={!!removing} onOpenChange={(open) => { if (!open) setRemoving(undefined); }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="proxy-dialog-overlay" />
+        <AlertDialog.Content className="panel proxy-dialog">
+          <AlertDialog.Title>删除备份？</AlertDialog.Title>
+          <AlertDialog.Description>{removing?.filename} 删除后无法恢复。</AlertDialog.Description>
+          <div className="proxy-dialog-actions">
+            <AlertDialog.Cancel asChild><Button variant="outline">取消</Button></AlertDialog.Cancel>
+            <AlertDialog.Action asChild>
+              <Button disabled={!!busy} onClick={() => { if (removing) void remove(removing); }}>删除</Button>
+            </AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+  </section>;
 }
 
 function Runtime({ about }: { about: AboutInfo }) {
@@ -133,15 +515,57 @@ function Credits({ license }: { license: string }) {
   </section>;
 }
 
-export function AboutPage({ api, notify, update, onCheck }: { api: ConsoleApi; notify: Notify; update: UpdateState; onCheck: () => void }) {
+export function AboutPage({ api, notify, update, onCheck, go }: {
+  api: ConsoleApi; notify: Notify; update: UpdateState; onCheck: () => void; go?: (page: "settings") => void;
+}) {
   const about = useResource(api.getAbout);
+  const backups = useResource(api.listBackups);
+  const [channel, setChannel] = useState<UpdateChannel>(update.data?.channel ?? "stable");
+  const [localResult, setLocalResult] = useState<UpdateCheckResult>();
+  const [localError, setLocalError] = useState("");
+  const [localChecking, setLocalChecking] = useState(false);
+  const channelTouched = useRef(false);
+
+  useEffect(() => {
+    const saved = update.data?.channel ?? about.data?.update_channel;
+    if (saved && !channelTouched.current) setChannel(saved);
+  }, [update.data?.channel, about.data?.update_channel]);
+
+  const result = channel === "stable" ? update.data : localResult;
+  const checking = channel === "stable" ? update.loading : localChecking;
+  const failure = channel === "stable"
+    ? update.error ? errorText(update.error, "检查更新失败，请重试。") : update.data?.error ?? undefined
+    : localError || localResult?.error || undefined;
+
+  async function check() {
+    if (channel === "stable") {
+      onCheck();
+      return;
+    }
+    setLocalChecking(true);
+    setLocalError("");
+    try {
+      setLocalResult(await api.checkUpdate(true, undefined, channel));
+    } catch (error) {
+      setLocalError(errorText(error, "检查更新失败，请重试。"));
+    } finally {
+      setLocalChecking(false);
+    }
+  }
+
+  const configured = result?.webhook_configured ?? about.data?.webhook_configured ?? false;
+
   return <div className="page about-page">
     <PageHeading title="关于与更新" />
     <div className="about-sections">
       {!!about.error && <Trouble retry={() => void about.refresh()}>{errorText(about.error, "读取运行环境失败。")}</Trouble>}
-      {about.data && <AboutHero about={about.data} checking={update.loading} onCheck={onCheck} />}
+      {about.data && <AboutHero about={about.data} channel={channel}
+        onChannel={(next) => { channelTouched.current = true; setChannel(next); }} checking={checking}
+        configured={configured} onCheck={() => void check()} />}
       {!about.data && about.loading && <Busy>正在读取运行环境</Busy>}
-      <UpdateStatus update={update} notify={notify} onCheck={onCheck} />
+      <UpdateCenter api={api} about={about.data} result={result} error={failure} checking={checking}
+        channel={channel} notify={notify} onCheck={() => void check()} go={go} backups={backups} />
+      <BackupPanel api={api} notify={notify} backups={backups} />
       {about.data && <div className="about-detail-grid">
         <Runtime about={about.data} /><Credits license={about.data.license} />
       </div>}
