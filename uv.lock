@@ -1014,21 +1014,21 @@ wheels = [
 
 [[package]]
 name = "muse-cli"
-version = "0.3.25"
+version = "0.3.33"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "curl-cffi" },
     { name = "noiseprotocol" },
     { name = "protobuf" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/93/43/f0b8447bd65776c52533566e20b99a5a917a27cf8a4dac1def4674ef73e6/muse_cli-0.3.25.tar.gz", hash = "sha256:3b0103cca0320323b173b30db619f02019e5abcc169f778fa92ecbbced817fc2", size = 169177, upload-time = "2026-12-06T03:35:28.641Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/28/2a/9909b3bdbd8ac0175e6c3281fe8bc03907eec16e123d6c0cbab30743236f/muse_cli-0.3.33.tar.gz", hash = "sha256:0a380b109c8645035f2f7ee4a03113dab9b1737b18df64bea6bea5aab2186944", size = 215527, upload-time = "2026-12-14T00:46:33.308Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/42/d0/c4a016d32d05db723db15420722e67762df6531cdc292dc3c4041239d264/muse_cli-0.3.25-py3-none-any.whl", hash = "sha256:651eb431bc22d8caf32381d93bec5ded14913fa74e3d4c57ef60f2ab4b00f7c7", size = 172877, upload-time = "2026-12-06T03:35:27.382Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/40/22d650b248349552c811c8a4c9673325be36a28da49fc75b5caed21af56b/muse_cli-0.3.33-py3-none-any.whl", hash = "sha256:15496dfad190a4f799f221f0a0a42f674c8f83de34d40e9576e58290f83cc50f", size = 209805, upload-time = "2026-12-14T00:46:31.867Z" },
 ]
 
 [[package]]
 name = "muse-connect"
-version = "0.10.0"
+version = "0.10.1"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
@@ -1064,7 +1064,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
     { name = "mcp", specifier = ">=1.26,<2" },
-    { name = "muse-cli", specifier = ">=0.3.25" },
+    { name = "muse-cli", specifier = ">=0.3.33" },
     { name = "pydantic", specifier = ">=2.9.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
     { name = "python-multipart", specifier = ">=0.0.12" },

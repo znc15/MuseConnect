@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArchiveRestore, ArrowRight, CircleAlert, CircleCheck, Code2, Copy, DatabaseBackup, Download,
-  ExternalLink, Github, History, LoaderCircle, Plus, RefreshCw, Rocket, Server, Settings, ShieldCheck,
-  Terminal, Trash2,
+  ExternalLink, FlaskConical, Github, History, LoaderCircle, Plus, RefreshCw, Rocket, Server,
+  Settings, ShieldCheck, Terminal, Trash2,
 } from "lucide-react";
-import { AlertDialog } from "radix-ui";
+import { AlertDialog, RadioGroup } from "radix-ui";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { copyText } from "@/components/console/copy";
@@ -35,6 +35,11 @@ const updateSteps: ReadonlyArray<{ state: UpdateJobStatus["state"]; label: strin
   { state: "triggering", label: "触发更新" },
   { state: "waiting_restart", label: "等待服务重启" },
 ];
+const updateChannels: ReadonlyArray<{ value: UpdateChannel; label: string; icon: typeof CircleCheck }> = [
+  { value: "stable", label: "正式版", icon: CircleCheck },
+  { value: "prerelease", label: "预览版", icon: FlaskConical },
+];
+const channelName = (value: UpdateChannel) => (value === "prerelease" ? "预览版" : "正式版");
 const stateOrder: ReadonlyArray<UpdateJobStatus["state"]> = [
   "idle", "preflight", "backing_up", "triggering", "waiting_restart", "completed",
 ];
@@ -89,13 +94,20 @@ function AboutHero({ about, channel, onChannel, checking, configured, onCheck }:
           <span className="about-webhook-state" data-ready={configured}>
             <ShieldCheck size={12} aria-hidden="true" />{configured ? "在线更新已就绪" : "在线更新未配置"}
           </span>
-          <label className="about-channel-control">
-            更新通道
-            <select className="gc-select" value={channel} onChange={(event) => onChannel(event.target.value as UpdateChannel)}>
-              <option value="stable">稳定版</option>
-              <option value="prerelease">预览版</option>
-            </select>
-          </label>
+          <div className="about-channel-control">
+            <span className="about-channel-label" id="about-channel-label">更新通道</span>
+            <RadioGroup.Root className="about-channel-switch" aria-labelledby="about-channel-label"
+              value={channel} onValueChange={(next) => {
+                if (next === "stable" || next === "prerelease") onChannel(next);
+              }}>
+              {updateChannels.map(({ value, label, icon: Icon }) => (
+                <RadioGroup.Item key={value} value={value} className="about-channel-option" data-channel={value}>
+                  <Icon size={13} aria-hidden="true" />
+                  <span>{label}</span>
+                </RadioGroup.Item>
+              ))}
+            </RadioGroup.Root>
+          </div>
         </div>
       </div>
     </div>
@@ -286,6 +298,7 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
     : <section className="panel about-current-card" role="status">
       <span className="icon-tile"><History size={18} aria-hidden="true" /></span>
       <Badge tone="neutral">尚未检查</Badge>
+      <Badge tone={channel === "prerelease" ? "warning" : "neutral"}>{channelName(channel)}</Badge>
       <p>检查此通道的最新版本。</p>
       <Button size="sm" variant="outline" className="action-button" onClick={onCheck}>检查更新</Button>
     </section>;
@@ -295,7 +308,7 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
     return <section className="panel about-current-card" role="status">
       <span className="icon-tile"><CircleCheck size={19} aria-hidden="true" /></span>
       <Badge tone="success">已是最新版本</Badge>
-      <span className="data-subtle">{channel === "stable" ? "稳定版" : "预览版"}</span>
+      <Badge tone={channel === "prerelease" ? "warning" : "neutral"}>{channelName(channel)}</Badge>
       <p>上次检查 <time dateTime={result.checked_at}>{stampLabel(result.checked_at)}</time></p>
     </section>;
   }
@@ -305,7 +318,8 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
       <header className="about-upgrade-head">
         <div>
           <div className="about-upgrade-versions">
-            {result.has_update ? <Badge tone="success">有新版本</Badge> : <Badge tone="neutral">{channel === "stable" ? "稳定版" : "预览版"}</Badge>}
+            {result.has_update && <Badge tone="success">有新版本</Badge>}
+            <Badge tone={channel === "prerelease" ? "warning" : "neutral"}>{channelName(channel)}</Badge>
             <span className="technical">{versionLabel(result.current_version)}</span>
             {result.latest_version && <>
               <ArrowRight size={14} aria-label="升级至" />

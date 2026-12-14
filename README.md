@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.10.0"><img src="https://img.shields.io/badge/Release-v0.10.0-17645b.svg?style=flat-square" alt="Release v0.10.0"></a>
+  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.10.1"><img src="https://img.shields.io/badge/Release-v0.10.1-17645b.svg?style=flat-square" alt="Release v0.10.1"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-17645b.svg?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-17645b.svg?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Docker-Compose-0f4c45.svg?style=flat-square" alt="Docker Compose">
@@ -21,7 +21,7 @@
 
 **MuseConnect** 是个人自托管的 [Muse](https://muse.ai/) 网关。你可以在浏览器里登录多个账号，分别管理工作和个人对话，再从 QQ、Telegram、飞书、钉钉、Discord、API 客户端或 IDE 继续聊天。
 
-**v0.10.0 新增多 Muse 网页群聊、Docker 在线更新与 Radix 多主题系统。** 现在可以把多个已登录 Muse 账号拉入同一网页群聊协作（支持 `@` 点名、顺序接力、并行、多轮与主持人总结），并将群聊双向绑定到 6 大 IM 平台的群聊或个人；「关于与更新」升级为更新与热备份中心，配套 Watchtower 在线更新与自动发布流；控制台支持 6 套 Radix UI Colors 亮/暗双模式主题与紧凑导航。网页登录沿用默认体验，在「账号管理」点「登录 Muse」，完成官网验证后即可查看额度、开始对话，或[为聊天平台和 API Key 分配账号](#同时使用多个-muse-账号)。
+**v0.10.1 同步升级 `muse-cli` 至 `0.3.33` 并美化更新通道切换样式，延续多 Muse 网页群聊、Docker 在线更新与 Radix 多主题系统。** 现在可以把多个已登录 Muse 账号拉入同一网页群聊协作（支持 `@` 点名、顺序接力、并行、多轮与主持人总结），并将群聊双向绑定到 6 大 IM 平台的群聊或个人；「关于与更新」升级为更新与热备份中心，提供正式版/预览版分段切换、Watchtower 在线更新与自动发布流；控制台支持 6 套 Radix UI Colors 亮/暗双模式主题与紧凑导航。网页登录沿用默认体验，在「账号管理」点「登录 Muse」，完成官网验证后即可查看额度、开始对话，或[为聊天平台和 API Key 分配账号](#同时使用多个-muse-账号)。
 
 ## 界面一览
 
@@ -40,10 +40,10 @@
 
 ## 快速启动
 
-首次安装请[下载 v0.10.0 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.10.0.zip) 并解压，或用 Git 获取对应版本：
+首次安装请[下载 v0.10.1 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.10.1.zip) 并解压，或用 Git 获取对应版本：
 
 ```bash
-git clone --branch v0.10.0 https://github.com/znc15/MuseConnect.git
+git clone --branch v0.10.1 https://github.com/znc15/MuseConnect.git
 cd MuseConnect
 ```
 
@@ -155,9 +155,9 @@ uv run --locked muse-connect run --host 127.0.0.1
 ## 升级已有实例
 
 1. 等待正在执行的长任务结束，正常停止旧实例。**备份 `.env` 和完整的 `data/` 目录**。如果使用自定义数据目录，备份 `MUSE_CONNECT_DATA_DIR` 指向的位置，包含数据库、`muse-cli/`（含 `profiles.key`）和 `profiles/`。
-2. 下载并解压 [v0.10.0 源码](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.10.0.zip)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.10.0`。
+2. 下载并解压 [v0.10.1 源码](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.10.1.zip)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.10.1`。
 3. 本机按[快速启动](#快速启动)重新安装前端依赖、构建并启动服务。Docker 执行 `docker compose up -d --build`（可选叠加 `docker-compose.updater.yml` 启用控制台一键在线更新）。
-4. 打开[健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.10.0`。刷新控制台，核对服务账号、渠道分配和 YOLO 状态。点「添加账号」应默认选中「网页登录」。
+4. 打开[健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.10.1`。刷新控制台，核对服务账号、渠道分配和 YOLO 状态。点「添加账号」应默认选中「网页登录」。
 
 从 v0.8.0 升级后，原服务账号仍是默认服务账号，保留原有 YOLO 设置。附加账号可分别开启 YOLO。需要回退时，停止新实例，恢复旧版源码和升级前的整套备份。
 

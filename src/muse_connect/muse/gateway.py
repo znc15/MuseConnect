@@ -1,4 +1,4 @@
-"""Async interface to the muse-cli 0.3.25 gateway and chat protocol."""
+"""Async interface to the muse-cli 0.3.33 gateway and chat protocol."""
 
 from __future__ import annotations
 

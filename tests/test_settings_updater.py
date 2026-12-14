@@ -642,7 +642,7 @@ def test_build_about_info(
         assert name == "muse-cli"
         if not tools_available:
             raise updater.metadata.PackageNotFoundError(name)
-        return "0.3.25"
+        return "0.3.33"
 
     monkeypatch.setattr(updater.metadata, "version", version)
     monkeypatch.setattr(updater.shutil, "which", lambda name: name if tools_available else None)
@@ -657,7 +657,7 @@ def test_build_about_info(
     )
     assert (about.name, about.version, about.license) == ("MuseConnect", __version__, "MIT")
     assert about.python_version == sys.version.split()[0]
-    assert about.muse_cli_version == ("0.3.25" if tools_available else "")
+    assert about.muse_cli_version == ("0.3.33" if tools_available else "")
     assert about.ffmpeg_available is tools_available and about.mock_mode
     assert about.started_at == started_at
     assert about.uptime_seconds == (125 if tools_available else 0)

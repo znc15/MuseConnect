@@ -12,6 +12,15 @@
 
 ### 变更（Changed）
 
+## [0.10.1] - 2026-12-14
+
+### 变更（Changed）
+- **同步升级 `muse-cli` 至 `0.3.33`**：同步上游 `0.3.26`–`0.3.33` 的 Noise 网关连接参数（`app_id=hatch-web`）与令牌响应校验，核心依赖保持精简。
+- **美化更新页正式版/预览版通道切换**：将「关于与更新」页的原生下拉框改为 Radix 分段切换控件，遵循全站 Radix UI Colors 主题变量、0.5px 边框、同心圆圆角与 250ms ease-out 动效，正式版与预览版分别以主色卡片态和琥珀警示态呈现，并统一系统设置中的通道文案。
+
+### 升级说明
+备份 `.env` 与 `data/` 后按[升级指南](https://github.com/znc15/MuseConnect/blob/v0.10.1/README.md#升级已有实例)更新依赖并重启，或拉取 `ghcr.io/znc15/museconnect:v0.10.1` 镜像；已配置 Watchtower / Webhook 的实例可直接在「关于与更新」一键在线更新。
+
 ## [0.10.0] - 2026-12-14
 
 ### 新增（Added）
@@ -278,6 +287,7 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.10.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.1
 [0.10.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.0
 [0.9.2]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.2
 [0.9.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.1

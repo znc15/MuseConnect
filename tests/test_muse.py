@@ -1,4 +1,4 @@
-"""Acceptance tests for the offline simulator and the 0.3.25 upstream protocol."""
+"""Acceptance tests for the offline simulator and the 0.3.33 upstream protocol."""
 
 from __future__ import annotations
 

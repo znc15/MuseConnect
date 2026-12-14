@@ -1,5 +1,11 @@
 # MuseConnect 项目接续
 
+## 2026-12-14 v0.10.1 同步升级 muse-cli 0.3.33 与更新通道分段切换样式
+
+- **升级 `muse-cli`（`0.3.25` → `0.3.33`）**：同步 `pyproject.toml`、`uv.lock`、`.venv` 及协议说明/测试夹具；上游 Noise 网关连接参数（`app_id=hatch-web`）与令牌校验变更与现有网关封装兼容。
+- **更新通道切换样式**：`web/src/pages/about.tsx` 与 `web/src/styles/group-chat.css` 将原生 `<select>` 替换为 Radix `RadioGroup` 分段切换控件（正式版/预览版），遵循 Radix UI Colors、0.5px 边框、10px/8px 同心圆圆角与 250ms ease-out 动效，并在状态卡显示对应通道徽章；`web/src/lib/settings-fields.ts` 同步统一文案。
+- **验证与发布**：Ruff、全量 pytest 1,200 项、TypeScript、Vite 构建及隔离 Mock 内置浏览器实机验证（深浅色、390px 移动端、0 报错、`muse-cli 0.3.33` 显示）通过；发布标签 `v0.10.1`。[v0.10.1 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.10.1) / [与 v0.10.0 对比](https://github.com/znc15/MuseConnect/compare/v0.10.0...v0.10.1)。
+
 ## 2026-12-14 v0.10.0 多 Muse 网页群聊、Docker 在线更新、地基优化与 Radix 主题系统
 
 - **多 Muse 机器人网页群聊与 IM 双向绑定**：新增 `core/group_chat.py`、`web/group_chat.py`、`web/src/pages/group-chat.tsx`、`web/src/styles/group-chat.css` 与 `tests/test_group_chat.py`。支持将多个已登录 Muse 账号拉入同一网页群聊，每成员懒创建专属 Muse 侧边会话并采用增量上下文注入；支持 `@` 提及/全员（默认顺序接力，可随时切换并行）、多轮接力（上限 5 轮）与主持人汇总，支持随时停止、独立 SSE 思考态与账号移除保护。支持绑定 6 大 IM 平台的群聊或个人（含 Telegram/飞书话题），正向支持逐条同步/仅发总结/手动推送及附件转发，反向支持按群聊提及或前缀/私聊直达回流网页群聊，带防回声循环、斜杠命令透传与跨群双向路由唯一性约束。

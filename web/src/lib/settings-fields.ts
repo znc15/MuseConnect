@@ -227,7 +227,7 @@ export const settingsFields = {
   update: [
     { key: "repo", label: "GitHub 更新仓库", kind: "text", placeholder: "znc15/MuseConnect",
       hint: "填写 owner/repo，例如 znc15/MuseConnect。" },
-    { key: "channel", label: "更新通道", kind: "select", options: [["stable", "稳定版"], ["prerelease", "预览版"]] },
+    { key: "channel", label: "更新通道", kind: "select", options: [["stable", "正式版"], ["prerelease", "预览版"]] },
     { key: "github_token", label: "GitHub Token", kind: "secret",
       hint: "可选；提高 GitHub API 限额，私有仓库需要读写权限。" },
     { key: "check_interval_hours", label: "检查间隔（小时）", kind: "number", min: 0, max: 168, integer: true,
