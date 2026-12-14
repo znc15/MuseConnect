@@ -828,7 +828,9 @@ export interface GroupStreamEvent {
   group_id: string;
   round_id?: string;
   member_id?: string;
+  message_id?: number;
   message?: GroupMessage;
+  delivery?: GroupDeliveryRecord;
   deliveries?: GroupDeliveryRecord[];
   error?: string;
   thinking_member_ids?: string[];

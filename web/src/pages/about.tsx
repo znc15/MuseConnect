@@ -531,14 +531,16 @@ export function AboutPage({ api, notify, update, onCheck, go }: {
     if (saved && !channelTouched.current) setChannel(saved);
   }, [update.data?.channel, about.data?.update_channel]);
 
-  const result = channel === "stable" ? update.data : localResult;
-  const checking = channel === "stable" ? update.loading : localChecking;
-  const failure = channel === "stable"
+  const defaultChannel = update.data?.channel ?? about.data?.update_channel ?? "stable";
+  const matchesDefault = channel === defaultChannel;
+  const result = matchesDefault ? update.data : localResult;
+  const checking = matchesDefault ? update.loading : localChecking;
+  const failure = matchesDefault
     ? update.error ? errorText(update.error, "检查更新失败，请重试。") : update.data?.error ?? undefined
     : localError || localResult?.error || undefined;
 
   async function check() {
-    if (channel === "stable") {
+    if (matchesDefault) {
       onCheck();
       return;
     }

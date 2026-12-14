@@ -147,6 +147,7 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       const url = new URL(path, location.origin);
       // Only forward the administrator token to the local media endpoint.
       if (url.origin !== location.origin || !url.pathname.startsWith("/api/media/")) return undefined;
+      if (url.searchParams.has("account")) return withToken(url, token);
       return streamUrl(url);
     } catch {
       return undefined;
@@ -221,15 +222,25 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       const result = await post<GroupChat | { group: GroupChat }>("/api/groups", body);
       return "group_id" in result ? result : result.group;
     },
-    getGroup: (groupId: string, signal?: AbortSignal) =>
-      get<GroupChat>(`/api/groups/${encodeURIComponent(groupId)}`, signal),
-    updateGroup: (groupId: string, body: GroupUpdateRequest) =>
-      patch<GroupChat>(`/api/groups/${encodeURIComponent(groupId)}`, body),
+    getGroup: async (groupId: string, signal?: AbortSignal) => {
+      const result = await get<GroupChat | { group: GroupChat }>(`/api/groups/${encodeURIComponent(groupId)}`, signal);
+      return "group_id" in result ? result : result.group;
+    },
+    updateGroup: async (groupId: string, body: GroupUpdateRequest) => {
+      const result = await patch<GroupChat | { group: GroupChat }>(`/api/groups/${encodeURIComponent(groupId)}`, body);
+      return "group_id" in result ? result : result.group;
+    },
     deleteGroup: (groupId: string) => remove<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}`),
-    addGroupMember: (groupId: string, body: GroupMemberRequest) =>
-      post<GroupMember>(`/api/groups/${encodeURIComponent(groupId)}/members`, body),
-    updateGroupMember: (groupId: string, memberId: string, body: GroupMemberRequest) =>
-      patch<GroupMember>(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, body),
+    addGroupMember: async (groupId: string, body: GroupMemberRequest) => {
+      const result = await post<GroupMember | { member: GroupMember; group: GroupChat }>(
+        `/api/groups/${encodeURIComponent(groupId)}/members`, body);
+      return "member_id" in result ? result : result.member;
+    },
+    updateGroupMember: async (groupId: string, memberId: string, body: GroupMemberRequest) => {
+      const result = await patch<GroupMember | { member: GroupMember; group: GroupChat }>(
+        `/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`, body);
+      return "member_id" in result ? result : result.member;
+    },
     removeGroupMember: (groupId: string, memberId: string) =>
       remove<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberId)}`),
     groupMessages: (groupId: string, signal?: AbortSignal, { beforeId, limit = 40 }: {
@@ -241,8 +252,9 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
         `/api/groups/${encodeURIComponent(groupId)}/messages?${query}`, signal);
     },
     sendGroupMessage: (groupId: string, text: string, mentionedMemberIds: string[], files: File[]) => {
+      type SendResult = { message: GroupMessage; round_id: string; triggered_member_ids: string[] };
       if (!files.length) {
-        return post<GroupChat | { ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
+        return post<SendResult>(`/api/groups/${encodeURIComponent(groupId)}/messages`, {
           text, mentioned_member_ids: mentionedMemberIds,
         });
       }
@@ -250,21 +262,26 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       body.set("text", text);
       body.set("mentioned_member_ids", JSON.stringify(mentionedMemberIds));
       for (const file of files) body.append("files", file);
-      return scoped<GroupChat | { ok: boolean }>(
+      return scoped<SendResult>(
         `/api/groups/${encodeURIComponent(groupId)}/messages`, { method: "POST", body });
     },
     stopGroupRound: (groupId: string) =>
-      post<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/stop`, {}),
+      post<{ ok: boolean; stopped?: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/stop`, {}),
     groupOutputCandidates: async (groupId: string, signal?: AbortSignal) => {
       const result = await get<GroupOutputCandidate[] | { candidates: GroupOutputCandidate[] }>(
         `/api/groups/${encodeURIComponent(groupId)}/outputs/candidates`, signal);
       return Array.isArray(result) ? result : result.candidates;
     },
-    addGroupOutput: (groupId: string, body: GroupOutputRequest) =>
-      post<GroupOutputBinding>(`/api/groups/${encodeURIComponent(groupId)}/outputs`, body),
-    updateGroupOutput: (groupId: string, bindingId: string, body: Partial<GroupOutputRequest>) =>
-      patch<GroupOutputBinding>(
-        `/api/groups/${encodeURIComponent(groupId)}/outputs/${encodeURIComponent(bindingId)}`, body),
+    addGroupOutput: async (groupId: string, body: GroupOutputRequest) => {
+      const result = await post<GroupOutputBinding | { output: GroupOutputBinding; group: GroupChat }>(
+        `/api/groups/${encodeURIComponent(groupId)}/outputs`, body);
+      return "binding_id" in result ? result : result.output;
+    },
+    updateGroupOutput: async (groupId: string, bindingId: string, body: Partial<GroupOutputRequest>) => {
+      const result = await patch<GroupOutputBinding | { output: GroupOutputBinding; group: GroupChat }>(
+        `/api/groups/${encodeURIComponent(groupId)}/outputs/${encodeURIComponent(bindingId)}`, body);
+      return "binding_id" in result ? result : result.output;
+    },
     removeGroupOutput: (groupId: string, bindingId: string) =>
       remove<{ ok: boolean }>(`/api/groups/${encodeURIComponent(groupId)}/outputs/${encodeURIComponent(bindingId)}`),
     testGroupOutput: (groupId: string, bindingId: string) =>

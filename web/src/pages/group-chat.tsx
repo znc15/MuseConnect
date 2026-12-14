@@ -1006,14 +1006,17 @@ export function GroupChatPage({ api, accounts, notify }: {
         setThinking([]);
         setStreamError("");
         setGroupRevision((revision) => revision + 1);
-      } else if (event.type === "delivery" && event.deliveries) {
+      } else if (event.type === "delivery" && (event.deliveries || event.delivery)) {
+        const messageId = event.message_id ?? event.message?.id;
         setMessages((previous) => {
-          const target = event.message
-            ? previous.findIndex((item) => item.id === event.message?.id)
+          const target = messageId != null
+            ? previous.findIndex((item) => item.id === messageId)
             : previous.length - 1;
           if (target < 0) return previous;
           const next = [...previous];
-          next[target] = { ...next[target], deliveries: event.deliveries ?? [] };
+          const updatedDeliveries = event.deliveries
+            ?? (event.delivery ? [...next[target].deliveries, event.delivery] : next[target].deliveries);
+          next[target] = { ...next[target], deliveries: updatedDeliveries };
           return next;
         });
       } else if (event.type === "group_updated") {
@@ -1136,12 +1139,12 @@ export function GroupChatPage({ api, accounts, notify }: {
       .map((member) => member.member_id);
     setSending(true);
     try {
-      await api.sendGroupMessage(groupId, text.trim(), mentionedIds, files);
+      const sent = await api.sendGroupMessage(groupId, text.trim(), mentionedIds, files);
       if (activeGroup.current !== groupId) return;
       setText("");
       setFiles([]);
       setMention(undefined);
-      setRunning(true);
+      if (sent.triggered_member_ids?.length) setRunning(true);
       const result = await api.groupMessages(groupId, undefined, { limit: PAGE_SIZE });
       if (activeGroup.current !== groupId) return;
       setMessages((previous) => mergeMessages([...previous, ...result.messages]));

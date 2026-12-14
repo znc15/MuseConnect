@@ -16,6 +16,7 @@ from starlette.datastructures import UploadFile
 
 from muse_connect.config import Settings
 from muse_connect.core.group_chat import GroupChatManager, GroupSettings, MemberSettings
+from muse_connect.core.maintenance import save_uploads_checked
 from muse_connect.core.push import normalize_push_route, parse_thread_id_from_conversation_key
 from muse_connect.models import IM_CHANNELS, Attachment
 
@@ -23,7 +24,6 @@ if TYPE_CHECKING:
     from muse_connect.web.accounts import AccountManager
 
 _MAX_BYTES = 50 * 1024 * 1024
-_MAX_FILES = 10
 _HEARTBEAT_SECONDS = 15
 
 
@@ -38,16 +38,15 @@ class _Delivery(BaseModel):
     binding_ids: list[str] | None = None
 
 
-async def _read_message(request: Request, directory: Path) -> tuple[_Message, list[Attachment]]:
-    # Imported lazily because app.py builds this router.
-    from muse_connect.web.app import _save_uploads
-
+async def _read_message(
+    request: Request, directory: Path, settings: Settings
+) -> tuple[_Message, list[Attachment]]:
     content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     try:
         if content_type == "application/json":
             return _Message.model_validate(await request.json()), []
         if content_type == "multipart/form-data":
-            async with request.form(max_files=_MAX_FILES) as form:
+            async with request.form(max_files=settings.upload_max_files + 10) as form:
                 ids = form.getlist("mentioned_member_ids")
                 if len(ids) == 1 and isinstance(ids[0], str):
                     raw = ids[0].strip()
@@ -60,11 +59,15 @@ async def _read_message(request: Request, directory: Path) -> tuple[_Message, li
                 files = form.getlist("files")
                 if any(not isinstance(file, UploadFile) for file in files):
                     raise HTTPException(400, "请选择要上传的文件。")
-                if any(file.size is None or file.size > _MAX_BYTES for file in files):
-                    raise HTTPException(413, "单个文件最大为 50 MB。")
+                if not files:
+                    return body, []
                 return body, await run_in_threadpool(
-                    _save_uploads, files, directory
-                ) if files else []
+                    save_uploads_checked,
+                    files,
+                    directory,
+                    max_file_bytes=min(settings.upload_max_file_bytes, _MAX_BYTES),
+                    max_files=settings.upload_max_files,
+                )
     except ValueError as exc:
         raise HTTPException(400, "请检查消息内容和提及的成员。") from exc
     raise HTTPException(415, "请使用 application/json 或 multipart/form-data 提交消息。")
@@ -152,7 +155,7 @@ def create_group_chat_router(
 
     @api.post("/{group_id}/messages")
     async def send(group_id: str, request: Request):
-        body, files = await _read_message(request, settings.media_dir)
+        body, files = await _read_message(request, settings.media_dir, settings)
         try:
             return await manager.send_message(group_id, body.text, body.mentioned_member_ids, files)
         except HTTPException:
@@ -168,7 +171,9 @@ def create_group_chat_router(
     @api.get("/{group_id}/outputs/candidates")
     async def candidates(group_id: str):
         await manager.get_group(group_id)
-        routes = {r.route_id: r for r in manager.service.router.push_manager.config.routes}
+        found: dict[str, dict] = {}
+        for route in manager.service.router.push_manager.config.routes:
+            found[route.route_id] = {**route.model_dump(mode="json"), "source": "push_route"}
         for item in await accounts.im_bindings():
             if item.channel not in IM_CHANNELS:
                 continue
@@ -184,8 +189,10 @@ def create_group_chat_router(
                 )
             except ValueError:
                 continue
-            routes.setdefault(route.route_id, route)
-        return {"candidates": list(routes.values())}
+            found.setdefault(
+                route.route_id, {**route.model_dump(mode="json"), "source": "im_binding"}
+            )
+        return {"candidates": list(found.values())}
 
     @api.post("/{group_id}/outputs")
     async def add_output(group_id: str, body: dict):

@@ -7,7 +7,6 @@ import json
 import logging
 import mimetypes
 import os
-import re
 import shutil
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -17,7 +16,6 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import quote
-from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.concurrency import run_in_threadpool
@@ -34,15 +32,16 @@ from muse_connect.compat import routes as compat_routes
 from muse_connect.compat.engine import CompatEngine
 from muse_connect.config import Settings
 from muse_connect.core.diagnostics import failure_fields
+from muse_connect.core.group_chat import GroupChatManager
+from muse_connect.core.maintenance import cleanup_expired_media, save_uploads_checked
 from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
-from muse_connect.core.updater import UpdateChecker
+from muse_connect.core.updater import OnlineUpdateManager, UpdateChecker
 from muse_connect.media.tts import TTSClient, TTSConfigError, TTSError
 from muse_connect.models import (
     AcpBridgeStatus,
     AcpRemoteThread,
     Attachment,
-    AttachmentKind,
     ChannelStatus,
     ChannelType,
     MuseMailInfo,
@@ -64,6 +63,8 @@ from muse_connect.web.accounts import PRIMARY, AccountManager, account_id
 from muse_connect.web.auth import token_matches, verify_admin_request
 from muse_connect.web.browser_login import BrowserLogins
 from muse_connect.web.diagnostics import MAX_EVENTS, support_report
+from muse_connect.web.group_chat import create_group_chat_router
+from muse_connect.web.update import create_update_router
 
 if TYPE_CHECKING:
     from muse_connect.channels.onebot_v11 import OneBotV11Adapter
@@ -74,11 +75,6 @@ if TYPE_CHECKING:
 
 _HEARTBEAT_SECONDS = 15.0
 _LOG = logging.getLogger(__name__)
-_UPLOAD_KINDS = {
-    "image": AttachmentKind.IMAGE,
-    "audio": AttachmentKind.AUDIO,
-    "video": AttachmentKind.VIDEO,
-}
 
 
 @dataclass
@@ -98,6 +94,8 @@ class AppContext:
     push_manager: PushConfigManager | None = None
     settings_manager: RuntimeSettingsManager | None = None
     update_checker: UpdateChecker | None = None
+    update_manager: OnlineUpdateManager | None = None
+    group_chat: GroupChatManager | None = None
 
 
 class _TokenRequest(BaseModel):
@@ -210,36 +208,16 @@ def _acp_gateway_error(exc: MuseError | ProxyRequiredError | ProxyValidationErro
     return HTTPException(502, "Muse 请求失败，请检查网关连接后重试。")
 
 
-def _save_uploads(files: list[UploadFile], directory: Path) -> list[Attachment]:
-    directory.mkdir(parents=True, exist_ok=True)
-    attachments = []
-    written = []
-    try:
-        for file in files:
-            filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1] or "attachment"
-            suffix = Path(filename).suffix.lower()
-            suffix = suffix if re.fullmatch(r"\.[a-z0-9]{1,12}", suffix) else ""
-            guessed_type = mimetypes.guess_type(filename)[0]
-            mime_type = file.content_type or guessed_type or "application/octet-stream"
-            kind = _UPLOAD_KINDS.get(mime_type.partition("/")[0], AttachmentKind.FILE)
-            destination = directory / f"{uuid4().hex}{suffix}"
-            with destination.open("xb") as output:
-                written.append(destination)
-                shutil.copyfileobj(file.file, output)
-            attachments.append(
-                Attachment(
-                    kind=kind,
-                    filename=filename,
-                    mime_type=mime_type,
-                    local_path=str(destination),
-                    size_bytes=file.size,
-                )
-            )
-    except OSError:
-        for path in written:
-            path.unlink(missing_ok=True)
-        raise
-    return attachments
+def _save_uploads(
+    files: list[UploadFile],
+    directory: Path,
+    *,
+    max_file_bytes: int = 52428800,
+    max_files: int = 10,
+) -> list[Attachment]:
+    return save_uploads_checked(
+        files, directory, max_file_bytes=max_file_bytes, max_files=max_files
+    )
 
 
 async def _read_send(request: Request, context: AppContext) -> tuple[_SendRequest, list[Attachment]]:
@@ -269,7 +247,17 @@ async def _read_send(request: Request, context: AppContext) -> tuple[_SendReques
                     raise HTTPException(400, "请输入消息或添加附件。")
                 await check_session(body.session_id)
                 directory = context.settings.media_dir
-                saved = await run_in_threadpool(_save_uploads, files, directory) if files else []
+                saved = (
+                    await run_in_threadpool(
+                        save_uploads_checked,
+                        files,
+                        directory,
+                        max_file_bytes=context.settings.upload_max_file_bytes,
+                        max_files=context.settings.upload_max_files,
+                    )
+                    if files
+                    else []
+                )
                 return body, saved
     except (ValidationError, ValueError) as exc:
         raise HTTPException(400, "请检查消息内容和会话 ID。") from exc
@@ -331,13 +319,44 @@ def create_app(
     proxy_manager = context.proxy_manager or ProxyManager(context.settings)
     accounts = AccountManager(context, proxy_manager, compat)
     browser_logins = BrowserLogins(accounts)
+    settings = context.settings
+    context.proxy_manager = proxy_manager
+    push_manager = context.push_manager or context.router.push_manager
+    settings_manager = context.settings_manager or RuntimeSettingsManager(settings)
+    update_checker = context.update_checker or UpdateChecker(settings, proxy_manager)
+    update_manager = context.update_manager or OnlineUpdateManager(
+        settings, proxy_manager, checker=update_checker
+    )
+    group_chat = context.group_chat or GroupChatManager(accounts, context)
+    context.settings_manager = settings_manager
+    settings_manager.add_change_listener(accounts.settings_changed)
+    context.update_checker = update_checker
+    context.update_manager = update_manager
+    context.group_chat = group_chat
+
+    async def _media_cleanup_loop() -> None:
+        while True:
+            await asyncio.sleep(3600)
+            if settings.media_retention_hours > 0 and not settings.muse_connect_mock:
+                await asyncio.to_thread(
+                    cleanup_expired_media,
+                    settings.media_dir,
+                    retention_hours=settings.media_retention_hours,
+                )
 
     @asynccontextmanager
     async def account_lifespan(app: FastAPI):
         async with compat.lifespan(lifespan)(app):
+            await group_chat.initialize()
+            update_manager.start_background_checks()
+            cleanup_task = asyncio.create_task(_media_cleanup_loop(), name="media-cleanup")
             try:
                 yield
             finally:
+                cleanup_task.cancel()
+                await asyncio.gather(cleanup_task, return_exceptions=True)
+                update_manager.stop_background_checks()
+                await group_chat.close()
                 await browser_logins.close()
                 await accounts.close()
 
@@ -351,14 +370,8 @@ def create_app(
     )
     app.state.context = context
     app.state.accounts = accounts
-    settings = context.settings
-    context.proxy_manager = proxy_manager
-    push_manager = context.push_manager or context.router.push_manager
-    settings_manager = context.settings_manager or RuntimeSettingsManager(settings)
-    update_checker = context.update_checker or UpdateChecker(settings, proxy_manager)
-    context.settings_manager = settings_manager
-    settings_manager.add_change_listener(accounts.settings_changed)
-    context.update_checker = update_checker
+    app.state.group_chat = group_chat
+    app.state.update_manager = update_manager
     static_override = os.environ.get("MUSE_CONNECT_STATIC_DIR")
     static_dir = (
         Path(static_override) if static_override else Path(__file__).with_name("static")
@@ -673,11 +686,6 @@ def create_app(
             started_at=context.started_at, channels=context.channels
         ).model_dump(mode="json")
 
-    @api.get("/system/update-check")
-    async def system_update_check(force: bool = False) -> dict[str, Any]:
-        result = await update_checker.check(force=force)
-        return result.model_dump(mode="json")
-
     def require_acp() -> None:
         if not settings.acp_enabled:
             raise HTTPException(400, "ACP 桥接未启用。")
@@ -910,7 +918,13 @@ def create_app(
             files = form.getlist("files")
             if not files or any(not isinstance(file, UploadFile) for file in files):
                 raise HTTPException(400, "请选择要上传的文件。")
-            saved = await run_in_threadpool(_save_uploads, files, context.settings.media_dir)
+            saved = await run_in_threadpool(
+                save_uploads_checked,
+                files,
+                context.settings.media_dir,
+                max_file_bytes=context.settings.upload_max_file_bytes,
+                max_files=context.settings.upload_max_files,
+            )
         media_dir = context.settings.media_dir.resolve()
         uploaded = []
         for item in saved:
@@ -976,7 +990,7 @@ def create_app(
         await context.store.record_activity(
             kind="network",
             title="已更新网络代理配置",
-            detail=" · ".join(details),
+            detail="，".join(details),
             channel="web",
         )
         return {"ok": True, "proxy": view.model_dump(mode="json")}
@@ -1380,6 +1394,12 @@ def create_app(
 
     api.include_router(compat_routes.admin_router(compat, accounts.admin_engine))
     app.include_router(api)
+    app.include_router(
+        create_update_router(update_manager, update_checker, require_admin, require_stream_admin)
+    )
+    app.include_router(
+        create_group_chat_router(group_chat, accounts, settings, require_admin, require_stream_admin)
+    )
     app.include_router(compat_routes.public_router(compat, context.started_at, accounts.api_engine))
 
     @app.get("/{path:path}", include_in_schema=False, response_model=None)

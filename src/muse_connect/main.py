@@ -27,7 +27,7 @@ from muse_connect.core.diagnostics import failure_fields
 from muse_connect.core.push import PushConfigManager
 from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
-from muse_connect.core.updater import UpdateChecker
+from muse_connect.core.updater import OnlineUpdateManager, UpdateChecker
 from muse_connect.models import (
     IM_CHANNELS,
     ChannelType,
@@ -255,6 +255,7 @@ def build_runtime(settings: Settings) -> FastAPI:
     push_manager = PushConfigManager(settings)
     settings_manager = RuntimeSettingsManager(settings)
     update_checker = UpdateChecker(settings, proxy_manager)
+    update_manager = OnlineUpdateManager(settings, proxy_manager, checker=update_checker)
     muse = _build_gateway(settings, proxy_manager=proxy_manager)
     stt = STTClient(settings, proxy_manager=proxy_manager)
     tts = TTSClient(settings, proxy_manager=proxy_manager)
@@ -305,6 +306,7 @@ def build_runtime(settings: Settings) -> FastAPI:
         push_manager=push_manager,
         settings_manager=settings_manager,
         update_checker=update_checker,
+        update_manager=update_manager,
     )
     channel_manager = ChannelLifecycleManager(
         settings, channels, router, proxy_manager, watcher, context=context
@@ -428,7 +430,7 @@ def _doctor(settings: Settings) -> int:
         check(
             view.enabled or not view.proxy_only,
             "代理策略",
-            f"{mode} · 总开关{'启用' if view.enabled else '关闭'} · {source}",
+            f"{mode}，总开关{'启用' if view.enabled else '关闭'}，{source}",
         )
         check_proxy_url("全局代理", proxy_manager.config.default_proxy)
         for scope, rule in proxy_manager.config.services.items():

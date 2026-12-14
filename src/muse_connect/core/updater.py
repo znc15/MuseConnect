@@ -704,12 +704,12 @@ class OnlineUpdateManager:
     async def _check_loop(self, interval: float) -> None:
         try:
             while True:
+                await asyncio.sleep(interval)
                 try:
                     await self._checker.check()  # type: ignore[union-attr]
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - background loop must survive
                     _LOG.warning("后台更新检查失败（%s）。", type(exc).__name__)
-                await asyncio.sleep(interval)
         except asyncio.CancelledError:
             raise

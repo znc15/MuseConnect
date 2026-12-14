@@ -23,6 +23,7 @@ const ApiAccessPage = lazy(() => import("@/pages/api-access").then(({ ApiAccessP
 const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
 const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ default: ChatPage })));
 const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => ({ default: CookiePage })));
+const GroupChatPage = lazy(() => import("@/pages/group-chat").then(({ GroupChatPage }) => ({ default: GroupChatPage })));
 const InfoPage = lazy(() => import("@/pages/info").then(({ InfoPage }) => ({ default: InfoPage })));
 const ProxyPage = lazy(() => import("@/pages/proxy").then(({ ProxyPage }) => ({ default: ProxyPage })));
 const PushPage = lazy(() => import("@/pages/push").then(({ PushPage }) => ({ default: PushPage })));
@@ -182,7 +183,8 @@ function Console({
             }
           }} />}
         {page === "about" && <AboutPage api={api} notify={notify} update={updateCheck}
-          onCheck={() => setUpdateRequest({ force: true })} />}
+          onCheck={() => setUpdateRequest({ force: true })} go={(target) => void go(target)} />}
+        {page === "group-chat" && <GroupChatPage api={api} accounts={accounts} notify={notify} />}
         {page === "approvals" && !status.data && (status.error
           ? <Trouble retry={() => void refreshStatus()}>读取审批模式失败。</Trouble> : <Busy>正在读取审批模式</Busy>)}
         {page === "approvals" && status.data && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}

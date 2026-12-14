@@ -361,6 +361,10 @@ export function settingsPatch(view: SettingsView, edits: SettingsEdits) {
         delta[key] = number;
       } else if (section === "voice" && key === "tts_api_key" && value === "") {
         delta.clear_tts_api_key = true;
+      } else if (section === "update" && key === "github_token" && value === "") {
+        delta.clear_github_token = true;
+      } else if (section === "update" && key === "webhook_secret" && value === "") {
+        delta.clear_webhook_secret = true;
       } else delta[key] = value;
     }
     if (!Object.keys(delta).length) continue;

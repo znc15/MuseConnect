@@ -90,16 +90,24 @@ class GroupChat(GroupSettings):
     members: list[GroupMember] = Field(default_factory=list)
     outputs: list[GroupOutputBinding] = Field(default_factory=list)
     active_round_id: str | None = None
+    running: bool = False
     thinking_member_ids: list[str] = Field(default_factory=list)
+    last_message_preview: str = ""
+    last_message_at: str | None = None
 
 
 class Delivery(BaseModel):
+    delivery_id: str = Field(default_factory=lambda: uuid4().hex)
     binding_id: str
-    route_id: str
-    label: str
+    route_id: str = ""
+    channel: str = ""
+    scope: str = ""
+    chat_id: str = ""
+    label: str = ""
     ok: bool
     error: str | None = None
-    created_at: str
+    delivered_at: str = ""
+    created_at: str = ""
 
 
 class GroupMessage(BaseModel):
@@ -241,6 +249,7 @@ class GroupChatManager:
         groups = {row["group_id"]: GroupChat(**row) for row in rows}
         for group in groups.values():
             group.active_round_id = self._rounds.get(group.group_id)
+            group.running = group.active_round_id is not None
             group.thinking_member_ids = sorted(self._thinking.get(group.group_id, ()))
         for row in await db.execute_fetchall(
             f"SELECT * FROM group_members {where} ORDER BY sort_order, rowid", params
@@ -252,6 +261,23 @@ class GroupChatManager:
         ):
             if group := groups.get(row["group_id"]):
                 group.outputs.append(GroupOutputBinding(**row))
+        if groups:
+            latest_sql = (
+                """SELECT m.group_id, m.sender_name, m.text, m.created_at
+                   FROM group_messages m
+                   JOIN (
+                       SELECT group_id, MAX(id) AS max_id
+                       FROM group_messages
+                       GROUP BY group_id
+                   ) latest ON m.group_id = latest.group_id AND m.id = latest.max_id"""
+                + (" WHERE m.group_id=?" if group_id is not None else "")
+            )
+            for row in await db.execute_fetchall(latest_sql, params):
+                if group := groups.get(row["group_id"]):
+                    body = (row["text"] or "").strip()
+                    snippet = f"{row['sender_name']}: {body}" if body else f"{row['sender_name']}: [附件]"
+                    group.last_message_preview = snippet[:120]
+                    group.last_message_at = row["created_at"]
         return list(groups.values())
 
     async def _group(self, db, group_id: str) -> GroupChat:
@@ -360,8 +386,8 @@ class GroupChatManager:
                 data = current.model_dump(include=set(OutputSettings.model_fields)) | data
             try:
                 route = normalize_push_route(data)
-                # Candidate payloads may carry a route_id. Always derive it from the target.
-                data = {k: v for k, v in data.items() if k != "route_id"}
+                # Candidate payloads may carry route_id or source. Always derive route_id from the target.
+                data = {k: v for k, v in data.items() if k not in {"route_id", "source"}}
                 settings = OutputSettings.model_validate(
                     {**data, **route.model_dump(exclude={"route_id"})}
                 )
@@ -670,13 +696,19 @@ class GroupChatManager:
             )
         except Exception as exc:
             error = f"发送失败，请检查渠道连接和目标设置。({type(exc).__name__})"
+        now = utc_now().isoformat()
         return Delivery(
+            delivery_id=uuid4().hex,
             binding_id=output.binding_id,
             route_id=output.route_id,
+            channel=output.channel.value,
+            scope=output.scope.value,
+            chat_id=output.chat_id,
             label=output.label,
             ok=error is None,
             error=error,
-            created_at=utc_now().isoformat(),
+            delivered_at=now,
+            created_at=now,
         )
 
     async def test_output(self, group_id: str, binding_id: str) -> dict:
@@ -701,6 +733,13 @@ class GroupChatManager:
                        WHERE group_id=? AND id=?""",
                     (result.model_dump_json(), message.group_id, message.id),
                 )
+                row = await _one(
+                    db,
+                    "SELECT deliveries_json FROM group_messages WHERE group_id=? AND id=?",
+                    message.group_id,
+                    message.id,
+                )
+            all_deliveries = json.loads(row["deliveries_json"]) if row else [result.model_dump(mode="json")]
             deliveries.append(result)
             self._emit(
                 message.group_id,
@@ -708,6 +747,7 @@ class GroupChatManager:
                 round_id=message.round_id,
                 message_id=message.id,
                 delivery=result.model_dump(mode="json"),
+                deliveries=all_deliveries,
             )
         return deliveries
 
