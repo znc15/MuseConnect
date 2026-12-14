@@ -1,12 +1,13 @@
 # MuseConnect 项目接续
 
-## 2026-12-14 多 Muse 网页群聊、Docker 在线更新、地基优化与 Radix 主题系统
+## 2026-12-14 v0.10.0 多 Muse 网页群聊、Docker 在线更新、地基优化与 Radix 主题系统
 
 - **多 Muse 机器人网页群聊与 IM 双向绑定**：新增 `core/group_chat.py`、`web/group_chat.py`、`web/src/pages/group-chat.tsx`、`web/src/styles/group-chat.css` 与 `tests/test_group_chat.py`。支持将多个已登录 Muse 账号拉入同一网页群聊，每成员懒创建专属 Muse 侧边会话并采用增量上下文注入；支持 `@` 提及/全员（默认顺序接力，可随时切换并行）、多轮接力（上限 5 轮）与主持人汇总，支持随时停止、独立 SSE 思考态与账号移除保护。支持绑定 6 大 IM 平台的群聊或个人（含 Telegram/飞书话题），正向支持逐条同步/仅发总结/手动推送及附件转发，反向支持按群聊提及或前缀/私聊直达回流网页群聊，带防回声循环、斜杠命令透传与跨群双向路由唯一性约束。
 - **Docker Compose 在线更新、SQLite 热备份与发布流**：升级 `core/updater.py`、`config.py`、`core/settings_manager.py`、`models.py`、`web/src/pages/about.tsx`，新增 `web/update.py`、`core/maintenance.py`、`docker-compose.updater.yml`、`.github/workflows/release.yml` 与 `tests/test_online_update.py`。支持运行形态识别（Docker/Git/pip）、稳定/预览通道、GitHub Token 与 ETag 304 缓存；支持基于 SQLite Online Backup API 的热备 ZIP 创建、列表、下载、删除与轮转保留；Docker 场景通过可选 `docker-compose.updater.yml`（Watchtower HTTP API 独立隔离 `docker.sock`）或自定义 HMAC Webhook 触发在线更新，经 SSE 实时推送阶段状态并在重启后轮询 `/healthz` 自动刷新。补齐 tag 触发的 GitHub Actions 预构建前端包、`SHA256SUMS` 与多架构 GHCR 镜像发布流。
 - **地基与配置优化**：`store.py` 启用 SQLite WAL、`synchronous=NORMAL`、`busy_timeout=5000`、`foreign_keys=ON` 与 `handled_events` 定期裁剪；`core/maintenance.py` 增加定时媒体过期清理与受限流式上传（默认 50MB/单文件、10 文件上限）；修复 `settings_manager.py` 中 `api_tool_repeat_limit` 缺少 0-20 范围校验的问题并在设置页补齐 `tool_repeat_limit`、`tool_nudge` 及完整更新配置项。
 - **UI 美化、紧凑侧边栏与 Radix 6 主题系统**：新增 `web/src/lib/themes.ts`、`web/src/styles/themes.css`、`web/src/components/console/theme-switcher.tsx`，更新 `web/index.html`、`web/src/hooks/use-theme.ts`、`web/src/components/console/shell.tsx`、`web/src/styles/console.css`、`web/src/styles/chat.css`、`web/src/pages/overview.tsx`、`web/src/pages/proxy.tsx`。保持固定侧边栏并收紧桌面导航按钮高度至 31px；全部配色基于 Radix UI Colors 构建 6 套亮/暗双模式预设（青苔翠、靛蓝深空、极光紫鸢、暖砂琥珀、石墨极简、绯霞玫瑰）；顶栏提供一键明暗切换与外观面板，`index.html` 加入首屏同步初始化脚本消除深色闪烁；全站统一 `0.5px` 边框、4 级字号（12/14/16/24px，零 11px）、`12px/8px` 同心圆圆角、`250ms ease-out` 动效，移除左侧彩条与前端中点分隔符。
-- **验证**：Ruff 全仓通过；Python 3.14.7 全量 pytest **1,200 项全部通过**；`tsc --noEmit` 与 Vite 生产构建通过（产物已写入 `src/muse_connect/web/static/`）；隔离 Mock 网关 + Kettu 内置浏览器实机验证 31px 侧边栏、亮/暗与主题切换、3 个模拟 Muse 机器人同群顺序接力协作、`@` 补全、Telegram 群双向绑定保存、Docker Compose 模式更新中心与热备 ZIP 创建、系统设置新字段以及 390px 窄屏无溢出，控制台错误为 0。待实机联调：真实多 Muse 账号群聊、真实 IM 双向回流及真实 Docker + Watchtower 容器滚动更新（本机未部署推远端与发版）。
+- **验证**：Ruff 全仓通过；Python 3.14.7 全量 pytest **1,200 项全部通过**；`tsc --noEmit` 与 Vite 生产构建通过（产物已写入 `src/muse_connect/web/static/`）；隔离 Mock 网关 + Kettu 内置浏览器实机验证 31px 侧边栏、亮/暗与主题切换、3 个模拟 Muse 机器人同群顺序接力协作、`@` 补全、Telegram 群双向绑定保存、Docker Compose 模式更新中心与热备 ZIP 创建、系统设置新字段以及 390px 窄屏无溢出，控制台错误为 0。待实机联调：真实多 Muse 账号群聊、真实 IM 双向回流及真实 Docker + Watchtower 容器滚动更新。
+- **发布**：已升级版本号至 `0.10.0`，推送 `main` 并打标签 `v0.10.0` 触发 [release.yml](.github/workflows/release.yml) 构建前端静态产物与多架构 GHCR 镜像。[v0.10.0 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.10.0) / [与 v0.9.2 对比](https://github.com/znc15/MuseConnect/compare/v0.9.2...v0.10.0)。
 
 ## 2026-12-14 v0.9.2 工具调用可靠性
 

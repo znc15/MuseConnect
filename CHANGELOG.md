@@ -6,9 +6,29 @@
 
 ## [未发布]
 
+### 新增（Added）
+
 ### 修复（Fixed）
 
 ### 变更（Changed）
+
+## [0.10.0] - 2026-12-14
+
+### 新增（Added）
+- **多 Muse 机器人网页群聊**：新增 `/groups` 群聊页面与 `/api/groups/*` 编排接口，支持将多个已登录 Muse 账号拉入同一网页群聊协作。每个成员懒创建专属 Muse 侧边会话，采用增量上下文注入；支持 `@` 提及定向与全员顺序接力（默认）、并行回复、多轮接力（上限 5 轮）和主持人汇总，支持随时停止、独立 SSE 思考态与账号移除保护。
+- **群聊双向 IM 绑定**：网页群聊支持绑定 6 大 IM 平台（QQ OneBot、官方 QQ Bot、Telegram、飞书、钉钉、Discord）的群聊或个人（含 Telegram / 飞书话题）。正向支持逐条同步、仅发总结、手动推送与附件同步；反向支持按群聊提及或前缀、私聊直达回流触发群聊，内置回声防循环、斜杠命令透传与跨群双向路由唯一性保护。
+- **Docker Compose 在线更新、热备份与自动化发布流**：升级「关于与更新」为更新中心，支持运行形态识别、稳定/预览通道、GitHub Token 与 ETag 304 缓存；支持 SQLite Online Backup API 热备 ZIP 创建、下载、删除与自动轮转；新增可选 `docker-compose.updater.yml`（独立 Watchtower HTTP API 隔离 `docker.sock`）与自定义 HMAC Webhook 在线触发更新及重启自动重连；新增 `.github/workflows/release.yml` 自动打包预构建前端、`SHA256SUMS` 与多架构 GHCR 镜像。
+- **Radix UI Colors 6 套主题系统与明暗快捷切换**：内置青苔翠、靛蓝深空、极光紫鸢、暖砂琥珀、石墨极简、绯霞玫瑰 6 套亮/暗双模式主题；顶栏新增一键明暗切换与外观色板弹窗，`index.html` 加入首屏同步初始化脚本消除深色模式闪烁。
+
+### 变更（Changed）
+- **UI 精致化与紧凑侧边栏**：桌面侧边栏导航按钮高度收紧至 31px；全站统一 0.5px 边框、4 级字号（12/14/16/24px，消除 11px）、12px/8px 同心圆圆角与 250ms ease-out 动效，去除卡片左侧彩条与硬编码色值。
+- **数据存储与上传治理**：SQLite 启用 WAL、normal 同步、5 秒锁等待超时与外键约束；新增 `handled_events` 定期裁剪、媒体目录过期清理与受限流式上传（默认 50MB 单文件、10 文件上限）。
+
+### 修复（Fixed）
+- 修复 `settings_manager.py` 中 `api_tool_repeat_limit` 缺少 `0..20` 运行时范围校验的问题，并在系统设置页补齐 `tool_repeat_limit`、`tool_nudge` 及完整更新配置项。
+
+### 升级说明
+备份 `.env` 与 `data/`（也可直接在新版「关于与更新」创建热备 ZIP）后按[升级指南](https://github.com/znc15/MuseConnect/blob/v0.10.0/README.md#升级已有实例)切换。Docker Compose 用户可执行 `docker compose up -d --build`，或拉取预构建 GHCR 镜像并按需叠加 `docker-compose.updater.yml` 启用控制台一键在线更新。
 
 ## [0.9.2] - 2026-12-14
 
@@ -258,6 +278,7 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.10.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.0
 [0.9.2]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.2
 [0.9.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.1
 [0.9.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.0
