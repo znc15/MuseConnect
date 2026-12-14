@@ -202,6 +202,7 @@ class MessageRouter:
         self.push_manager = push_manager or PushConfigManager(settings)
         self.settings_manager = settings_manager
         self.config_store = store
+        self.group_inbound: Callable[[InboundMessage], Awaitable[bool]] | None = None
         self.im_dispatch: Callable[[InboundMessage | ReactionEvent], Awaitable[bool]] | None = None
         self.owns_channel: Callable[[ChannelType], bool] = lambda _: True
         self.save_yolo: Callable[[bool], Awaitable[None]] | None = None
@@ -267,6 +268,10 @@ class MessageRouter:
         )
         key = self._conversation_key(message)
         adapter = self.channels.get(message.channel)
+        # Group bindings can accept a prefix or all messages, even without an @mention.
+        if adapter and (text or message.attachments) and self.group_inbound:
+            if await self.group_inbound(message):
+                return
         if not allowed:
             await self.store.record_activity(
                 level="warn",
@@ -1686,6 +1691,21 @@ class MessageRouter:
             if status.enabled and status.connected:
                 return adapter
         return None
+
+    async def deliver_to_target(
+        self,
+        channel: ChannelType,
+        scope: ChatScope,
+        chat_id: str,
+        text: str,
+        attachments: list[Attachment] | None = None,
+        *,
+        thread_id: str | None = None,
+    ) -> None:
+        adapter = self._connected_adapter(channel)
+        if adapter is None:
+            raise ValueError(f"{channel} 频道未启用或未连接。")
+        await self._deliver(adapter, chat_id, text, attachments, scope=scope, thread_id=thread_id)
 
     async def _deliver_push(
         self,

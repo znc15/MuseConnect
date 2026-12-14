@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -78,7 +79,9 @@ class AccountManager:
         self._expired: set[str] = set()
         self.acp_owners: dict[str, str] = {}
         self._initialized = False
-        service.router.im_dispatch = self.dispatch
+        self.group_account_in_use: Callable[[str], Awaitable[bool]] | None = None
+        self.group_inbound: Callable[[InboundMessage], Awaitable[bool]] | None = None
+        service.router.im_dispatch = self._dispatch_from_router
         service.router.owns_channel = lambda ch: self.routing.current.channel(ch) == PRIMARY
 
     async def close(self):
@@ -213,7 +216,18 @@ class AccountManager:
             else:
                 await watcher.stop()
 
+    async def _dispatch_from_router(self, event: InboundMessage | ReactionEvent) -> bool:
+        # The service router already offered the message to its group hook.
+        if self.service.router.group_inbound is not None:
+            return await self._dispatch_account(event)
+        return await self.dispatch(event)
+
     async def dispatch(self, event: InboundMessage | ReactionEvent) -> bool:
+        if isinstance(event, InboundMessage) and self.group_inbound and await self.group_inbound(event):
+            return True
+        return await self._dispatch_account(event)
+
+    async def _dispatch_account(self, event: InboundMessage | ReactionEvent) -> bool:
         key = self.routing.current.channel(event.channel)
         try:
             if key in self._expired and not (
@@ -651,6 +665,8 @@ class AccountManager:
         async with self._lock:
             records = await self._records()
             self._require(records, key)
+            if self.group_account_in_use and await self.group_account_in_use(key):
+                raise HTTPException(409, "该账号仍在网页群聊中，请先将其移出群聊。")
             self._check_idle(key)
             if key in self.routing.current.targets():
                 raise HTTPException(409, "请先解除此账号的服务、渠道或 API 密钥分配。")
