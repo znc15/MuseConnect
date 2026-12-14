@@ -66,7 +66,7 @@ function Reveal({ children }: { children: ReactNode }) {
       initial={reduce ? false : { opacity: 0, height: 0, overflow: "hidden" }}
       animate={{ opacity: 1, height: "auto", transitionEnd: { overflow: "visible" } }}
       exit={{ opacity: 0, height: 0, overflow: "hidden" }}
-      transition={{ duration: reduce ? 0 : 0.22, ease: [0.2, 0.65, 0.3, 1] }}>
+      transition={{ duration: reduce ? 0 : 0.25, ease: "easeOut" }}>
       {children}
     </motion.div>
   );
@@ -170,7 +170,7 @@ function ProbeResults({ result, draft }: { result: ProxyTestResponse; draft: boo
     <motion.section className="panel proxy-panel proxy-results" aria-label="连通性检测结果"
       initial={reduce ? false : { opacity: 0, y: 6 }}
       animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}
-      transition={{ duration: reduce ? 0 : 0.22 }}>
+      transition={{ duration: reduce ? 0 : 0.25, ease: "easeOut" }}>
       <div className="probe-summary" ref={summary} role="status">
         <Badge tone={result.ok ? "success" : "danger"}>{outcome}</Badge>
         <span className="probe-source">{draft ? "草稿检测" : "生效配置检测"}</span>
@@ -184,9 +184,11 @@ function ProbeResults({ result, draft }: { result: ProxyTestResponse; draft: boo
           // Fail-closed probes return before making a request, with no elapsed time or status.
           const blocked = result.proxy_only && !probe.ok && !probe.via_proxy
             && probe.status_code == null && probe.latency_ms == null;
-          const statusPrefix = `HTTP ${probe.status_code} · `;
-          const detail = probe.status_code != null && probe.detail.startsWith(statusPrefix)
-            ? probe.detail.slice(statusPrefix.length) : probe.detail;
+          const statusPrefix = `HTTP ${probe.status_code}，`;
+          // Older gateways use a spaced separator before the detail.
+          const message = probe.detail.replace(/^(HTTP \d+) \u00b7 /, "$1，");
+          const detail = probe.status_code != null && message.startsWith(statusPrefix)
+            ? message.slice(statusPrefix.length) : message;
           return (
             <li className="probe-row" key={`${probe.scope}:${probe.target_url}`}>
               <span className="probe-indicator" data-ok={probe.ok}>

@@ -5,6 +5,21 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
     <meta name="referrer" content="no-referrer" />
+    <script>
+      (() => {
+        const root = document.documentElement;
+        const palettes = ["teal-sage", "indigo-slate", "iris-mauve", "amber-sand", "graphite", "crimson-mauve"];
+        let theme, palette;
+        try {
+          theme = localStorage.getItem("muse_connect_theme");
+          palette = localStorage.getItem("muse_connect_palette");
+        } catch { /* Use system defaults when storage is unavailable. */ }
+        const dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+        root.classList.toggle("dark", dark);
+        root.style.colorScheme = dark ? "dark" : "light";
+        root.dataset.theme = palettes.includes(palette) ? palette : palettes[0];
+      })();
+    </script>
     <link rel="icon" type="image/svg+xml" href="/muse-connect.svg" />
     <title>MuseConnect 控制台</title>
   </head>

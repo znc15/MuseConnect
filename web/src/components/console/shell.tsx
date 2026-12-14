@@ -1,20 +1,22 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   Activity, BellRing, ChevronRight, Compass, Info, LayoutGrid, LogOut, Menu, MessageSquare,
-  Monitor, Moon, Network, Plug, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun, UsersRound,
+  MessagesSquare, Network, Plug, ShieldCheck, SlidersHorizontal, SquareTerminal, UsersRound,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/motion/button/base";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import type { StreamState } from "@/hooks/use-live-activity";
-import type { Theme } from "@/hooks/use-theme";
+import type { useTheme } from "@/hooks/use-theme";
 import { versionLabel } from "@/lib/presentation";
 import { Mark, StreamIndicator } from "./primitives";
+import { ThemeSwitcher } from "./theme-switcher";
 
 const navGroups = [
   { id: "core", title: "控制台", items: [
     { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
     { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
+    { id: "group-chat", path: "/groups", title: "群聊", icon: MessagesSquare },
     { id: "info", path: "/info", title: "信息查询", icon: Compass },
     { id: "approvals", path: "/approvals", title: "审批管理", icon: ShieldCheck },
     { id: "activity", path: "/activity", title: "实时日志", icon: Activity },
@@ -77,13 +79,7 @@ export function usePage(confirmLeave: () => boolean) {
   };
 }
 
-const themeOptions = [
-  { id: "light", label: "浅色主题", icon: Sun },
-  { id: "dark", label: "深色主题", icon: Moon },
-  { id: "system", label: "跟随系统", icon: Monitor },
-] as const;
-
-interface ShellProps {
+interface ShellProps extends ReturnType<typeof useTheme> {
   children: ReactNode;
   accountMenu: ReactNode;
   page: Page;
@@ -93,13 +89,11 @@ interface ShellProps {
   connectedChannels?: number;
   version: string;
   hasUpdate: boolean;
-  theme: Theme;
-  setTheme: (theme: Theme) => void;
   onLogout?: () => void;
 }
 
 export function Shell({
-  children, accountMenu, page, go, stream, pending, connectedChannels, version, hasUpdate, theme, setTheme, onLogout,
+  children, accountMenu, page, go, stream, pending, connectedChannels, version, hasUpdate, onLogout, ...appearance
 }: ShellProps) {
   const [drawer, setDrawer] = useState(false);
   const workspace = useRef<HTMLElement>(null);
@@ -139,9 +133,7 @@ export function Shell({
             </div>
             {items.map(({ id, path, icon: Icon, title }) => (
               <a key={id} href={path} onClick={(event) => navigate(event, id)} aria-current={id === page ? "page" : undefined}>
-                {id === page && <motion.span className="nav-selection" layoutId={`nav-selection-${scope}-${group}`}
-                  transition={{ type: "spring", stiffness: 420, damping: 36 }} />}
-                <Icon size={17} strokeWidth={1.75} aria-hidden="true" />
+                <Icon size={15} strokeWidth={1.75} aria-hidden="true" />
                 <span>{title}</span>
                 {id === "approvals" && !!pending && <span className="nav-count" aria-label={`${pending} 条待审批`}>{pending}</span>}
               </a>
@@ -149,17 +141,9 @@ export function Shell({
           </div>
         ))}
       </nav>
-      <div className="nav-footer">
-        <div className="theme-control" role="group" aria-label="界面主题">
-          {themeOptions.map(({ id, label, icon: Icon }) => (
-            <Button key={id} variant="ghost" size="icon" aria-label={label} aria-pressed={theme === id} title={label}
-              onClick={() => setTheme(id)} className="theme-option">
-              <Icon size={16} />
-            </Button>
-          ))}
-        </div>
-        {onLogout && <Button variant="ghost" size="sm" className="logout" onClick={onLogout}><LogOut size={16} />退出登录</Button>}
-      </div>
+      {onLogout && <div className="nav-footer">
+        <Button variant="ghost" size="sm" className="logout" onClick={onLogout}><LogOut size={16} />退出登录</Button>
+      </div>}
     </>
   );
 
@@ -189,7 +173,10 @@ export function Shell({
             {accountMenu}
             <StreamIndicator state={stream} />
             <span className="version" aria-label={`版本 ${version}`}>{versionLabel(version)}</span>
-            {hasUpdate && <a className="update-pill" href="/about" onClick={(event) => navigate(event, "about")}>有新版本</a>}
+            {hasUpdate && <a className="update-pill" href="/about" aria-label="有新版本" onClick={(event) => navigate(event, "about")}>
+              <span>有新版本</span><span className="update-short">更新</span>
+            </a>}
+            <ThemeSwitcher {...appearance} />
           </div>
         </header>
         <motion.main ref={workspace} layoutScroll className="workspace-main" id="workspace" tabIndex={-1}>{children}</motion.main>

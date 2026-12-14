@@ -43,7 +43,7 @@ function Gateway({ gateway, channels, account, manage }: {
 }) {
   const cookie = cookieStatus(gateway);
   return (
-    <section className="gateway-panel dark-theme" aria-labelledby="gateway-title">
+    <section className="gateway-panel" aria-labelledby="gateway-title">
       <div className="gateway-head">
         <span className="gateway-icon"><Server size={20} aria-hidden="true" /></span>
         <div>

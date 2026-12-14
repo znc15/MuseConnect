@@ -1,0 +1,262 @@
+@import "@radix-ui/colors/sage.css";
+@import "@radix-ui/colors/sage-dark.css";
+@import "@radix-ui/colors/slate.css";
+@import "@radix-ui/colors/slate-dark.css";
+@import "@radix-ui/colors/mauve.css";
+@import "@radix-ui/colors/mauve-dark.css";
+@import "@radix-ui/colors/sand.css";
+@import "@radix-ui/colors/sand-dark.css";
+@import "@radix-ui/colors/gray.css";
+@import "@radix-ui/colors/gray-dark.css";
+@import "@radix-ui/colors/teal.css";
+@import "@radix-ui/colors/teal-dark.css";
+@import "@radix-ui/colors/indigo.css";
+@import "@radix-ui/colors/indigo-dark.css";
+@import "@radix-ui/colors/iris.css";
+@import "@radix-ui/colors/iris-dark.css";
+@import "@radix-ui/colors/amber.css";
+@import "@radix-ui/colors/amber-dark.css";
+@import "@radix-ui/colors/crimson.css";
+@import "@radix-ui/colors/crimson-dark.css";
+@import "@radix-ui/colors/jade.css";
+@import "@radix-ui/colors/jade-dark.css";
+@import "@radix-ui/colors/tomato.css";
+@import "@radix-ui/colors/tomato-dark.css";
+@import "@radix-ui/colors/black-alpha.css";
+@import "@radix-ui/colors/white-alpha.css";
+
+/* Radix switches the underlying scales on html.dark. */
+:root,
+html[data-theme="teal-sage"] {
+  --neutral-1: var(--sage-1);
+  --neutral-2: var(--sage-2);
+  --neutral-3: var(--sage-3);
+  --neutral-4: var(--sage-4);
+  --neutral-5: var(--sage-5);
+  --neutral-6: var(--sage-6);
+  --neutral-7: var(--sage-7);
+  --neutral-8: var(--sage-8);
+  --neutral-9: var(--sage-9);
+  --neutral-10: var(--sage-10);
+  --neutral-11: var(--sage-11);
+  --neutral-12: var(--sage-12);
+  --accent-1: var(--teal-1);
+  --accent-2: var(--teal-2);
+  --accent-3: var(--teal-3);
+  --accent-4: var(--teal-4);
+  --accent-5: var(--teal-5);
+  --accent-6: var(--teal-6);
+  --accent-7: var(--teal-7);
+  --accent-8: var(--teal-8);
+  --accent-9: var(--teal-9);
+  --accent-10: var(--teal-10);
+  --accent-11: var(--teal-11);
+  --accent-12: var(--teal-12);
+}
+
+html[data-theme="indigo-slate"] {
+  --neutral-1: var(--slate-1);
+  --neutral-2: var(--slate-2);
+  --neutral-3: var(--slate-3);
+  --neutral-4: var(--slate-4);
+  --neutral-5: var(--slate-5);
+  --neutral-6: var(--slate-6);
+  --neutral-7: var(--slate-7);
+  --neutral-8: var(--slate-8);
+  --neutral-9: var(--slate-9);
+  --neutral-10: var(--slate-10);
+  --neutral-11: var(--slate-11);
+  --neutral-12: var(--slate-12);
+  --accent-1: var(--indigo-1);
+  --accent-2: var(--indigo-2);
+  --accent-3: var(--indigo-3);
+  --accent-4: var(--indigo-4);
+  --accent-5: var(--indigo-5);
+  --accent-6: var(--indigo-6);
+  --accent-7: var(--indigo-7);
+  --accent-8: var(--indigo-8);
+  --accent-9: var(--indigo-9);
+  --accent-10: var(--indigo-10);
+  --accent-11: var(--indigo-11);
+  --accent-12: var(--indigo-12);
+}
+
+html[data-theme="iris-mauve"] {
+  --neutral-1: var(--mauve-1);
+  --neutral-2: var(--mauve-2);
+  --neutral-3: var(--mauve-3);
+  --neutral-4: var(--mauve-4);
+  --neutral-5: var(--mauve-5);
+  --neutral-6: var(--mauve-6);
+  --neutral-7: var(--mauve-7);
+  --neutral-8: var(--mauve-8);
+  --neutral-9: var(--mauve-9);
+  --neutral-10: var(--mauve-10);
+  --neutral-11: var(--mauve-11);
+  --neutral-12: var(--mauve-12);
+  --accent-1: var(--iris-1);
+  --accent-2: var(--iris-2);
+  --accent-3: var(--iris-3);
+  --accent-4: var(--iris-4);
+  --accent-5: var(--iris-5);
+  --accent-6: var(--iris-6);
+  --accent-7: var(--iris-7);
+  --accent-8: var(--iris-8);
+  --accent-9: var(--iris-9);
+  --accent-10: var(--iris-10);
+  --accent-11: var(--iris-11);
+  --accent-12: var(--iris-12);
+}
+
+html[data-theme="amber-sand"] {
+  --neutral-1: var(--sand-1);
+  --neutral-2: var(--sand-2);
+  --neutral-3: var(--sand-3);
+  --neutral-4: var(--sand-4);
+  --neutral-5: var(--sand-5);
+  --neutral-6: var(--sand-6);
+  --neutral-7: var(--sand-7);
+  --neutral-8: var(--sand-8);
+  --neutral-9: var(--sand-9);
+  --neutral-10: var(--sand-10);
+  --neutral-11: var(--sand-11);
+  --neutral-12: var(--sand-12);
+  --accent-1: var(--amber-1);
+  --accent-2: var(--amber-2);
+  --accent-3: var(--amber-3);
+  --accent-4: var(--amber-4);
+  --accent-5: var(--amber-5);
+  --accent-6: var(--amber-6);
+  --accent-7: var(--amber-7);
+  --accent-8: var(--amber-8);
+  --accent-9: var(--amber-9);
+  --accent-10: var(--amber-10);
+  --accent-11: var(--amber-11);
+  --accent-12: var(--amber-12);
+}
+
+html[data-theme="graphite"] {
+  --neutral-1: var(--gray-1);
+  --neutral-2: var(--gray-2);
+  --neutral-3: var(--gray-3);
+  --neutral-4: var(--gray-4);
+  --neutral-5: var(--gray-5);
+  --neutral-6: var(--gray-6);
+  --neutral-7: var(--gray-7);
+  --neutral-8: var(--gray-8);
+  --neutral-9: var(--gray-9);
+  --neutral-10: var(--gray-10);
+  --neutral-11: var(--gray-11);
+  --neutral-12: var(--gray-12);
+  --accent-1: var(--slate-1);
+  --accent-2: var(--slate-2);
+  --accent-3: var(--slate-3);
+  --accent-4: var(--slate-4);
+  --accent-5: var(--slate-5);
+  --accent-6: var(--slate-6);
+  --accent-7: var(--slate-7);
+  --accent-8: var(--slate-8);
+  --accent-9: var(--slate-9);
+  --accent-10: var(--slate-10);
+  --accent-11: var(--slate-11);
+  --accent-12: var(--slate-12);
+}
+
+html[data-theme="crimson-mauve"] {
+  --neutral-1: var(--mauve-1);
+  --neutral-2: var(--mauve-2);
+  --neutral-3: var(--mauve-3);
+  --neutral-4: var(--mauve-4);
+  --neutral-5: var(--mauve-5);
+  --neutral-6: var(--mauve-6);
+  --neutral-7: var(--mauve-7);
+  --neutral-8: var(--mauve-8);
+  --neutral-9: var(--mauve-9);
+  --neutral-10: var(--mauve-10);
+  --neutral-11: var(--mauve-11);
+  --neutral-12: var(--mauve-12);
+  --accent-1: var(--crimson-1);
+  --accent-2: var(--crimson-2);
+  --accent-3: var(--crimson-3);
+  --accent-4: var(--crimson-4);
+  --accent-5: var(--crimson-5);
+  --accent-6: var(--crimson-6);
+  --accent-7: var(--crimson-7);
+  --accent-8: var(--crimson-8);
+  --accent-9: var(--crimson-9);
+  --accent-10: var(--crimson-10);
+  --accent-11: var(--crimson-11);
+  --accent-12: var(--crimson-12);
+}
+
+:root {
+  color-scheme: light;
+  --background: var(--neutral-2);
+  --sidebar: var(--neutral-3);
+  --card: var(--neutral-1);
+  --popover-surface: var(--neutral-1);
+  --muted: var(--neutral-3);
+  --foreground: var(--neutral-12);
+  --muted-foreground: var(--neutral-11);
+  --border: var(--neutral-6);
+  --border-strong: var(--neutral-7);
+  /* Step 11 alone falls below AA on light teal and amber tints. */
+  --primary: color-mix(in srgb, var(--accent-11) 70%, var(--accent-12));
+  --primary-foreground: var(--accent-1);
+  --selected: var(--accent-3);
+  --selected-border: var(--accent-6);
+  --ring: var(--accent-9);
+  --success: color-mix(in srgb, var(--jade-11) 75%, var(--jade-12));
+  --success-tint: var(--jade-3);
+  --success-border: var(--jade-6);
+  --warning: color-mix(in srgb, var(--amber-11) 75%, var(--amber-12));
+  --warning-tint: var(--amber-3);
+  --warning-border: var(--amber-6);
+  --destructive: color-mix(in srgb, var(--tomato-11) 75%, var(--tomato-12));
+  --error-tint: var(--tomato-3);
+  --neon: var(--jade-8);
+  --glass-bg: var(--white-a10);
+  --glass-border: var(--black-a2);
+  --glass-strong-bg: var(--white-a12);
+  --glass-thin-bg: var(--white-a8);
+  --panel-shadow: none;
+  --popover-shadow: 0 8px 24px var(--black-a3);
+
+  /* Member identities stay consistent when the console palette changes. */
+  --member-teal-bg: var(--teal-3);
+  --member-teal-fg: var(--teal-12);
+  --member-teal-border: var(--teal-6);
+  --member-indigo-bg: var(--indigo-3);
+  --member-indigo-fg: var(--indigo-12);
+  --member-indigo-border: var(--indigo-6);
+  --member-iris-bg: var(--iris-3);
+  --member-iris-fg: var(--iris-12);
+  --member-iris-border: var(--iris-6);
+  --member-amber-bg: var(--amber-3);
+  --member-amber-fg: var(--amber-12);
+  --member-amber-border: var(--amber-6);
+  --member-crimson-bg: var(--crimson-3);
+  --member-crimson-fg: var(--crimson-12);
+  --member-crimson-border: var(--crimson-6);
+  --member-jade-bg: var(--jade-3);
+  --member-jade-fg: var(--jade-12);
+  --member-jade-border: var(--jade-6);
+}
+
+.dark {
+  color-scheme: dark;
+  --background: var(--neutral-1);
+  --sidebar: var(--neutral-2);
+  --card: var(--neutral-2);
+  --popover-surface: var(--neutral-3);
+  --muted: var(--neutral-4);
+  --border: var(--neutral-5);
+  --border-strong: var(--neutral-7);
+  --primary: var(--accent-11);
+  --selected-border: var(--accent-7);
+  --glass-bg: var(--black-a10);
+  --glass-border: var(--white-a3);
+  --glass-strong-bg: var(--black-a11);
+  --glass-thin-bg: var(--black-a8);
+  --popover-shadow: 0 8px 24px var(--black-a7);
+}

@@ -1,20 +1,10 @@
 @import "tailwindcss";
 @import "tw-animate-css";
-@import "@radix-ui/colors/sage.css";
-@import "@radix-ui/colors/sage-dark.css";
-@import "@radix-ui/colors/teal.css";
-@import "@radix-ui/colors/teal-dark.css";
-@import "@radix-ui/colors/jade.css";
-@import "@radix-ui/colors/jade-dark.css";
-@import "@radix-ui/colors/amber.css";
-@import "@radix-ui/colors/amber-dark.css";
-@import "@radix-ui/colors/tomato.css";
-@import "@radix-ui/colors/tomato-dark.css";
-@import "@radix-ui/colors/black-alpha.css";
-@import "@radix-ui/colors/white-alpha.css";
+@import "./styles/themes.css";
 @import "./styles/console.css";
 @import "./styles/chat.css";
 
+@source not inline("text-[11px]");
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme inline {
@@ -25,7 +15,7 @@
   --color-foreground: var(--foreground);
   --color-card: var(--card);
   --color-card-foreground: var(--foreground);
-  --color-popover: var(--card);
+  --color-popover: var(--popover-surface);
   --color-popover-foreground: var(--foreground);
   --color-primary: var(--primary);
   --color-primary-foreground: var(--primary-foreground);
@@ -43,11 +33,29 @@
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-neon: var(--neon);
+
+  /* Route status utilities used by shared badges, approval cards and toasts through Radix. */
+  --color-black: var(--black-a12);
+  --color-emerald-400: var(--success);
+  --color-emerald-500: var(--success);
+  --color-emerald-600: var(--success);
+  --color-amber-400: var(--warning);
+  --color-amber-500: var(--warning);
+  --color-amber-600: var(--warning);
+  --color-rose-400: var(--destructive);
+  --color-rose-500: var(--destructive);
+  --color-rose-600: var(--destructive);
+  --color-blue-400: var(--primary);
+  --color-blue-500: var(--primary);
+  --color-blue-600: var(--primary);
 }
 
 @theme {
   --radius-xl: 12px;
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --radius-nested: 8px;
+  --default-transition-duration: 250ms;
+  --default-transition-timing-function: ease-out;
+  --ease-out: ease-out;
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   --animate-marquee: marquee 30s linear infinite;
@@ -73,9 +81,9 @@
 }
 @utility glass {
   background: var(--glass-bg);
-  border: 1px solid var(--glass-border);
+  border: 0.5px solid var(--glass-border);
   backdrop-filter: blur(20px) saturate(160%);
-  box-shadow: 0 1px 0 0 rgb(255 255 255 / 0.06) inset, 0 24px 60px -24px rgb(0 0 0 / 0.45);
+  box-shadow: 0 1px 0 0 var(--white-a2) inset, 0 24px 60px -24px var(--black-a8);
 }
 @utility glass-strong {
   background: var(--glass-strong-bg);
@@ -84,35 +92,10 @@
 @utility glass-thin {
   background: var(--glass-thin-bg);
   backdrop-filter: blur(12px);
-  border: 1px solid var(--glass-border);
+  border: 0.5px solid var(--glass-border);
 }
 
 :root {
-  color-scheme: light;
-  --background: var(--sage-2);
-  --sidebar: var(--sage-3);
-  --card: var(--sage-1);
-  --foreground: var(--sage-12);
-  --muted: var(--sage-3);
-  --muted-foreground: var(--sage-11);
-  --primary: color-mix(in srgb, var(--teal-11) 62%, var(--teal-12));
-  --primary-foreground: var(--teal-1);
-  --border: var(--sage-6);
-  --border-strong: var(--sage-8);
-  --ring: var(--teal-9);
-  --success: color-mix(in srgb, var(--jade-11) 75%, var(--jade-12));
-  --warning: color-mix(in srgb, var(--amber-11) 75%, var(--amber-12));
-  --destructive: color-mix(in srgb, var(--tomato-11) 75%, var(--tomato-12));
-  --neon: var(--jade-8);
-  --glass-bg: var(--white-a10);
-  --glass-border: var(--black-a2);
-  --glass-strong-bg: var(--white-a12);
-  --glass-thin-bg: var(--white-a8);
-  --selected: var(--teal-3);
-  --success-tint: var(--jade-3);
-  --warning-tint: var(--amber-3);
-  --error-tint: var(--tomato-3);
-  --panel-shadow: none;
   color: var(--foreground);
   background: var(--background);
   font-family: var(--font-sans);
@@ -121,26 +104,22 @@
   font-synthesis: none;
 }
 
-.dark {
-  color-scheme: dark;
-  --background: var(--sage-1);
-  --sidebar: var(--sage-2);
-  --card: var(--sage-2);
-  --muted: var(--sage-4);
-  --glass-bg: var(--black-a10);
-  --glass-border: var(--white-a3);
-  --glass-strong-bg: var(--black-a11);
-  --glass-thin-bg: var(--black-a8);
-}
-
 body { margin: 0; min-width: 320px; font-size: 14px; }
+/* Shared controls use Tailwind utilities for small labels and outlines. */
+[class~="text-[11px]"], small { font-size: 12px; }
+.border { border-width: 0.5px; }
+.border-t { border-top-width: 0.5px; }
+.border-r { border-right-width: 0.5px; }
+.border-b { border-bottom-width: 0.5px; }
+.border-l { border-left-width: 0.5px; }
+button.rounded-xl, [role="tab"], [data-tabs-indicator] { border-radius: var(--radius-nested); }
 button:not(:disabled) { cursor: pointer; }
 button:disabled { cursor: not-allowed; }
 button, input, textarea, select { font: inherit; }
 ::selection { background: var(--selected); color: var(--foreground); }
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 3px; }
 .technical, time { font-variant-numeric: tabular-nums; }
-.technical { font-family: var(--font-mono); font-size: 0.93em; }
+.technical { font-family: var(--font-mono); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
