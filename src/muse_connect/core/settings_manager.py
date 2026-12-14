@@ -124,7 +124,16 @@ _SECTION_FIELDS = {
         "max_concurrency",
         "retry_max",
     ),
-    "update": {"repo": "update_check_repo"},
+    "update": {
+        "repo": "update_check_repo",
+        "channel": "update_channel",
+        "github_token": "update_github_token",
+        "check_interval_hours": "update_check_interval_hours",
+        "webhook_url": "update_webhook_url",
+        "webhook_secret": "update_webhook_secret",
+        "webhook_mode": "update_webhook_mode",
+        "backup_keep": "update_backup_keep",
+    },
 }
 _FIELD_LABELS = {
     attr: f"{section}.{key}"
@@ -143,7 +152,10 @@ _SECRET_FIELDS = {
     "stt_api_key",
     "tts_api_key",
     "api_keys",
+    "update_github_token",
+    "update_webhook_secret",
 }
+_CLEARABLE_SECRETS = {"update_github_token", "update_webhook_secret"}
 _WEBHOOK_PATHS = {"qq_bot": "/webhooks/qq-bot", "feishu": "/webhooks/feishu"}
 _CHOICES = {
     "onebot_mode": ("reverse", "forward"),
@@ -156,6 +168,8 @@ _CHOICES = {
     "acp_default_mode": ("local_coding", "cloud_muse"),
     "acp_approval_mode": ("ask", "read_only", "auto"),
     "api_default_mode": ("side", "main", "ephemeral"),
+    "update_channel": ("stable", "prerelease"),
+    "update_webhook_mode": ("watchtower", "custom_post"),
 }
 _RANGES = {
     "muse_watch_interval_sec": (0.5, 60.0),
@@ -171,9 +185,12 @@ _RANGES = {
     "api_file_ttl_hours": (1, 720),
     "api_lock_timeout_sec": (1, 900),
     "api_tool_repair_retries": (0, 3),
+    "api_tool_repeat_limit": (0, 20),
     "api_rate_limit_per_min": (0, 6000),
     "api_max_concurrency": (1, 64),
     "api_retry_max": (0, 5),
+    "update_check_interval_hours": (0, 168),
+    "update_backup_keep": (1, 30),
 }
 _ONEBOT_CONNECTION_FIELDS = {"onebot_enabled", "onebot_mode", "onebot_forward_ws_url"}
 _REPO_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -204,6 +221,8 @@ def _validate_value(attr: str, value: Any) -> Any:
         raise ValueError(f"{label} 须为字符串。")
     if attr == "update_check_repo" and not _REPO_PATTERN.fullmatch(value):
         raise ValueError("update.repo 须为 owner/repo 格式，仅使用字母、数字、点、下划线或连字符。")
+    if attr == "update_webhook_url" and value:
+        _validate_http_url(value, "update.webhook_url 须为有效的 http:// 或 https:// 地址。")
     if attr == "tts_api_base_url" and value:
         validate_tts_url(value)
     elif attr == "tts_custom_headers":
@@ -211,6 +230,23 @@ def _validate_value(attr: str, value: Any) -> Any:
     elif attr == "tts_custom_body":
         parse_tts_custom_body(value)
     return value
+
+
+def _validate_http_url(url: str, message: str) -> None:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+        if (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname
+            and (port is None or port > 0)
+            and not parsed.fragment
+            and not any(char.isspace() for char in url)
+        ):
+            return
+    except ValueError:
+        pass
+    raise ValueError(message)
 
 
 def _validate_onebot_connection(values: dict[str, Any]) -> None:
@@ -255,6 +291,15 @@ def _section_patch(section: str, payload: Any, *, preview: bool = False) -> dict
         if attr == "tts_api_key" and not preview and not value.strip():
             continue
         patch[attr] = value
+    for key, attr in fields.items():
+        clear_key = f"clear_{key}"
+        if attr not in _CLEARABLE_SECRETS or clear_key not in payload:
+            continue
+        clear = payload[clear_key]
+        if not isinstance(clear, bool):
+            raise ValueError(f"{section}.{clear_key} 须为布尔值。")
+        if clear:
+            patch[attr] = ""
     if section == "voice" and "clear_tts_api_key" in payload:
         clear = payload["clear_tts_api_key"]
         if not isinstance(clear, bool):

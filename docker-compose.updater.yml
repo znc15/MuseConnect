@@ -1,0 +1,43 @@
+# Optional overlay that enables one-click online updates from the web console.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.updater.yml up -d
+#
+# Only muse-updater mounts the Docker socket. The main muse-connect container
+# keeps running without host daemon access and asks Watchtower over the
+# private updater network instead.
+services:
+  muse-connect:
+    environment:
+      UPDATE_CHANNEL: "${UPDATE_CHANNEL:-stable}"
+      UPDATE_CHECK_INTERVAL_HOURS: "${UPDATE_CHECK_INTERVAL_HOURS:-6}"
+      UPDATE_BACKUP_KEEP: "${UPDATE_BACKUP_KEEP:-5}"
+      UPDATE_WEBHOOK_URL: "${UPDATE_WEBHOOK_URL:-http://muse-updater:8080/v1/update}"
+      UPDATE_WEBHOOK_MODE: "${UPDATE_WEBHOOK_MODE:-watchtower}"
+      UPDATE_WEBHOOK_SECRET: "${UPDATE_WEBHOOK_SECRET:?请先设置 UPDATE_WEBHOOK_SECRET，用于校验更新触发请求}"
+    labels:
+      # Watchtower only restarts containers carrying this label.
+      com.centurylinklabs.watchtower.enable: "true"
+    # Keep the login network from docker-compose.yml: overriding networks
+    # replaces the whole list.
+    networks: [default, login, updater]
+
+  muse-updater:
+    image: containrrr/watchtower:1.7.1
+    environment:
+      # Trigger-only mode: Watchtower never polls, it updates when the web
+      # console posts to /v1/update.
+      WATCHTOWER_HTTP_API_UPDATE: "true"
+      WATCHTOWER_HTTP_API_PERIODIC_POLLS: "false"
+      WATCHTOWER_HTTP_API_TOKEN: "${UPDATE_WEBHOOK_SECRET:?请先设置 UPDATE_WEBHOOK_SECRET，用于校验更新触发请求}"
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_TIMEOUT: "60s"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [updater]
+    restart: unless-stopped
+
+networks:
+  # Watchtower still needs outbound access to pull new images, so this network
+  # stays routable while the API itself is only reachable from muse-connect.
+  updater: {}

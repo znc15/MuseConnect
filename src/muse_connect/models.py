@@ -347,6 +347,17 @@ class PollEventsResult(BaseModel):
     has_in_flight: bool = False
 
 
+DeployMode = Literal["docker", "git_source", "pip"]
+UpdateChannel = Literal["stable", "prerelease"]
+UpdateWebhookMode = Literal["watchtower", "custom_post"]
+
+
+class ReleaseAsset(BaseModel):
+    name: str
+    size: int = 0
+    download_url: str = ""
+
+
 class UpdateCheckResult(BaseModel):
     current_version: str
     latest_version: str | None = None
@@ -357,6 +368,41 @@ class UpdateCheckResult(BaseModel):
     release_notes: str = ""
     checked_at: datetime = Field(default_factory=utc_now)
     error: str | None = None
+    channel: UpdateChannel = "stable"
+    deploy_mode: DeployMode = "git_source"
+    webhook_configured: bool = False
+    webhook_mode: UpdateWebhookMode = "watchtower"
+    upgrade_command: str = ""
+    assets: list[ReleaseAsset] = Field(default_factory=list)
+
+
+class BackupInfo(BaseModel):
+    backup_id: str
+    filename: str
+    version: str
+    size_bytes: int
+    created_at: datetime
+    note: str = ""
+
+
+class UpdateJobStatus(BaseModel):
+    state: Literal[
+        "idle",
+        "preflight",
+        "backing_up",
+        "triggering",
+        "waiting_restart",
+        "completed",
+        "failed",
+    ] = "idle"
+    deploy_mode: DeployMode = "git_source"
+    target_version: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    backup_id: str | None = None
+    message: str = ""
+    error: str | None = None
+    logs: list[str] = Field(default_factory=list)
 
 
 class AboutInfo(BaseModel):
@@ -374,3 +420,6 @@ class AboutInfo(BaseModel):
     started_at: datetime = Field(default_factory=utc_now)
     enabled_channels: list[str] = Field(default_factory=list)
     connected_channels: list[str] = Field(default_factory=list)
+    deploy_mode: DeployMode = "git_source"
+    update_channel: UpdateChannel = "stable"
+    webhook_configured: bool = False

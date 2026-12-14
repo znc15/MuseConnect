@@ -168,8 +168,28 @@ class Settings(BaseSettings):
     discord_allowed_users: str = Field(default="", alias="DISCORD_ALLOWED_USERS")
     discord_allowed_groups: str = Field(default="", alias="DISCORD_ALLOWED_GROUPS")
 
-    # Update checker
+    # Update checker & online updater
     update_check_repo: str = Field(default="znc15/MuseConnect", alias="UPDATE_CHECK_REPO")
+    update_channel: Literal["stable", "prerelease"] = Field(
+        default="stable", alias="UPDATE_CHANNEL"
+    )
+    update_github_token: str = Field(default="", alias="UPDATE_GITHUB_TOKEN", repr=False)
+    update_check_interval_hours: int = Field(
+        default=6, alias="UPDATE_CHECK_INTERVAL_HOURS", ge=0, le=168
+    )
+    update_webhook_url: str = Field(default="", alias="UPDATE_WEBHOOK_URL")
+    update_webhook_secret: str = Field(default="", alias="UPDATE_WEBHOOK_SECRET", repr=False)
+    update_webhook_mode: Literal["watchtower", "custom_post"] = Field(
+        default="watchtower", alias="UPDATE_WEBHOOK_MODE"
+    )
+    update_backup_keep: int = Field(default=5, alias="UPDATE_BACKUP_KEEP", ge=1, le=30)
+
+    # Media retention & upload limits
+    media_retention_hours: int = Field(default=72, alias="MEDIA_RETENTION_HOURS", ge=0, le=8760)
+    upload_max_file_bytes: int = Field(
+        default=52428800, alias="UPLOAD_MAX_FILE_BYTES", ge=1048576, le=536870912
+    )
+    upload_max_files: int = Field(default=10, alias="UPLOAD_MAX_FILES", ge=1, le=50)
 
     # ACP v1 (Agent Client Protocol) & Remote Bridge
     acp_enabled: bool = Field(default=True, alias="ACP_ENABLED")
@@ -221,6 +241,10 @@ class Settings(BaseSettings):
     @property
     def media_dir(self) -> Path:
         return self.data_dir / "media"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.data_dir / "backups"
 
     @property
     def effective_proxy(self) -> str | None:

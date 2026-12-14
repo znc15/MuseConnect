@@ -185,7 +185,18 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "max_concurrency": 8,
             "retry_max": 2,
         },
-        "update": {"repo": "znc15/MuseConnect"},
+        "update": {
+            "repo": "znc15/MuseConnect",
+            "channel": "stable",
+            "github_token": "",
+            "has_github_token": False,
+            "check_interval_hours": 6,
+            "webhook_url": "",
+            "webhook_secret": "",
+            "has_webhook_secret": False,
+            "webhook_mode": "watchtower",
+            "backup_keep": 5,
+        },
     }
 
 
