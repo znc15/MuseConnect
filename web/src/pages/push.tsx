@@ -63,7 +63,7 @@ const changeLabels = {
 };
 
 function hasTopic({ channel, scope }: AddressDraft) {
-  return (channel === "telegram" || channel === "feishu") && scope === "group";
+  return (channel === "telegram" || channel === "feishu" || channel === "slack") && scope === "group";
 }
 
 function addressPayload(value: AddressDraft): Address {
@@ -275,13 +275,15 @@ function AddressFields({ value, busy, onChange, children }: {
         onChange={(channel) => update({ channel })} />
       <ConsoleSelect label="会话范围" value={value.scope} options={scopeOptions} disabled={busy}
         onChange={(scope) => update({ scope })} />
-      <Input label="Chat ID" required value={value.chat_id} readOnly={busy} placeholder="用户 ID 或群号"
-        autoComplete="off" autoCapitalize="off" spellCheck={false} pattern="[^:]+"
+      <Input label="Chat ID" required value={value.chat_id} readOnly={busy}
+        placeholder={value.channel === "matrix" ? "!room:server 或 @user:server" : "用户 ID 或群号"}
+        autoComplete="off" autoCapitalize="off" spellCheck={false}
+        pattern={value.channel === "matrix" ? "\\S+" : "[^:]+"}
         title="请输入有效的聊天 ID" classNames={fieldClasses} onChange={(chat_id) => update({ chat_id })} />
       {hasTopic(value) && <Input label="话题 ID（选填）" value={value.thread_id} readOnly={busy}
         inputMode={telegramTopic ? "numeric" : undefined} autoComplete="off" spellCheck={false}
         pattern={telegramTopic ? "\\s*(?:\\d*[1-9]\\d*)?\\s*" : "\\s*(?:[^:\\s]+)?\\s*"}
-        title={telegramTopic ? "请输入正整数话题 ID" : "请输入飞书话题 ID"}
+        title={telegramTopic ? "请输入正整数话题 ID" : "请输入有效的话题 ID"}
         classNames={fieldClasses} onChange={(thread_id) => update({ thread_id })} />}
       {children}
     </div>

@@ -95,7 +95,8 @@ class Settings(BaseSettings):
     # Proactive push
     proactive_push_enabled: bool = Field(default=True, alias="PROACTIVE_PUSH_ENABLED")
     proactive_push_targets: str = Field(
-        default="qq,qq_bot,telegram,feishu,dingtalk,discord", alias="PROACTIVE_PUSH_TARGETS"
+        default="qq,qq_bot,telegram,feishu,dingtalk,discord,wecom,slack,matrix,whatsapp,line",
+        alias="PROACTIVE_PUSH_TARGETS",
     )
     proactive_push_routes: str = Field(default="", alias="PROACTIVE_PUSH_ROUTES")
     proactive_forward_mode: str = Field(default="all_unhandled", alias="PROACTIVE_FORWARD_MODE")
@@ -167,6 +168,54 @@ class Settings(BaseSettings):
     discord_admin_users: str = Field(default="", alias="DISCORD_ADMIN_USERS")
     discord_allowed_users: str = Field(default="", alias="DISCORD_ALLOWED_USERS")
     discord_allowed_groups: str = Field(default="", alias="DISCORD_ALLOWED_GROUPS")
+
+    # WeCom (Enterprise WeChat self-built app)
+    wecom_enabled: bool = Field(default=False, alias="WECOM_ENABLED")
+    wecom_corp_id: str = Field(default="", alias="WECOM_CORP_ID")
+    wecom_agent_id: str = Field(default="", alias="WECOM_AGENT_ID")
+    wecom_secret: str = Field(default="", alias="WECOM_SECRET")
+    wecom_token: str = Field(default="", alias="WECOM_TOKEN")
+    wecom_encoding_aes_key: str = Field(default="", alias="WECOM_ENCODING_AES_KEY")
+    wecom_admin_users: str = Field(default="", alias="WECOM_ADMIN_USERS")
+    wecom_allowed_users: str = Field(default="", alias="WECOM_ALLOWED_USERS")
+    wecom_allowed_groups: str = Field(default="", alias="WECOM_ALLOWED_GROUPS")
+
+    # Slack (Socket Mode + Web API)
+    slack_enabled: bool = Field(default=False, alias="SLACK_ENABLED")
+    slack_bot_token: str = Field(default="", alias="SLACK_BOT_TOKEN")
+    slack_app_token: str = Field(default="", alias="SLACK_APP_TOKEN")
+    slack_admin_users: str = Field(default="", alias="SLACK_ADMIN_USERS")
+    slack_allowed_users: str = Field(default="", alias="SLACK_ALLOWED_USERS")
+    slack_allowed_groups: str = Field(default="", alias="SLACK_ALLOWED_GROUPS")
+
+    # Matrix (Client-Server API v3 /sync)
+    matrix_enabled: bool = Field(default=False, alias="MATRIX_ENABLED")
+    matrix_homeserver: str = Field(default="https://matrix.org", alias="MATRIX_HOMESERVER")
+    matrix_user_id: str = Field(default="", alias="MATRIX_USER_ID")
+    matrix_access_token: str = Field(default="", alias="MATRIX_ACCESS_TOKEN")
+    matrix_auto_join: bool = Field(default=True, alias="MATRIX_AUTO_JOIN")
+    matrix_admin_users: str = Field(default="", alias="MATRIX_ADMIN_USERS")
+    matrix_allowed_users: str = Field(default="", alias="MATRIX_ALLOWED_USERS")
+    matrix_allowed_groups: str = Field(default="", alias="MATRIX_ALLOWED_GROUPS")
+
+    # WhatsApp Cloud API (Meta Graph API + Webhook)
+    whatsapp_enabled: bool = Field(default=False, alias="WHATSAPP_ENABLED")
+    whatsapp_phone_number_id: str = Field(default="", alias="WHATSAPP_PHONE_NUMBER_ID")
+    whatsapp_access_token: str = Field(default="", alias="WHATSAPP_ACCESS_TOKEN")
+    whatsapp_verify_token: str = Field(default="", alias="WHATSAPP_VERIFY_TOKEN")
+    whatsapp_app_secret: str = Field(default="", alias="WHATSAPP_APP_SECRET")
+    whatsapp_api_version: str = Field(default="v21.0", alias="WHATSAPP_API_VERSION")
+    whatsapp_admin_users: str = Field(default="", alias="WHATSAPP_ADMIN_USERS")
+    whatsapp_allowed_users: str = Field(default="", alias="WHATSAPP_ALLOWED_USERS")
+    whatsapp_allowed_groups: str = Field(default="", alias="WHATSAPP_ALLOWED_GROUPS")
+
+    # LINE Messaging API (Webhook + Reply/Push API)
+    line_enabled: bool = Field(default=False, alias="LINE_ENABLED")
+    line_channel_access_token: str = Field(default="", alias="LINE_CHANNEL_ACCESS_TOKEN")
+    line_channel_secret: str = Field(default="", alias="LINE_CHANNEL_SECRET")
+    line_admin_users: str = Field(default="", alias="LINE_ADMIN_USERS")
+    line_allowed_users: str = Field(default="", alias="LINE_ALLOWED_USERS")
+    line_allowed_groups: str = Field(default="", alias="LINE_ALLOWED_GROUPS")
 
     # Update checker & online updater
     update_check_repo: str = Field(default="znc15/MuseConnect", alias="UPDATE_CHECK_REPO")
@@ -328,6 +377,66 @@ class Settings(BaseSettings):
     @property
     def discord_groups(self) -> set[str]:
         return _parse_csv_set(self.discord_allowed_groups)
+
+    @property
+    def wecom_admins(self) -> set[str]:
+        return _parse_csv_set(self.wecom_admin_users)
+
+    @property
+    def wecom_users(self) -> set[str]:
+        return self.wecom_admins | _parse_csv_set(self.wecom_allowed_users)
+
+    @property
+    def wecom_groups(self) -> set[str]:
+        return _parse_csv_set(self.wecom_allowed_groups)
+
+    @property
+    def slack_admins(self) -> set[str]:
+        return _parse_csv_set(self.slack_admin_users)
+
+    @property
+    def slack_users(self) -> set[str]:
+        return self.slack_admins | _parse_csv_set(self.slack_allowed_users)
+
+    @property
+    def slack_groups(self) -> set[str]:
+        return _parse_csv_set(self.slack_allowed_groups)
+
+    @property
+    def matrix_admins(self) -> set[str]:
+        return _parse_csv_set(self.matrix_admin_users)
+
+    @property
+    def matrix_users(self) -> set[str]:
+        return self.matrix_admins | _parse_csv_set(self.matrix_allowed_users)
+
+    @property
+    def matrix_groups(self) -> set[str]:
+        return _parse_csv_set(self.matrix_allowed_groups)
+
+    @property
+    def whatsapp_admins(self) -> set[str]:
+        return _parse_csv_set(self.whatsapp_admin_users)
+
+    @property
+    def whatsapp_users(self) -> set[str]:
+        return self.whatsapp_admins | _parse_csv_set(self.whatsapp_allowed_users)
+
+    @property
+    def whatsapp_groups(self) -> set[str]:
+        return _parse_csv_set(self.whatsapp_allowed_groups)
+
+    @property
+    def line_admins(self) -> set[str]:
+        return _parse_csv_set(self.line_admin_users)
+
+    @property
+    def line_users(self) -> set[str]:
+        return self.line_admins | _parse_csv_set(self.line_allowed_users)
+
+    @property
+    def line_groups(self) -> set[str]:
+        return _parse_csv_set(self.line_allowed_groups)
 
     def ensure_dirs(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)

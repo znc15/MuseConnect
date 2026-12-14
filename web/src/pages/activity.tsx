@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, AudioLines, CircleAlert, Download, Globe, KeyRound, LoaderCircle, MessageSquare, Pause,
-  Play, RadioTower, RefreshCw, Search, ShieldCheck, SquareTerminal, Waypoints,
+  Activity, AudioLines, ChevronLeft, ChevronRight, CircleAlert, Download, Globe, KeyRound,
+  LoaderCircle, MessageSquare, Pause, Play, RadioTower, RefreshCw, Search, ShieldCheck,
+  SquareTerminal, Waypoints,
 } from "lucide-react";
 import { AgentActivity, type AgentActivityItem } from "@/components/agents/agent-activity";
 import { Button } from "@/components/motion/button/base";
@@ -11,7 +12,7 @@ import { ConsoleSelect } from "@/components/console/select";
 import { activityKey, type useLiveActivity } from "@/hooks/use-live-activity";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import { imChannels } from "@/lib/channels";
-import type { ActivityEvent } from "@/lib/contracts";
+import type { ActivityEvent, ActivityPage as ActivityPageData } from "@/lib/contracts";
 import { channelLabel, dayLabel, stampLabel, timeLabel } from "@/lib/presentation";
 
 const kinds = {
@@ -33,7 +34,7 @@ const levelOptions = [["all", "全部级别"], ["issues", "警告和错误"], ["
   ["success", "成功"], ["info", "信息"]] as const;
 const ranges = [["all", "全部时间"], ["1", "最近 1 小时"], ["24", "最近 24 小时"], ["168", "最近 7 天"]] as const;
 const channels = [["all", "全部渠道"], ["web", "网页"], ...imChannels.map((ch) => [ch, channelLabel(ch)] as const)] as const;
-const pageSize = 50;
+const pageSizeOptions = [["20", "20 条/页"], ["30", "30 条/页"], ["50", "50 条/页"], ["100", "100 条/页"]] as const;
 
 function diagnostics(event: ActivityEvent) {
   const meta = event.metadata;
@@ -49,6 +50,18 @@ function diagnostics(event: ActivityEvent) {
     meta.retry_sec ? `${meta.retry_sec} 秒后可重试` : "",
     typeof meta.sent_count === "number" && `已发送 ${meta.sent_count}，失败 ${meta.failed_count ?? 0}`,
   ].filter(Boolean);
+}
+
+function matchesFilter(
+  e: ActivityEvent,
+  { filter, level, channel, query }: { filter: string; level: string; channel: string; query: string },
+) {
+  if (filter !== "all" && (filter === "error" ? e.level !== "error" : e.kind !== filter)) return false;
+  if (level !== "all" && (level === "issues" ? e.level !== "error" && e.level !== "warn" : level !== e.level)) return false;
+  if (channel !== "all" && e.channel !== channel && !e.metadata?.targets?.some((t) => t.channel === channel)) return false;
+  const needle = query.trim().toLowerCase();
+  return !needle || [e.title, e.detail, e.channel, e.session_id, e.metadata?.code, levels[e.level], ...diagnostics(e)]
+    .join(" ").toLowerCase().includes(needle);
 }
 
 function LogEntry({ event }: { event: ActivityEvent }) {
@@ -83,65 +96,121 @@ export function ActivityPage({ live, api, notify }: {
 }) {
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [level, setLevel] = useState("all");
   const [channel, setChannel] = useState("all");
   const [range, setRange] = useState("all");
-  const [now, setNow] = useState(Date.now);
-  const [paused, setPaused] = useState<{ events: ActivityEvent[]; at: number }>();
-  const [shown, setShown] = useState(pageSize);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
+  const [paused, setPaused] = useState(false);
+  const [pageData, setPageData] = useState<ActivityPageData>();
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
   const [saving, setSaving] = useState(false);
   const [exportError, setExportError] = useState("");
+  const [reloadTick, setReloadTick] = useState(0);
   const download = useRef<AbortController>(null);
+  const seenLiveKey = useRef("");
+
   useEffect(() => () => download.current?.abort(), []);
   useEffect(() => {
-    setShown(pageSize);
-    setExportError("");
-  }, [filter, level, query, channel, range]);
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 240);
+    return () => window.clearTimeout(timer);
+  }, [query]);
   useEffect(() => {
-    if (range === "all" || paused) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 30_000);
-    return () => window.clearInterval(timer);
-  }, [range, paused]);
+    setPage(1);
+    setExportError("");
+  }, [filter, level, debouncedQuery, channel, range, pageSize]);
 
-  const events = paused?.events ?? live.events;
-  const since = range === "all" ? 0 : (paused?.at ?? now) - Number(range) * 3_600_000;
-  const filtered = !!query.trim() || [level, channel, range, filter].some((v) => v !== "all");
-  const matches = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    return events.filter((e) => {
-      if (filter !== "all" && (filter === "error" ? e.level !== "error" : e.kind !== filter)) return false;
-      if (level !== "all" && (level === "issues" ? e.level !== "error" && e.level !== "warn" : level !== e.level)) return false;
-      if (channel !== "all" && e.channel !== channel && !e.metadata?.targets?.some((t) => t.channel === channel)) return false;
-      if (since && Date.parse(e.created_at) < since) return false;
-      return !needle || [e.title, e.detail, e.channel, e.session_id, e.metadata?.code, levels[e.level], ...diagnostics(e)]
-        .join(" ").toLowerCase().includes(needle);
+  const sinceHours = range === "all" ? undefined : Number(range);
+
+  const fetchPage = useCallback((signal?: AbortSignal) => {
+    setLoading(true);
+    setLoadError("");
+    void api.activitiesPage({
+      page,
+      pageSize,
+      kind: filter,
+      level,
+      channel,
+      q: debouncedQuery,
+      sinceHours,
+    }, signal).then(
+      (result) => {
+        if (signal?.aborted) return;
+        setPageData(result);
+        if (result.page !== page) setPage(result.page);
+      },
+      (error: unknown) => {
+        if (!signal?.aborted) setLoadError(errorText(error, "读取日志失败。"));
+      },
+    ).finally(() => {
+      if (!signal?.aborted) setLoading(false);
     });
-  }, [events, filter, level, channel, since, query]);
-  const errors = matches.filter((e) => e.level === "error").length;
-  const warnings = matches.filter((e) => e.level === "warn").length;
-  const items = useMemo<AgentActivityItem[]>(() => matches.slice(0, shown)
-    .map((event) => ({ id: activityKey(event), type: "text", content: <LogEntry event={event} /> })), [matches, shown]);
+  }, [api, page, pageSize, filter, level, channel, debouncedQuery, sinceHours]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchPage(controller.signal);
+    return () => controller.abort();
+  }, [fetchPage, reloadTick, live.reconnects]);
+
+  // Prepend matching real-time SSE events only on Page 1 while unpaused.
+  const latestEvent = live.events[0];
+  useEffect(() => {
+    if (!latestEvent) return;
+    const key = activityKey(latestEvent);
+    if (seenLiveKey.current === key) return;
+    seenLiveKey.current = key;
+    if (paused || page !== 1 || loading) return;
+    if (!matchesFilter(latestEvent, { filter, level, channel, query: debouncedQuery })) return;
+    setPageData((prev) => {
+      if (!prev) return prev;
+      if (prev.activities.some((item) => activityKey(item) === key)) return prev;
+      const nextTotal = prev.total + 1;
+      return {
+        ...prev,
+        activities: [latestEvent, ...prev.activities].slice(0, prev.page_size),
+        total: nextTotal,
+        total_pages: Math.max(1, Math.ceil(nextTotal / prev.page_size)),
+        has_more: nextTotal > prev.page_size,
+        errors: prev.errors + (latestEvent.level === "error" ? 1 : 0),
+        warnings: prev.warnings + (latestEvent.level === "warn" ? 1 : 0),
+      };
+    });
+  }, [latestEvent, paused, page, loading, filter, level, channel, debouncedQuery]);
+
+  const rows = pageData?.activities ?? [];
+  const total = pageData?.total ?? 0;
+  const totalPages = pageData?.total_pages ?? 1;
+  const errors = pageData?.errors ?? 0;
+  const warnings = pageData?.warnings ?? 0;
+  const filtered = !!debouncedQuery.trim() || [level, channel, range, filter].some((v) => v !== "all");
+  const items = useMemo<AgentActivityItem[]>(() => rows
+    .map((event) => ({ id: activityKey(event), type: "text", content: <LogEntry event={event} /> })), [rows]);
 
   function reset() {
-    setQuery(""); setFilter("all"); setLevel("all"); setRange("all"); setChannel("all");
+    setQuery(""); setDebouncedQuery(""); setFilter("all"); setLevel("all"); setRange("all"); setChannel("all"); setPage(1);
   }
 
   function reload() {
-    setPaused(undefined);
+    setPaused(false);
     setExportError("");
-    live.reloadHistory.current();
+    setReloadTick((tick) => tick + 1);
   }
 
   async function exportLogs() {
-    if (saving || !matches.length) return;
+    if (saving || !total) return;
     const controller = new AbortController();
     download.current = controller;
     setSaving(true);
     setExportError("");
     try {
-      await api.exportLogs(matches.flatMap(({ id }) => id === null ? [] : [id]), controller.signal);
-      if (!controller.signal.aborted) notify({ title: `已导出 ${matches.length} 条脱敏日志`, status: "success" });
+      const count = await api.exportFilteredLogs(
+        { kind: filter, level, channel, q: debouncedQuery, sinceHours },
+        controller.signal,
+      );
+      if (!controller.signal.aborted) notify({ title: `已导出 ${count} 条脱敏日志`, status: "success" });
     } catch (error) {
       if (!controller.signal.aborted) setExportError(errorText(error, "导出失败，请重新加载日志。"));
     } finally {
@@ -152,14 +221,14 @@ export function ActivityPage({ live, api, notify }: {
   return (
     <div className="page logs-page">
       <PageHeading title="实时日志">
-        <Button variant="ghost" size="icon" aria-label="刷新日志" title="刷新日志" onClick={reload} disabled={live.historyLoading}>
-          <RefreshCw size={16} className={live.historyLoading ? "motion-safe:animate-spin" : ""} />
+        <Button variant="ghost" size="icon" aria-label="刷新日志" title="刷新日志" onClick={reload} disabled={loading}>
+          <RefreshCw size={16} className={loading ? "motion-safe:animate-spin" : ""} />
         </Button>
-        <Button variant="outline" size="sm" className="action-button" disabled={live.historyLoading}
-          onClick={() => setPaused(paused ? undefined : { events: live.events, at: Date.now() })}>
+        <Button variant="outline" size="sm" className="action-button" disabled={loading}
+          onClick={() => setPaused((current) => !current)}>
           {paused ? <><Play size={15} />继续更新</> : <><Pause size={15} />暂停更新</>}
         </Button>
-        <Button size="sm" className="action-button" disabled={saving || live.historyLoading || !matches.length}
+        <Button size="sm" className="action-button" disabled={saving || loading || !total}
           onClick={() => void exportLogs()} title="下载筛选结果和运行状态（JSON）">
           {saving ? <LoaderCircle size={15} className="motion-safe:animate-spin" /> : <Download size={15} />}
           导出脱敏日志
@@ -183,23 +252,36 @@ export function ActivityPage({ live, api, notify }: {
           {filters.map(({ id, name }) => <TabsTrigger value={id} key={id}>{name}</TabsTrigger>)}
         </TabsList>
         <TabsContent value={filter} className="tab-body">
-          {live.historyError && <Trouble retry={reload}>{live.historyError}</Trouble>}
+          {loadError && <Trouble retry={reload}>{loadError}</Trouble>}
           {exportError && <Trouble retry={reload}>{exportError}</Trouble>}
           {filtered && <Button className="log-clear" size="sm" variant="ghost" onClick={reset}>清除筛选</Button>}
           {items.length ? <>
             <AgentActivity items={items} status="complete" defaultOpen
               summary={<span className="log-summary">
                 {paused && <span>已暂停</span>}
-                <strong>{matches.length} 条日志</strong>
+                <strong>共 {total} 条日志</strong>
                 {!!errors && <span className="event-level" data-level="error">{errors} 错误</span>}
                 {!!warnings && <span className="event-level" data-level="warn">{warnings} 警告</span>}
               </span>}
               maxHeight={Number.POSITIVE_INFINITY} className="panel log-panel" contentClassName="log-list" />
-            {matches.length > shown && <Button size="sm" variant="outline" className="log-more"
-              onClick={() => setShown(shown + pageSize)}>加载更多（{shown} / {matches.length}）</Button>}
+            <nav className="pagination-bar" aria-label="日志分页">
+              <span className="pagination-info">第 {page} / {totalPages} 页，共 {total} 条</span>
+              <div className="pagination-controls">
+                <ConsoleSelect label="每页条数" value={String(pageSize)} options={pageSizeOptions}
+                  disabled={loading} onChange={(value) => setPageSize(Number(value))} />
+                <Button variant="outline" size="sm" className="action-button" disabled={loading || page <= 1}
+                  onClick={() => setPage((current) => Math.max(1, current - 1))} aria-label="上一页">
+                  <ChevronLeft size={14} aria-hidden="true" />上一页
+                </Button>
+                <Button variant="outline" size="sm" className="action-button" disabled={loading || page >= totalPages}
+                  onClick={() => setPage((current) => Math.min(totalPages, current + 1))} aria-label="下一页">
+                  下一页<ChevronRight size={14} aria-hidden="true" />
+                </Button>
+              </div>
+            </nav>
           </>
-            : live.historyLoading ? <Busy>正在载入日志</Busy>
-              : !live.historyError && <EmptyState icon={<Activity size={23} />}
+            : loading ? <Busy>正在载入日志</Busy>
+              : !loadError && <EmptyState icon={<Activity size={23} />}
                 title={filtered ? "没有符合条件的日志" : "暂无活动日志"} />}
         </TabsContent>
       </Tabs>

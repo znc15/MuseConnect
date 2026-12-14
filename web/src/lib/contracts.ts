@@ -1,4 +1,15 @@
-export type ImChannel = "qq" | "qq_bot" | "telegram" | "feishu" | "dingtalk" | "discord";
+export type ImChannel =
+  | "qq"
+  | "qq_bot"
+  | "telegram"
+  | "feishu"
+  | "dingtalk"
+  | "discord"
+  | "wecom"
+  | "slack"
+  | "matrix"
+  | "whatsapp"
+  | "line";
 export type ChannelType = ImChannel | "web";
 export type SessionId = string | null;
 export type TtsProvider = "edge" | "cartesia" | "openai" | "elevenlabs" | "custom";
@@ -138,6 +149,48 @@ export interface SettingsView {
     discord: ImAccessSettings & {
       bot_token: string;
       has_bot_token: boolean;
+    };
+    wecom: ImAccessSettings & {
+      corp_id: string;
+      agent_id: string;
+      secret: string;
+      has_secret: boolean;
+      token: string;
+      has_token: boolean;
+      encoding_aes_key: string;
+      has_encoding_aes_key: boolean;
+      webhook_path: string;
+    };
+    slack: ImAccessSettings & {
+      bot_token: string;
+      has_bot_token: boolean;
+      app_token: string;
+      has_app_token: boolean;
+    };
+    matrix: ImAccessSettings & {
+      homeserver: string;
+      user_id: string;
+      access_token: string;
+      has_access_token: boolean;
+      auto_join: boolean;
+    };
+    whatsapp: ImAccessSettings & {
+      phone_number_id: string;
+      access_token: string;
+      has_access_token: boolean;
+      verify_token: string;
+      has_verify_token: boolean;
+      app_secret: string;
+      has_app_secret: boolean;
+      api_version: string;
+      webhook_path: string;
+    };
+    line: ImAccessSettings & {
+      channel_access_token: string;
+      has_channel_access_token: boolean;
+      channel_secret: string;
+      has_channel_secret: boolean;
+      webhook_path: string;
     };
   };
   voice: {
@@ -464,6 +517,10 @@ export interface CompatStatus {
   models: { id: string; mode: CompatMode | "default"; description: string }[];
   endpoints: string[];
   sessions: CompatSession[];
+  sessions_total?: number;
+  sessions_page?: number;
+  sessions_page_size?: number;
+  sessions_total_pages?: number;
   files: { count: number; bytes: number };
   stats: {
     requests_total: number;
@@ -865,4 +922,15 @@ export interface ActivityEvent {
     failed_count?: number;
     targets?: { channel: string; ok: boolean }[];
   };
+}
+
+export interface ActivityPage {
+  activities: ActivityEvent[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  has_more: boolean;
+  errors: number;
+  warnings: number;
 }

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { errorText, LOG_LIMIT, type ConsoleApi } from "@/lib/api";
+import { errorText, type ConsoleApi } from "@/lib/api";
 import type { ActivityEvent, SessionId } from "@/lib/contracts";
+
+const LIVE_FEED_LIMIT = 30;
 
 export type StreamState = "connecting" | "live" | "reconnecting";
 export const sessionKey = (id: SessionId) => id === null ? "main" : `side:${id}`;
@@ -16,14 +18,14 @@ function mergeEvents(history: ActivityEvent[], live: ActivityEvent[]) {
   for (const event of [...history, ...live]) unique.set(activityKey(event), event);
   return [...unique.values()].sort((a, b) =>
     Date.parse(b.created_at) - Date.parse(a.created_at) || (b.id ?? 0) - (a.id ?? 0),
-  ).slice(0, LOG_LIMIT);
+  ).slice(0, LIVE_FEED_LIMIT);
 }
 
 export function useLiveActivity(
   api: ConsoleApi,
   onActivity: (event: ActivityEvent) => void,
   onReconnect: () => void,
-  expanded: boolean,
+  _expanded: boolean,
 ) {
   const [events, setEvents] = useState<ActivityEvent[]>([]);
   const [state, setState] = useState<StreamState>("connecting");
@@ -33,14 +35,6 @@ export function useLiveActivity(
   const [sessionRevision, setSessionRevision] = useState(0);
   const [chatCursors, setChatCursors] = useState<Record<string, string>>({});
   const reloadHistory = useRef<() => void>(() => {});
-  const limit = useRef(expanded ? LOG_LIMIT : 100);
-
-  useEffect(() => {
-    if (expanded && limit.current !== LOG_LIMIT) {
-      limit.current = LOG_LIMIT;
-      reloadHistory.current();
-    }
-  }, [expanded]);
 
   useEffect(() => {
     let source: EventSource;
@@ -61,7 +55,7 @@ export function useLiveActivity(
       buffered = receivedDuringRead;
       setHistoryLoading(true);
       setHistoryError("");
-      void api.activities(current.signal, limit.current).then(
+      void api.activities(current.signal, LIVE_FEED_LIMIT).then(
         (history) => {
           // The server's snapshot replaces the old window. Only events that
           // raced this read need merging, including after a Mock restart.
@@ -103,7 +97,7 @@ export function useLiveActivity(
         if (!event || typeof event.created_at !== "string" || typeof event.title !== "string") return;
         if (buffered) {
           buffered.push(event);
-          if (buffered.length > LOG_LIMIT) buffered.shift();
+          if (buffered.length > LIVE_FEED_LIMIT) buffered.shift();
         }
         setEvents((previous) => mergeEvents([event], previous));
         if (event.kind === "session") setSessionRevision((revision) => revision + 1);

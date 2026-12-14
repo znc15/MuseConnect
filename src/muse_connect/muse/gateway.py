@@ -99,6 +99,7 @@ _NOISE_MAX_CHUNK = 65489
 _NOISE_MAX_CHUNKS = 256
 _NOISE_MAX_ASSEMBLY = 0x1000000  # 16 MiB
 _MAIL_DISABLED_CODES = ("email_not_enabled", "email_upstream_rejected", "emailMailboxNotFound")
+_TRANSIENT_GATEWAY_STATUSES = frozenset({-1, 502, 503, 504})
 _T = TypeVar("_T")
 
 
@@ -691,30 +692,65 @@ class MuseGateway(MuseClient):
         self._activate(gw, identity, header, proxy=proxy)
         return gw
 
+    def _is_transient_reset(self, exc: Exception) -> bool:
+        return (
+            isinstance(exc, sdk.GatewayError)
+            and _int(exc.status) in _TRANSIENT_GATEWAY_STATUSES
+        )
+
     def _rpc_failed(self, operation: str, exc: Exception) -> MuseError:
         error = _upstream_error(operation, exc)
         if isinstance(error, MuseAuthError):
             self.login_expired = True
-        if isinstance(error, MuseAuthError) or not isinstance(
-            exc, (sdk.GatewayError, TimeoutError)
-        ):
+        should_close = (
+            isinstance(error, MuseAuthError)
+            or not isinstance(exc, (sdk.GatewayError, TimeoutError))
+            or (self._is_transient_reset(exc) and not self._turns)
+        )
+        if should_close:
             self._close_sync()  # The next read reconnects; don't replay a possibly delivered write.
         self._status = self._status.model_copy(
             update={"last_error": str(error), "last_checked_at": utc_now()}
         )
         return error
 
-    def _on_gateway(self, operation: str, fn: Callable[[sdk.Gateway], _T]) -> _T:
+    def _on_gateway(
+        self, operation: str, fn: Callable[[sdk.Gateway], _T], *, retry_transient: bool = False
+    ) -> _T:
+        reused = self._gateway is not None
         gw = self._ensure_gateway()
         try:
             return fn(gw)
         except MuseError:
             raise
         except Exception as exc:
+            if (
+                retry_transient
+                and reused
+                and not self._turns
+                and (self._is_transient_reset(exc) or isinstance(exc, OSError))
+            ):
+                _LOG.warning(
+                    "Muse %s遇到失效连接（%s），正在重连后重试一次。",
+                    operation,
+                    f"HTTP {exc.status}" if isinstance(exc, sdk.GatewayError) else type(exc).__name__,
+                )
+                self._close_sync()
+                try:
+                    gw = self._ensure_gateway()
+                    return fn(gw)
+                except MuseError:
+                    raise
+                except Exception as retry_exc:
+                    raise self._rpc_failed(operation, retry_exc) from None
             raise self._rpc_failed(operation, exc) from None
 
-    async def _rpc(self, operation: str, fn: Callable[[sdk.Gateway], _T]) -> _T:
-        return await self._work(lambda: self._on_gateway(operation, fn))
+    async def _rpc(
+        self, operation: str, fn: Callable[[sdk.Gateway], _T], *, retry_transient: bool = False
+    ) -> _T:
+        return await self._work(
+            lambda: self._on_gateway(operation, fn, retry_transient=retry_transient)
+        )
 
     async def connect(self) -> GatewayStatus:
         with suppress(MuseError):
@@ -753,7 +789,7 @@ class MuseGateway(MuseClient):
                 if self._gateway is None:
                     self._ensure_gateway()
                 else:
-                    identity = self._on_gateway("读取身份", self._identity)
+                    identity = self._on_gateway("读取身份", self._identity, retry_transient=True)
                     self._status = self._status.model_copy(
                         update={
                             "identity": identity,
@@ -782,7 +818,11 @@ class MuseGateway(MuseClient):
         return [session for session in await self.list_console_sessions() if not session.archived]
 
     async def list_console_sessions(self) -> list[MuseSession]:
-        data = _object(await self._rpc("读取对话", lambda gw: gw.call_json("sessions.list")))
+        data = _object(
+            await self._rpc(
+                "读取对话", lambda gw: gw.call_json("sessions.list"), retry_transient=True
+            )
+        )
         sessions = data.get("sessions")
         mains: list[MuseSession] = []
         side: list[MuseSession] = []
@@ -944,6 +984,7 @@ class MuseGateway(MuseClient):
             events, more = await self._rpc(
                 "读取历史",
                 lambda gw, page=before: _history_page(gw, session_id, limit, before_seq=page),
+                retry_transient=True,
             )
             for event in reversed(events):
                 if before is not None and _seq(event) >= before:
@@ -1299,6 +1340,7 @@ class MuseGateway(MuseClient):
             events, more = await self._rpc(
                 "读取主动消息",
                 lambda gw, page=before: _history_page(gw, session_id, _PAGE_SIZE, before_seq=page),
+                retry_transient=True,
             )
             pending.update((_seq(event), event) for event in events if _seq(event) > after_seq)
             if not events or not more:
@@ -1521,7 +1563,7 @@ class MuseGateway(MuseClient):
                 ),
             )
 
-        overview = await self._rpc("读取账号概览", fetch)
+        overview = await self._rpc("读取账号概览", fetch, retry_transient=True)
         try:
             overview.pending_approvals_count = len(await self.list_pending_approvals())
         except MuseAuthError:
@@ -1531,7 +1573,9 @@ class MuseGateway(MuseClient):
         return overview
 
     async def list_tasks(self) -> list[MuseTaskInfo]:
-        data = await self._rpc("读取任务", lambda gw: gw.call_json("tasks.list"))
+        data = await self._rpc(
+            "读取任务", lambda gw: gw.call_json("tasks.list"), retry_transient=True
+        )
         tasks = []
         for raw in _rows(data, "schedules"):
             row = sdk_cli.task_row(raw)
@@ -1556,7 +1600,9 @@ class MuseGateway(MuseClient):
         return tasks
 
     async def list_goals(self) -> list[MuseGoalInfo]:
-        data = await self._rpc("读取目标", lambda gw: gw.call_json("goals.list"))
+        data = await self._rpc(
+            "读取目标", lambda gw: gw.call_json("goals.list"), retry_transient=True
+        )
         rows = map(sdk_cli.goal_row, _rows(data, "goals"))
         return [
             MuseGoalInfo(
@@ -1628,10 +1674,12 @@ class MuseGateway(MuseClient):
                 threads=threads,
             )
 
-        return await self._rpc("读取邮件", fetch)
+        return await self._rpc("读取邮件", fetch, retry_transient=True)
 
     async def list_connectors(self, *, connected_only: bool = True) -> list[MuseConnectorInfo]:
-        data = await self._rpc("读取连接器", lambda gw: gw.call_json("connectors.list"))
+        data = await self._rpc(
+            "读取连接器", lambda gw: gw.call_json("connectors.list"), retry_transient=True
+        )
         connectors = []
         for raw in _rows(data, "connectors"):
             row = sdk_cli.connector_row(raw)
@@ -1649,7 +1697,9 @@ class MuseGateway(MuseClient):
         return connectors
 
     async def list_cloud_activity(self, limit: int = 10) -> list[MuseActivityInfo]:
-        data = await self._rpc("读取云端动态", lambda gw: gw.call_json("activity.list"))
+        data = await self._rpc(
+            "读取云端动态", lambda gw: gw.call_json("activity.list"), retry_transient=True
+        )
         days = [day | {"activities": _rows(day, "activities")} for day in _rows(data, "days")]
         return [
             MuseActivityInfo(
@@ -1672,7 +1722,9 @@ class MuseGateway(MuseClient):
         params: dict[str, Any] = {"query": query, "limit": limit}
         if session_id:
             params["session_id"] = session_id
-        data = await self._rpc("搜索消息", lambda gw: gw.call_json("chat.search", query=params))
+        data = await self._rpc(
+            "搜索消息", lambda gw: gw.call_json("chat.search", query=params), retry_transient=True
+        )
         hits = []
         for raw in _rows(data, "hits")[:limit]:
             row = sdk_cli.search_hit_row(raw)
@@ -1740,7 +1792,7 @@ class MuseGateway(MuseClient):
                         return files
             return files
 
-        return await self._rpc("读取会话文件", fetch)
+        return await self._rpc("读取会话文件", fetch, retry_transient=True)
 
     async def upload_file(
         self,

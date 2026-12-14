@@ -20,6 +20,11 @@ class ChannelType(StrEnum):
     FEISHU = "feishu"
     DINGTALK = "dingtalk"
     DISCORD = "discord"
+    WECOM = "wecom"
+    SLACK = "slack"
+    MATRIX = "matrix"
+    WHATSAPP = "whatsapp"
+    LINE = "line"
     WEB = "web"
 
 
@@ -30,6 +35,11 @@ IM_CHANNELS: tuple[ChannelType, ...] = (
     ChannelType.FEISHU,
     ChannelType.DINGTALK,
     ChannelType.DISCORD,
+    ChannelType.WECOM,
+    ChannelType.SLACK,
+    ChannelType.MATRIX,
+    ChannelType.WHATSAPP,
+    ChannelType.LINE,
 )
 
 

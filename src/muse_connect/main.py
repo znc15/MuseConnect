@@ -100,6 +100,11 @@ class ChannelLifecycleManager:
             ChannelType.FEISHU: self.settings.feishu_enabled,
             ChannelType.DINGTALK: self.settings.dingtalk_enabled,
             ChannelType.DISCORD: self.settings.discord_enabled,
+            ChannelType.WECOM: self.settings.wecom_enabled,
+            ChannelType.SLACK: self.settings.slack_enabled,
+            ChannelType.MATRIX: self.settings.matrix_enabled,
+            ChannelType.WHATSAPP: self.settings.whatsapp_enabled,
+            ChannelType.LINE: self.settings.line_enabled,
         }.get(channel_type, False)
 
     def _build_adapter(self, channel_type: ChannelType) -> ChannelAdapter:
@@ -128,6 +133,26 @@ class ChannelLifecycleManager:
                 from muse_connect.channels.discord import DiscordAdapter
 
                 return DiscordAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.WECOM:
+                from muse_connect.channels.wecom import WeComAdapter
+
+                return WeComAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.SLACK:
+                from muse_connect.channels.slack import SlackAdapter
+
+                return SlackAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.MATRIX:
+                from muse_connect.channels.matrix import MatrixAdapter
+
+                return MatrixAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.WHATSAPP:
+                from muse_connect.channels.whatsapp import WhatsAppAdapter
+
+                return WhatsAppAdapter(self.settings, proxy_manager=self.proxy_manager)
+            case ChannelType.LINE:
+                from muse_connect.channels.line import LineAdapter
+
+                return LineAdapter(self.settings, proxy_manager=self.proxy_manager)
         raise ValueError(f"Unsupported IM channel: {channel_type}")
 
     def _register_adapter(self, channel_type: ChannelType) -> ChannelAdapter:

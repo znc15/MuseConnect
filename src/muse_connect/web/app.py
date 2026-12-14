@@ -11,7 +11,7 @@ import shutil
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -20,7 +20,14 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import UploadFile
 
@@ -31,7 +38,7 @@ from muse_connect.channels.base import ChannelRegistry
 from muse_connect.compat import routes as compat_routes
 from muse_connect.compat.engine import CompatEngine
 from muse_connect.config import Settings
-from muse_connect.core.diagnostics import failure_fields
+from muse_connect.core.diagnostics import MuseRequestError, failure_fields
 from muse_connect.core.group_chat import GroupChatManager
 from muse_connect.core.maintenance import cleanup_expired_media, save_uploads_checked
 from muse_connect.core.router import MessageRouter
@@ -479,11 +486,12 @@ def create_app(
 
     @app.exception_handler(MuseError)
     async def gateway_error(_request: Request, exc: MuseError) -> JSONResponse:
-        detail = (
-            str(exc.__cause__)
-            if isinstance(exc.__cause__, ProxyRequiredError)
-            else "Muse 请求失败，请检查网关连接后重试。"
-        )
+        if isinstance(exc.__cause__, ProxyRequiredError):
+            detail = str(exc.__cause__)
+        elif isinstance(exc, MuseRequestError):
+            detail = str(exc)
+        else:
+            detail = "Muse 请求失败，请检查网关连接后重试。"
         return JSONResponse({"detail": detail}, status_code=502)
 
     @app.exception_handler(ProxyRequiredError)
@@ -1278,13 +1286,108 @@ def create_app(
     async def activities(
         request: Request,
         limit: int = Query(100, ge=1),
+        page: int | None = Query(default=None, ge=1),
+        page_size: int = Query(default=30, ge=1, le=200),
+        kind: str | None = Query(default=None),
+        level: str | None = Query(default=None),
+        channel: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        since_hours: int | None = Query(default=None, ge=1, le=24 * 365),
     ) -> dict[str, Any]:
-        rows, _ = await accounts.history(account_id(request), min(limit, MAX_EVENTS))
-        return {"activities": rows}
-
-    async def export_logs(request: Request, ids: list[int] | None = None) -> Response:
+        has_filters = any(
+            (
+                kind and kind != "all",
+                level and level != "all",
+                channel and channel != "all",
+                q and q.strip(),
+                since_hours is not None,
+            )
+        )
         key = account_id(request)
-        rows, active = await accounts.history(key, MAX_EVENTS)
+        if page is None and not has_filters:
+            rows, _ = await accounts.history(key, min(limit, MAX_EVENTS))
+            return {"activities": rows}
+        since_iso = (
+            (utc_now() - timedelta(hours=since_hours)).isoformat()
+            if since_hours is not None
+            else None
+        )
+        req_page = page or 1
+        offset = (req_page - 1) * page_size
+        rows, total, errors, warnings, _ = await accounts.history_page(
+            key,
+            limit=page_size,
+            offset=offset,
+            kind=kind,
+            level=level,
+            channel=channel,
+            query=q,
+            since_iso=since_iso,
+        )
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        if req_page > total_pages and total > 0:
+            req_page = total_pages
+            offset = (req_page - 1) * page_size
+            rows, total, errors, warnings, _ = await accounts.history_page(
+                key,
+                limit=page_size,
+                offset=offset,
+                kind=kind,
+                level=level,
+                channel=channel,
+                query=q,
+                since_iso=since_iso,
+            )
+        return {
+            "activities": rows,
+            "total": total,
+            "page": req_page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "has_more": req_page < total_pages,
+            "errors": errors,
+            "warnings": warnings,
+        }
+
+    async def export_logs(
+        request: Request,
+        ids: list[int] | None = None,
+        *,
+        kind: str | None = None,
+        level: str | None = None,
+        channel: str | None = None,
+        q: str | None = None,
+        since_hours: int | None = None,
+    ) -> Response:
+        key = account_id(request)
+        has_filters = any(
+            (
+                kind and kind != "all",
+                level and level != "all",
+                channel and channel != "all",
+                q and q.strip(),
+                since_hours is not None,
+            )
+        )
+        if has_filters and ids is None:
+            since_iso = (
+                (utc_now() - timedelta(hours=since_hours)).isoformat()
+                if since_hours is not None
+                else None
+            )
+            rows, _, _, _, active = await accounts.history_page(
+                key,
+                limit=MAX_EVENTS,
+                offset=0,
+                kind=kind,
+                level=level,
+                channel=channel,
+                query=q,
+                since_iso=since_iso,
+            )
+            rows.reverse()
+        else:
+            rows, active = await accounts.history(key, MAX_EVENTS)
         report = await support_report(
             rows,
             ids,
@@ -1304,8 +1407,17 @@ def create_app(
         )
 
     @api.get("/activities/export")
-    async def export_history(request: Request) -> Response:
-        return await export_logs(request)
+    async def export_history(
+        request: Request,
+        kind: str | None = Query(default=None),
+        level: str | None = Query(default=None),
+        channel: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        since_hours: int | None = Query(default=None, ge=1, le=24 * 365),
+    ) -> Response:
+        return await export_logs(
+            request, kind=kind, level=level, channel=channel, q=q, since_hours=since_hours
+        )
 
     @api.post("/activities/export")
     async def export_selection(request: Request, body: _LogSelection) -> Response:
@@ -1363,23 +1475,70 @@ def create_app(
         return {"ok": True}
 
     async def dispatch_webhook(
-        request: Request, channel: ChannelType, unavailable: str
-    ) -> JSONResponse:
+        request: Request,
+        channel: ChannelType,
+        unavailable: str,
+        *,
+        pass_query: bool = False,
+    ) -> Response:
         adapter = context.channels.get(channel)
         handle_webhook = getattr(adapter, "handle_webhook", None)
         if handle_webhook is None:
             raise HTTPException(404, unavailable)
         raw_body = await request.body()
-        status_code, payload = await handle_webhook(raw_body, dict(request.headers))
+        if pass_query:
+            status_code, payload = await handle_webhook(
+                raw_body, dict(request.headers), dict(request.query_params)
+            )
+        else:
+            status_code, payload = await handle_webhook(raw_body, dict(request.headers))
+        if isinstance(payload, str):
+            return PlainTextResponse(content=payload, status_code=status_code)
         return JSONResponse(content=payload, status_code=status_code)
 
+    async def dispatch_webhook_verify(
+        request: Request, channel: ChannelType, unavailable: str
+    ) -> PlainTextResponse:
+        adapter = context.channels.get(channel)
+        verify = getattr(adapter, "handle_webhook_verify", None)
+        if verify is None:
+            raise HTTPException(404, unavailable)
+        status_code, payload = await verify(dict(request.query_params))
+        return PlainTextResponse(content=payload, status_code=status_code)
+
     @app.post("/webhooks/qq-bot")
-    async def qq_bot_webhook(request: Request) -> JSONResponse:
+    async def qq_bot_webhook(request: Request) -> Response:
         return await dispatch_webhook(request, ChannelType.QQ_BOT, "官方 QQ Bot 渠道未启用。")
 
     @app.post("/webhooks/feishu")
-    async def feishu_webhook(request: Request) -> JSONResponse:
+    async def feishu_webhook(request: Request) -> Response:
         return await dispatch_webhook(request, ChannelType.FEISHU, "飞书渠道未启用。")
+
+    @app.get("/webhooks/wecom")
+    async def wecom_webhook_verify(request: Request) -> PlainTextResponse:
+        return await dispatch_webhook_verify(request, ChannelType.WECOM, "企业微信渠道未启用。")
+
+    @app.post("/webhooks/wecom")
+    async def wecom_webhook(request: Request) -> Response:
+        return await dispatch_webhook(
+            request, ChannelType.WECOM, "企业微信渠道未启用。", pass_query=True
+        )
+
+    @app.get("/webhooks/whatsapp")
+    async def whatsapp_webhook_verify(request: Request) -> PlainTextResponse:
+        return await dispatch_webhook_verify(request, ChannelType.WHATSAPP, "WhatsApp 渠道未启用。")
+
+    @app.post("/webhooks/whatsapp")
+    async def whatsapp_webhook(request: Request) -> Response:
+        return await dispatch_webhook(
+            request, ChannelType.WHATSAPP, "WhatsApp 渠道未启用。", pass_query=True
+        )
+
+    @app.post("/webhooks/line")
+    async def line_webhook(request: Request) -> Response:
+        return await dispatch_webhook(
+            request, ChannelType.LINE, "LINE 渠道未启用。", pass_query=True
+        )
 
     @app.websocket("/onebot/v11/ws")
     async def reverse_ws(websocket: WebSocket) -> None:

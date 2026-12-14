@@ -681,6 +681,22 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .logs-page .log-clear { position: absolute; z-index: 1; right: 10px; color: var(--primary); font-weight: 700; margin-top: 12px; }
 .log-summary { display: inline-flex; align-items: center; gap: 14px; font-size: 14px; color: var(--foreground); }
 .log-more { margin: 14px auto 0; display: flex; }
+.pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 0.5px solid var(--border);
+}
+.pagination-info { color: var(--muted-foreground); font-size: 12px; font-variant-numeric: tabular-nums; }
+.pagination-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pagination-controls .select-field { display: inline-flex; align-items: center; }
+.pagination-controls .select-field > label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.pagination-controls .select-trigger { min-height: 32px; padding: 3px 9px; gap: 6px; font-size: 12px; background: var(--card); }
+.pagination-controls .action-button { min-height: 32px; padding-inline: 10px; font-size: 12px; }
 .log-panel { padding: 14px 15px 6px; }
 .log-panel > button { margin-left: 6px; max-width: calc(100% - 85px); }
 .log-panel .log-list { display: grid; gap: 0; }
@@ -1547,7 +1563,7 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .about-runtime-grid dt, .about-channel-summary dt { color: var(--muted-foreground); font-size: 12px; }
 .about-runtime-grid dd { margin-top: 4px; font-size: 14px; font-weight: 740; overflow-wrap: anywhere; }
 .about-channel-summary { display: grid; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 0.5px solid var(--border); }
-.about-channel-summary > div { display: grid; grid-template-columns: 42px minmax(0, 1fr); align-items: start; gap: 7px; }
+.about-channel-summary > div { display: grid; grid-template-columns: 56px minmax(0, 1fr); align-items: start; gap: 7px; }
 .about-channel-summary dt { padding-top: 3px; }
 .about-channel-badges { display: flex; flex-wrap: wrap; gap: 4px; }
 .about-license, .about-credits li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 8px; font-size: 14px; }

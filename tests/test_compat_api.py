@@ -1012,3 +1012,32 @@ def test_v2_setting_ranges_match_env_and_runtime(
             with pytest.raises(ValidationError):
                 Settings(_env_file=None)
             assert patch.status_code == 400
+
+
+def test_compat_status_supports_session_pagination(runtime: Harness) -> None:
+    client = runtime.client
+    for index in range(3):
+        response = client.post(
+            _CHAT,
+            headers={"X-Muse-Conversation": f"conv-page-{index}"},
+            json=_body(messages=[_message(f"第 {index} 条会话")]),
+        )
+        assert response.status_code == 200
+
+    all_status = client.get(_STATUS).json()
+    assert len(all_status["sessions"]) == 3
+    assert "sessions_total" not in all_status
+
+    page1 = client.get(_STATUS, params={"page": 1, "page_size": 2}).json()
+    assert page1["sessions_total"] == 3
+    assert page1["sessions_page"] == 1
+    assert page1["sessions_page_size"] == 2
+    assert page1["sessions_total_pages"] == 2
+    assert len(page1["sessions"]) == 2
+
+    page2 = client.get(_STATUS, params={"page": 2, "page_size": 2}).json()
+    assert page2["sessions_page"] == 2
+    assert len(page2["sessions"]) == 1
+    ids_p1 = {item["conversation_key"] for item in page1["sessions"]}
+    ids_p2 = {item["conversation_key"] for item in page2["sessions"]}
+    assert ids_p1.isdisjoint(ids_p2) and len(ids_p1 | ids_p2) == 3

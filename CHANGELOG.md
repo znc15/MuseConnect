@@ -12,6 +12,25 @@
 
 ### 变更（Changed）
 
+## [0.11.0] - 2026-12-14
+
+### 新增（Added）
+- **新增 5 个 IM 平台（累计支持 11 个 IM 平台）**：新增企业微信自建应用（AES-256-CBC 加密回调 `/webhooks/wecom` 与主动消息）、Slack（免公网域名 Socket Mode 与线程隔离）、Matrix（Client-Server API v3 `/sync` 长轮询与 `mxc://` 媒体）、WhatsApp Cloud API（`/webhooks/whatsapp` HMAC-SHA256 验签与 Graph API）和 LINE Messaging API（`/webhooks/line` HMAC-SHA256 验签与 Reply/Push API）；支持 Web 控制台热启停、推送路由与网页群聊绑定。
+- **Linux 一键安装脚本（`install.sh`）**：支持交互式与非交互命令行参数一键部署 Docker Compose，自动检测 Docker、生成强随机 `ADMIN_TOKEN`、可选 FFmpeg 镜像、可选 `muse-browser` 远程登录容器与局域网 HTTP 放行，并初始化 `data/` 容器目录权限。
+- **Docker 安装可选开启 FFmpeg**：`Dockerfile` 新增 `ARG INSTALL_FFMPEG=false`，`docker-compose.yml` 与 GitHub Actions 发布流同步构建发布精简镜像（`latest` / `v0.11.0`）与带 FFmpeg 转码镜像（`latest-ffmpeg` / `v0.11.0-ffmpeg`）。
+- **API 旁支对话分页与实时日志服务端分页**：`GET /api/compat/status` 与 `/api-access` 支持 API 旁支对话分页；`GET /api/activities` 与 `/activity` 改为 SQLite `LIMIT / OFFSET` 按页读取（默认 30 条/页）并支持服务端筛选导出，取消一次性拉取 1,000 条日志。
+
+### 变更（Changed）
+- **优化跨电脑服务器网页登录支持**：`MUSE_BROWSER_LOGIN=embedded` 现支持识别反向代理 `X-Forwarded-Proto: https` 代理头，并新增可选 `MUSE_BROWSER_ALLOW_REMOTE_HTTP=true` 以支持受信任局域网 HTTP 直接登录。
+- **精简重构 README 首页**：保留项目顶部原生 SVG 视觉图，调整为更紧凑清晰的项目首页结构。
+- **合并关于页 IM 渠道状态**：将「关于与更新」运行环境中的「已启用」与「已连接」合并为单一「IM 渠道」行，消除状态展示冲突。
+
+### 修复（Fixed）
+- 修复复用 Muse 网关连接遇到上游瞬时 `HTTP 502 / 503 / 504` 时未关闭失效连接、导致网关显示正常而信息查询与会话查询持续失败的问题；现会在空闲连接遇到瞬时网关错误时自动重连（触发云端 VM 唤醒）并重试一次幂等读取请求。
+
+### 升级说明
+新服务器可直接执行 `curl -fsSL https://raw.githubusercontent.com/znc15/MuseConnect/main/install.sh | bash` 一键部署。已有实例可在控制台「关于与更新」页直接一键更新，或按需拉取 `ghcr.io/znc15/museconnect:v0.11.0`（精简版）或 `ghcr.io/znc15/museconnect:v0.11.0-ffmpeg`（含 FFmpeg 语音/视频转码）。
+
 ## [0.10.2] - 2026-12-14
 
 ### 新增（Added）
@@ -303,6 +322,7 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.11.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.11.0
 [0.10.2]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.2
 [0.10.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.1
 [0.10.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.0

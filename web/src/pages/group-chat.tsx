@@ -670,7 +670,7 @@ function OutputsTab({ api, group, notify, reload }: {
           placeholder={selected?.chat_id ?? "会话或群组 ID"}
           onChange={(event) => setForm({ ...form, chat_id: event.target.value })} />
       </div>
-      {(form.channel === "telegram" || form.channel === "feishu") && form.scope === "group" && <div className="gc-field">
+      {(form.channel === "telegram" || form.channel === "feishu" || form.channel === "slack") && form.scope === "group" && <div className="gc-field">
         <label htmlFor="gc-thread-id">话题 ID</label>
         <input id="gc-thread-id" className="gc-input" value={form.thread_id}
           placeholder="可选" onChange={(event) => setForm({ ...form, thread_id: event.target.value })} />

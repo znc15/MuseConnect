@@ -53,8 +53,18 @@ jobs:
             SHA256SUMS
 
   docker:
-    name: Publish multi-arch image
+    name: Publish multi-arch image (${{ matrix.variant }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            install_ffmpeg: "false"
+            tag_suffix: ""
+          - variant: ffmpeg
+            install_ffmpeg: "true"
+            tag_suffix: "-ffmpeg"
     steps:
       - uses: actions/checkout@v7
 
@@ -62,9 +72,10 @@ jobs:
         id: tags
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          tags="${image}:${TAG}"
+          suffix="${{ matrix.tag_suffix }}"
+          tags="${image}:${TAG}${suffix}"
           if [[ "${TAG}" != *-* ]]; then
-            tags="${tags}"$'\n'"${image}:latest"
+            tags="${tags}"$'\n'"${image}:latest${suffix}"
           fi
           {
             echo "tags<<EOF"
@@ -87,6 +98,8 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: |
+            INSTALL_FFMPEG=${{ matrix.install_ffmpeg }}
           tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}

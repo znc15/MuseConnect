@@ -500,6 +500,47 @@ class AccountManager:
             finally:
                 await store.close()
 
+    async def history_page(
+        self,
+        key: str,
+        *,
+        limit: int = 30,
+        offset: int = 0,
+        kind: str | None = None,
+        level: str | None = None,
+        channel: str | None = None,
+        query: str | None = None,
+        since_iso: str | None = None,
+    ) -> tuple[list[ActivityEvent], int, int, int, AppContext | None]:
+        kwargs = {
+            "limit": limit,
+            "offset": offset,
+            "kind": kind,
+            "level": level,
+            "channel": channel,
+            "query": query,
+            "since_iso": since_iso,
+        }
+        if key == PRIMARY:
+            rows, total, errors, warnings = await self.service.store.query_activities(**kwargs)
+            return rows, total, errors, warnings, self.service
+        async with self._lock:
+            self._require(await self._records(), key)
+            if workspace := self._open.get(key):
+                ctx = workspace.context
+                rows, total, errors, warnings = await ctx.store.query_activities(**kwargs)
+                return rows, total, errors, warnings, ctx
+            path = self._settings(key).db_path
+            if self.mock or not path.is_file():
+                return [], 0, 0, 0, None
+            store = StateStore(path)
+            try:
+                await store.initialize(read_only=True)
+                rows, total, errors, warnings = await store.query_activities(**kwargs)
+                return rows, total, errors, warnings, None
+            finally:
+                await store.close()
+
     async def list(self) -> list[dict]:
         records = await self._records()
         result = []

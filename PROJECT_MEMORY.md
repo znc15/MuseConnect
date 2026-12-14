@@ -1,5 +1,13 @@
 # MuseConnect 项目接续
 
+## 2026-12-14 v0.11.0 分页优化、502 网关自愈、11 个 IM 平台、Docker 可选 FFmpeg 与一键安装脚本
+
+- **分页与日志按页读取**：`compat/routes.py` 为 `GET /api/compat/status` 增加 `page`/`page_size` 分页（未传 `page` 时保持原契约），`web/src/pages/api-access.tsx` 增加 API 旁支对话分页控件；`store.py`、`web/accounts.py`、`web/app.py` 增加 SQLite `LIMIT / OFFSET` 与服务端筛选分页（`GET /api/activities` 与筛选导出 `GET /api/activities/export`），`web/src/hooks/use-live-activity.ts` 与 `web/src/pages/activity.tsx` 取消全量读取 1,000 条，改为按页拉取（默认 30 条/页）。
+- **网关 502 自愈与远程网页登录**：`muse/gateway.py` 在空闲连接遇到上游瞬时 `502 / 503 / 504 / -1` 或断链时自动关闭旧连接、重连（触发云端 VM 唤醒）并重试一次幂等读取请求，重连后仍失败则正确标记离线。`web/browser_login.py` 支持反向代理 `X-Forwarded-Proto: https` 以及可选 `MUSE_BROWSER_ALLOW_REMOTE_HTTP=true`（需配置强 `ADMIN_TOKEN`），改善服务器部署后跨电脑直接网页登录体验。`web/src/pages/about.tsx` 将「已启用 / 已连接」合并为单一「IM 渠道」状态行消除视觉冲突。
+- **新增 5 个 IM 平台（累计 11 个）**：新增 `channels/wecom.py`（企业微信自建应用 AES-256-CBC 加密回调 + 主动回复）、`channels/slack.py`（Socket Mode 免公网域名 + 线程）、`channels/matrix.py`（Client-Server API v3 `/sync` 长轮询 + `mxc://` 媒体）、`channels/whatsapp.py`（Cloud API Webhook + HMAC-SHA256 验签 + Graph API）与 `channels/line.py`（Messaging API HMAC-SHA256 验签 + Reply/Push API）；同步接线 `models.py`、`config.py`、`core/settings_manager.py`、`core/push.py`（支持 Matrix 含冒号 ID 与 Slack 线程）、`main.py`、`web/app.py`（新增 `/webhooks/wecom`、`/webhooks/whatsapp`、`/webhooks/line`）及前端设置/推送/群聊界面。
+- **Docker 可选 FFmpeg 与 Linux 一键安装脚本**：`Dockerfile` 增加 `ARG INSTALL_FFMPEG=false`，`docker-compose.yml` 与 `.github/workflows/release.yml` 同步发布精简镜像（`latest` / `v0.11.0`）与带转码镜像（`latest-ffmpeg` / `v0.11.0-ffmpeg`）；新增根目录 `install.sh`（纯 LF，支持交互与 `--ffmpeg`/`--no-browser`/`--allow-remote-http`/`--port`/`--proxy`/`--dry-run` 等参数，自动准备 `data/` UID 10001 权限与 `.env`）；同步精简重构 `README.md` 为 Cloudreve 风格（保留 `hero.svg`）。
+- **验证与发布**：Ruff、全量 pytest 1,240 项、TypeScript、Vite 构建、WSL `install.sh` 语法与 `--dry-run` 及内置浏览器实机验证通过；发布标签 `v0.11.0`。[v0.11.0 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.0) / [与 v0.10.2 对比](https://github.com/znc15/MuseConnect/compare/v0.10.2...v0.11.0)。
+
 ## 2026-12-14 v0.10.2 全部署形态一键直接点击更新与容器内自更新
 
 - **原生自更新与优雅重启**：`core/updater.py`、`models.py`、`web/update.py`、`main.py`、`__main__.py` 新增 `can_update` 与 `update_strategy`（`webhook` / `git_self` / `pip_self` / `docker_self` / `manual`）。`git_source`、`pip` 与新版非 root Docker 容器（`Dockerfile` 改用 `muse` 拥有的 `/app/.venv` 与静态目录并设 `MUSE_CONNECT_SELF_UPDATE_DIR`）零配置即可在控制台一键热备、拉取安装、SHA-256 校验替换前端静态资源并优雅重启（POSIX `os.execv` 保 PID，Windows 拉起新进程）；已配 Watchtower/Webhook 时优先走回调。同步修复 `docker-compose.yml` 与 `docker-compose.updater.yml` 缺少 GHCR 镜像名的问题。

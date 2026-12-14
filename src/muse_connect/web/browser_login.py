@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import secrets
 from dataclasses import dataclass, field
 from importlib.util import find_spec
@@ -21,6 +22,30 @@ from muse_connect.web.login_window import LoginWindow, browser_mode, login_proxy
 LOGIN_SECONDS = 300
 CHECK_INTERVAL = 1.0
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
+
+
+def _forwarded_https(request: HTTPConnection) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+    return proto == "https"
+
+
+def _effective_origin(request: HTTPConnection) -> str:
+    scheme = (
+        "https"
+        if request.url.scheme in ("https", "wss") or _forwarded_https(request)
+        else "http"
+    )
+    host = request.headers.get("host") or request.url.netloc
+    return f"{scheme}://{host}"
+
+
+def _allow_remote_http() -> bool:
+    return os.getenv("MUSE_BROWSER_ALLOW_REMOTE_HTTP", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
 
 @dataclass
@@ -78,14 +103,17 @@ class BrowserLogins:
                 "change-me-to-a-strong-random-token",
             ):
                 return "请先设置独立的管理员令牌并重启服务。"
-            if not local and (self.mode == "docker" or request.url.scheme not in ("https", "wss")):
+            is_https = request.url.scheme in ("https", "wss") or _forwarded_https(request)
+            if not local and (
+                self.mode == "docker" or (not is_https and not _allow_remote_http())
+            ):
                 return (
-                    "请通过 HTTPS 访问控制台，或在本机通过 localhost 登录。"
+                    "请通过 HTTPS 访问控制台，或在 .env 设置 MUSE_BROWSER_ALLOW_REMOTE_HTTP=true（仅限内网），或通过 localhost 登录。"
                     if self.mode == "embedded"
                     else "请通过 localhost 访问独立登录桌面。"
                 )
         elif not local or not request.client or request.client.host not in _LOCAL:
-            return "请在运行 MuseConnect 的电脑上打开本机控制台。"
+            return "请在运行 MuseConnect 的电脑上打开本机控制台；服务器跨电脑网页登录请使用含 muse-browser 的 Docker Compose 部署，或改用手动导入。"
         if not find_spec("selenium"):
             return "登录依赖缺失，请更新服务并重启。"
         return ""
@@ -136,8 +164,7 @@ class BrowserLogins:
 
     async def screen(self, socket: WebSocket) -> None:
         attempt = self.active
-        scheme = "https" if socket.url.scheme == "wss" else "http"
-        origin = f"{scheme}://{socket.url.netloc}"
+        origin = _effective_origin(socket)
         if (
             self.mode != "embedded"
             or self.unavailable(socket)
@@ -272,7 +299,7 @@ class BrowserLogins:
         @router.post("/{action}")
         async def operate(action: str, request: Request, response: Response) -> dict:
             response.headers["Cache-Control"] = "no-store"
-            if request.headers.get("origin") != f"{request.url.scheme}://{request.url.netloc}":
+            if request.headers.get("origin") != _effective_origin(request):
                 raise HTTPException(403, "请从当前控制台发起登录。")
             if reason := self.unavailable(request):
                 raise HTTPException(503, reason)

@@ -1,7 +1,10 @@
 services:
   muse-connect:
     image: ghcr.io/znc15/museconnect:${MUSE_CONNECT_IMAGE_TAG:-latest}
-    build: .
+    build:
+      context: .
+      args:
+        INSTALL_FFMPEG: "${INSTALL_FFMPEG:-false}"
     env_file: .env
     networks: [default, login]
     depends_on:
@@ -9,6 +12,7 @@ services:
         condition: service_started
     environment:
       MUSE_BROWSER_LOGIN: embedded
+      MUSE_BROWSER_ALLOW_REMOTE_HTTP: "${MUSE_BROWSER_ALLOW_REMOTE_HTTP:-false}"
       MUSE_CONNECT_HOST: "0.0.0.0"
       MUSE_CONNECT_PORT: "8080"
       MUSE_CONNECT_DATA_DIR: /app/data
@@ -24,7 +28,7 @@ services:
       NO_PROXY: "${NO_PROXY:-localhost,127.0.0.1,::1,host.docker.internal}"
       # 初始推送配置；运行时在 Web 控制台 /push 或通过管理员 /push 命令修改。
       PROACTIVE_PUSH_ENABLED: "${PROACTIVE_PUSH_ENABLED:-true}"
-      PROACTIVE_PUSH_TARGETS: "${PROACTIVE_PUSH_TARGETS-qq,telegram}"
+      PROACTIVE_PUSH_TARGETS: "${PROACTIVE_PUSH_TARGETS-qq,qq_bot,telegram,feishu,dingtalk,discord,wecom,slack,matrix,whatsapp,line}"
       PROACTIVE_PUSH_ROUTES: "${PROACTIVE_PUSH_ROUTES:-}"
       PROACTIVE_FORWARD_MODE: "${PROACTIVE_FORWARD_MODE:-all_unhandled}"
       PROACTIVE_WATCH_BOUND_SESSIONS: "${PROACTIVE_WATCH_BOUND_SESSIONS:-true}"
@@ -67,6 +71,49 @@ services:
       DISCORD_ADMIN_USERS: "${DISCORD_ADMIN_USERS:-}"
       DISCORD_ALLOWED_USERS: "${DISCORD_ALLOWED_USERS:-}"
       DISCORD_ALLOWED_GROUPS: "${DISCORD_ALLOWED_GROUPS:-}"
+      # 企业微信自建应用：加密 Webhook（/webhooks/wecom）。
+      WECOM_ENABLED: "${WECOM_ENABLED:-false}"
+      WECOM_CORP_ID: "${WECOM_CORP_ID:-}"
+      WECOM_AGENT_ID: "${WECOM_AGENT_ID:-}"
+      WECOM_SECRET: "${WECOM_SECRET:-}"
+      WECOM_TOKEN: "${WECOM_TOKEN:-}"
+      WECOM_ENCODING_AES_KEY: "${WECOM_ENCODING_AES_KEY:-}"
+      WECOM_ADMIN_USERS: "${WECOM_ADMIN_USERS:-}"
+      WECOM_ALLOWED_USERS: "${WECOM_ALLOWED_USERS:-}"
+      WECOM_ALLOWED_GROUPS: "${WECOM_ALLOWED_GROUPS:-}"
+      # Slack：Socket Mode 长连接。
+      SLACK_ENABLED: "${SLACK_ENABLED:-false}"
+      SLACK_BOT_TOKEN: "${SLACK_BOT_TOKEN:-}"
+      SLACK_APP_TOKEN: "${SLACK_APP_TOKEN:-}"
+      SLACK_ADMIN_USERS: "${SLACK_ADMIN_USERS:-}"
+      SLACK_ALLOWED_USERS: "${SLACK_ALLOWED_USERS:-}"
+      SLACK_ALLOWED_GROUPS: "${SLACK_ALLOWED_GROUPS:-}"
+      # Matrix：Client-Server API v3 /sync 长轮询。
+      MATRIX_ENABLED: "${MATRIX_ENABLED:-false}"
+      MATRIX_HOMESERVER: "${MATRIX_HOMESERVER:-https://matrix.org}"
+      MATRIX_USER_ID: "${MATRIX_USER_ID:-}"
+      MATRIX_ACCESS_TOKEN: "${MATRIX_ACCESS_TOKEN:-}"
+      MATRIX_AUTO_JOIN: "${MATRIX_AUTO_JOIN:-true}"
+      MATRIX_ADMIN_USERS: "${MATRIX_ADMIN_USERS:-}"
+      MATRIX_ALLOWED_USERS: "${MATRIX_ALLOWED_USERS:-}"
+      MATRIX_ALLOWED_GROUPS: "${MATRIX_ALLOWED_GROUPS:-}"
+      # WhatsApp Cloud API：Webhook（/webhooks/whatsapp）。
+      WHATSAPP_ENABLED: "${WHATSAPP_ENABLED:-false}"
+      WHATSAPP_PHONE_NUMBER_ID: "${WHATSAPP_PHONE_NUMBER_ID:-}"
+      WHATSAPP_ACCESS_TOKEN: "${WHATSAPP_ACCESS_TOKEN:-}"
+      WHATSAPP_VERIFY_TOKEN: "${WHATSAPP_VERIFY_TOKEN:-}"
+      WHATSAPP_APP_SECRET: "${WHATSAPP_APP_SECRET:-}"
+      WHATSAPP_API_VERSION: "${WHATSAPP_API_VERSION:-v21.0}"
+      WHATSAPP_ADMIN_USERS: "${WHATSAPP_ADMIN_USERS:-}"
+      WHATSAPP_ALLOWED_USERS: "${WHATSAPP_ALLOWED_USERS:-}"
+      WHATSAPP_ALLOWED_GROUPS: "${WHATSAPP_ALLOWED_GROUPS:-}"
+      # LINE Messaging API：Webhook（/webhooks/line）。
+      LINE_ENABLED: "${LINE_ENABLED:-false}"
+      LINE_CHANNEL_ACCESS_TOKEN: "${LINE_CHANNEL_ACCESS_TOKEN:-}"
+      LINE_CHANNEL_SECRET: "${LINE_CHANNEL_SECRET:-}"
+      LINE_ADMIN_USERS: "${LINE_ADMIN_USERS:-}"
+      LINE_ALLOWED_USERS: "${LINE_ALLOWED_USERS:-}"
+      LINE_ALLOWED_GROUPS: "${LINE_ALLOWED_GROUPS:-}"
       ACP_ENABLED: "${ACP_ENABLED:-true}"
       ACP_DEFAULT_MODE: "${ACP_DEFAULT_MODE:-local_coding}"
       ACP_APPROVAL_MODE: "${ACP_APPROVAL_MODE:-ask}"
@@ -80,7 +127,7 @@ services:
       # GitHub Releases 检查仓库（owner/repo）。
       UPDATE_CHECK_REPO: "${UPDATE_CHECK_REPO:-znc15/MuseConnect}"
     ports:
-      - "8080:8080"
+      - "${MUSE_CONNECT_HOST_PORT:-8080}:8080"
     volumes:
       - ./data:/app/data
     extra_hosts:

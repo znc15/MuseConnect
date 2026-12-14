@@ -50,15 +50,20 @@ def normalize_push_route(route: PushRoute | dict[str, Any]) -> PushRoute:
     if scope not in (ChatScope.PRIVATE, ChatScope.GROUP):
         raise ValueError("请选择私聊（private）或群聊（group）。")
     chat_id = route.get("chat_id")
-    if not isinstance(chat_id, str) or not chat_id.strip() or ":" in chat_id:
+    if not isinstance(chat_id, str) or not chat_id.strip():
         raise ValueError("请输入有效的聊天 ID。")
     chat_id = chat_id.strip()
+    if channel == ChannelType.MATRIX:
+        if any(ch.isspace() for ch in chat_id) or ":topic:" in chat_id:
+            raise ValueError("请输入有效的 Matrix 房间或用户 ID。")
+    elif ":" in chat_id:
+        raise ValueError("请输入有效的聊天 ID。")
     thread_id = route.get("thread_id")
     if isinstance(thread_id, str):
         thread_id = thread_id.strip() or None
     if thread_id is not None:
-        if channel not in (ChannelType.TELEGRAM, ChannelType.FEISHU) or scope != ChatScope.GROUP:
-            raise ValueError("话题 ID 仅适用于 Telegram 或飞书群聊。")
+        if channel not in (ChannelType.TELEGRAM, ChannelType.FEISHU, ChannelType.SLACK) or scope != ChatScope.GROUP:
+            raise ValueError("话题 ID 仅适用于 Telegram、飞书或 Slack 群聊。")
         if channel == ChannelType.TELEGRAM:
             # An invalid ID would be omitted by the adapter, sending to the whole group instead.
             if not isinstance(thread_id, str) or not (
@@ -67,7 +72,7 @@ def normalize_push_route(route: PushRoute | dict[str, Any]) -> PushRoute:
                 raise ValueError("请输入有效的 Telegram 话题 ID。")
             thread_id = thread_id.lstrip("0")
         elif not isinstance(thread_id, str) or ":" in thread_id or any(ch.isspace() for ch in thread_id):
-            raise ValueError("请输入有效的飞书话题 ID。")
+            raise ValueError("请输入有效的话题 ID。")
 
     channel, scope = ChannelType(channel), ChatScope(scope)
     return PushRoute(
@@ -86,16 +91,23 @@ def parse_env_routes(raw: str) -> list[PushRoute]:
     for index, entry in enumerate(raw.split(","), 1):
         if not entry.strip():
             continue
-        parts = [part.strip() for part in entry.split(":")]
+        parts = [part.strip() for part in entry.strip().split(":", 2)]
         try:
-            if len(parts) != 3 and not (len(parts) == 5 and parts[3] == "topic" and parts[4]):
+            if len(parts) != 3:
                 raise ValueError("格式应为 channel:scope:chat_id[:topic:thread_id]。")
+            chat_part, topic_marker, thread_part = parts[2].rpartition(":topic:")
+            if topic_marker:
+                if not chat_part or not thread_part:
+                    raise ValueError("格式应为 channel:scope:chat_id[:topic:thread_id]。")
+                chat_id_raw, thread_raw = chat_part, thread_part
+            else:
+                chat_id_raw, thread_raw = parts[2], None
             route = normalize_push_route(
                 dict(
                     channel=parts[0],
                     scope=parts[1],
-                    chat_id=parts[2],
-                    thread_id=parts[4] if len(parts) == 5 else None,
+                    chat_id=chat_id_raw,
+                    thread_id=thread_raw,
                 )
             )
         except ValueError as exc:

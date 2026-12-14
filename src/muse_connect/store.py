@@ -370,28 +370,95 @@ class StateStore:
                 pass
         return event
 
+    @staticmethod
+    def _activity_from_row(row: aiosqlite.Row) -> ActivityEvent:
+        return ActivityEvent(
+            id=row["id"],
+            level=row["level"],
+            kind=row["kind"],
+            title=row["title"],
+            detail=row["detail"],
+            channel=row["channel"],
+            session_id=row["session_id"],
+            metadata=json.loads(row["metadata_json"] or "{}"),
+            created_at=datetime.fromisoformat(row["created_at"]),
+        )
+
     async def list_activities(self, limit: int = 100) -> list[ActivityEvent]:
         async with self._lock:
             cursor = await self.conn.execute(
                 "SELECT * FROM activity_events ORDER BY id DESC LIMIT ?", (limit,)
             )
             rows = await cursor.fetchall()
-        events = [
-            ActivityEvent(
-                id=row["id"],
-                level=row["level"],
-                kind=row["kind"],
-                title=row["title"],
-                detail=row["detail"],
-                channel=row["channel"],
-                session_id=row["session_id"],
-                metadata=json.loads(row["metadata_json"] or "{}"),
-                created_at=datetime.fromisoformat(row["created_at"]),
-            )
-            for row in rows
-        ]
+        events = [self._activity_from_row(row) for row in rows]
         events.reverse()
         return events
+
+    async def query_activities(
+        self,
+        *,
+        limit: int = 30,
+        offset: int = 0,
+        kind: str | None = None,
+        level: str | None = None,
+        channel: str | None = None,
+        query: str | None = None,
+        since_iso: str | None = None,
+    ) -> tuple[list[ActivityEvent], int, int, int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind and kind != "all":
+            if kind == "error":
+                clauses.append("level = 'error'")
+            else:
+                clauses.append("kind = ?")
+                params.append(kind)
+        if level and level != "all":
+            if level == "issues":
+                clauses.append("level IN ('error', 'warn')")
+            else:
+                clauses.append("level = ?")
+                params.append(level)
+        if channel and channel != "all":
+            escaped_ch = channel.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append("(channel = ? OR metadata_json LIKE ? ESCAPE '\\')")
+            params.extend([channel, f'%"{escaped_ch}"%'])
+        if since_iso:
+            clauses.append("created_at >= ?")
+            params.append(since_iso)
+        if query and (needle := query.strip().lower()):
+            escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped}%"
+            clauses.append(
+                "("
+                "LOWER(title) LIKE ? ESCAPE '\\' OR "
+                "LOWER(detail) LIKE ? ESCAPE '\\' OR "
+                "LOWER(channel) LIKE ? ESCAPE '\\' OR "
+                "LOWER(COALESCE(session_id, '')) LIKE ? ESCAPE '\\' OR "
+                "LOWER(metadata_json) LIKE ? ESCAPE '\\'"
+                ")"
+            )
+            params.extend([pattern] * 5)
+
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self._lock:
+            count_cur = await self.conn.execute(
+                "SELECT COUNT(*), "
+                "COALESCE(SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN level = 'warn' THEN 1 ELSE 0 END), 0) "
+                f"FROM activity_events{where_sql}",
+                params,
+            )
+            counts = await count_cur.fetchone()
+            total = int(counts[0]) if counts else 0
+            errors = int(counts[1]) if counts else 0
+            warnings = int(counts[2]) if counts else 0
+            page_cur = await self.conn.execute(
+                f"SELECT * FROM activity_events{where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+                [*params, limit, offset],
+            )
+            rows = await page_cur.fetchall()
+        return [self._activity_from_row(row) for row in rows], total, errors, warnings
 
     def subscribe_activities(self) -> asyncio.Queue[ActivityEvent]:
         q: asyncio.Queue[ActivityEvent] = asyncio.Queue(maxsize=200)

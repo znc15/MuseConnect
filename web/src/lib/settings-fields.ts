@@ -197,6 +197,34 @@ export const settingsFields = {
     { key: "robot_code", label: "Robot Code", kind: "text" },
   ],
   discord: [{ key: "bot_token", label: "Bot Token", kind: "secret" }],
+  wecom: [
+    { key: "corp_id", label: "企业 CorpID", kind: "text" },
+    { key: "agent_id", label: "应用 AgentId", kind: "text" },
+    { key: "secret", label: "应用 Secret", kind: "secret" },
+    { key: "token", label: "回调 Token", kind: "secret" },
+    { key: "encoding_aes_key", label: "EncodingAESKey", kind: "secret", wide: true },
+  ],
+  slack: [
+    { key: "bot_token", label: "Bot Token（xoxb-）", kind: "secret" },
+    { key: "app_token", label: "App Token（xapp-）", kind: "secret" },
+  ],
+  matrix: [
+    { key: "homeserver", label: "Homeserver 地址", kind: "text", placeholder: "https://matrix.org", wide: true },
+    { key: "user_id", label: "机器人 User ID", kind: "text", placeholder: "@musebot:matrix.org" },
+    { key: "access_token", label: "Access Token", kind: "secret" },
+    { key: "auto_join", label: "自动加入白名单房间邀请", kind: "switch" },
+  ],
+  whatsapp: [
+    { key: "phone_number_id", label: "Phone Number ID", kind: "text" },
+    { key: "api_version", label: "Graph API 版本", kind: "text", placeholder: "v21.0" },
+    { key: "access_token", label: "Access Token", kind: "secret" },
+    { key: "verify_token", label: "Webhook Verify Token", kind: "secret" },
+    { key: "app_secret", label: "App Secret（可选验签）", kind: "secret", wide: true },
+  ],
+  line: [
+    { key: "channel_access_token", label: "Channel Access Token", kind: "secret", wide: true },
+    { key: "channel_secret", label: "Channel Secret", kind: "secret", wide: true },
+  ],
   voice: [
     { key: "stt_api_base_url", label: "STT API 地址", kind: "text", placeholder: "https://api.example.com/v1" },
     { key: "stt_api_key", label: "STT API Key", kind: "secret" },

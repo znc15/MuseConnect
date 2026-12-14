@@ -1,5 +1,5 @@
 import type {
-  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, BackupInfo, ChatSendResponse, CompatCleanupResponse, CompatStatus,
+  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ActivityPage, ApprovalRequest, BackupInfo, ChatSendResponse, CompatCleanupResponse, CompatStatus,
   AccountRouting, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
   Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, MemberAccentColor,
   MuseAccount, MuseActivityInfo, RoutingChange, MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
@@ -297,7 +297,13 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     deleteAcpSession: (sessionId: string) => request<{ ok: boolean; session_id: string }>(
       `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),
     cleanupAcpThreads: (all?: boolean) => post<AcpCleanupResponse>("/api/acp/cleanup", { all: Boolean(all) }),
-    compatStatus: (signal?: AbortSignal) => get<CompatStatus>("/api/compat/status", signal),
+    compatStatus: (signal?: AbortSignal, paging?: { page?: number; pageSize?: number }) => {
+      const query = new URLSearchParams();
+      if (paging?.page !== undefined) query.set("page", String(paging.page));
+      if (paging?.pageSize !== undefined) query.set("page_size", String(paging.pageSize));
+      const suffix = query.toString() ? `?${query}` : "";
+      return get<CompatStatus>(`/api/compat/status${suffix}`, signal);
+    },
     deleteCompatSession: (key: string) => scoped<{ ok: boolean; removed: boolean; conversation_key: string }>(
       `/api/compat/sessions/${encodeURIComponent(key)}`, { method: "DELETE" }),
     cleanupCompat: (all: boolean) => post<CompatCleanupResponse>("/api/compat/cleanup", { all }),
@@ -336,8 +342,31 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     approvals: async (signal?: AbortSignal) => (await get<{ approvals: ApprovalRequest[] }>("/api/approvals", signal)).approvals,
     decide: (id: string, decision: string) =>
       post<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}/decide`, { decision }),
-    activities: async (signal?: AbortSignal, limit = 100) =>
+    activities: async (signal?: AbortSignal, limit = 30) =>
       (await get<{ activities: ActivityEvent[] }>(`/api/activities?limit=${limit}`, signal)).activities,
+    activitiesPage: (
+      params: {
+        page: number;
+        pageSize: number;
+        kind?: string;
+        level?: string;
+        channel?: string;
+        q?: string;
+        sinceHours?: number;
+      },
+      signal?: AbortSignal,
+    ) => {
+      const query = new URLSearchParams({
+        page: String(params.page),
+        page_size: String(params.pageSize),
+      });
+      if (params.kind && params.kind !== "all") query.set("kind", params.kind);
+      if (params.level && params.level !== "all") query.set("level", params.level);
+      if (params.channel && params.channel !== "all") query.set("channel", params.channel);
+      if (params.q?.trim()) query.set("q", params.q.trim());
+      if (params.sinceHours) query.set("since_hours", String(params.sinceHours));
+      return get<ActivityPage>(`/api/activities?${query}`, signal);
+    },
     exportLogs: async (ids: number[], signal: AbortSignal) => {
       const report = await scoped<{ count: number; exported_at: string }>(
         "/api/activities/export", json("POST", { ids }, signal),
@@ -349,6 +378,27 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       link.download = `MuseConnect-${new Date(report.exported_at).toISOString().slice(0, 19).replace(/[-:]/g, "")}Z.json`;
       link.click();
       window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    },
+    exportFilteredLogs: async (
+      params: { kind?: string; level?: string; channel?: string; q?: string; sinceHours?: number },
+      signal: AbortSignal,
+    ) => {
+      const query = new URLSearchParams();
+      if (params.kind && params.kind !== "all") query.set("kind", params.kind);
+      if (params.level && params.level !== "all") query.set("level", params.level);
+      if (params.channel && params.channel !== "all") query.set("channel", params.channel);
+      if (params.q?.trim()) query.set("q", params.q.trim());
+      if (params.sinceHours) query.set("since_hours", String(params.sinceHours));
+      const suffix = query.toString() ? `?${query}` : "";
+      const report = await get<{ count: number; exported_at: string }>(`/api/activities/export${suffix}`, signal);
+      if (signal.aborted) return 0;
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `MuseConnect-${new Date(report.exported_at).toISOString().slice(0, 19).replace(/[-:]/g, "")}Z.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      return report.count;
     },
     infoOverview: (signal?: AbortSignal) => get<InfoOverview>("/api/info/overview", signal),
     infoTasks: (signal?: AbortSignal) =>

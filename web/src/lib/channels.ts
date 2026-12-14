@@ -1,4 +1,7 @@
-import { Bot, Gamepad2, MessagesSquare, Plane, Send, Workflow, type LucideIcon } from "lucide-react";
+import {
+  Bot, Building2, Gamepad2, Globe, Hash, MessageCircle, MessagesSquare, MessageSquareText,
+  Plane, Send, Workflow, type LucideIcon,
+} from "lucide-react";
 import type { ChannelStatus, ImChannel } from "./contracts";
 
 export const imPlatforms = {
@@ -8,6 +11,11 @@ export const imPlatforms = {
   feishu: { label: "飞书 / Lark", tag: "飞书", protocol: "长连接 / Webhook", icon: Plane },
   dingtalk: { label: "钉钉", tag: "钉钉", protocol: "Stream 长连接", icon: Workflow },
   discord: { label: "Discord", tag: "Discord", protocol: "Gateway v10", icon: Gamepad2 },
+  wecom: { label: "企业微信", tag: "企业微信", protocol: "自建应用加密 Webhook", icon: Building2 },
+  slack: { label: "Slack", tag: "Slack", protocol: "Socket Mode 长连接", icon: Hash },
+  matrix: { label: "Matrix", tag: "Matrix", protocol: "Client-Server v3 长轮询", icon: Globe },
+  whatsapp: { label: "WhatsApp", tag: "WhatsApp", protocol: "Cloud API Webhook", icon: MessageCircle },
+  line: { label: "LINE", tag: "LINE", protocol: "Messaging API Webhook", icon: MessageSquareText },
 } satisfies Record<ImChannel, { label: string; tag: string; protocol: string; icon: LucideIcon }>;
 
 export const imChannels = Object.keys(imPlatforms) as ImChannel[];

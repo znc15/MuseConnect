@@ -78,9 +78,16 @@ function uptimeLabel(seconds: number) {
   return parts.filter(([count]) => count > 0).map(([count, unit]) => `${count} ${unit}`).join(" ");
 }
 
-function ChannelBadges({ channels, online }: { channels: ImChannel[]; online?: boolean }) {
-  return channels.length ? <div className="about-channel-badges">
-    {channels.map((channel) => <Badge tone={online ? "success" : "neutral"} key={channel}>{channelLabel(channel)}</Badge>)}
+function ChannelBadges({ enabled, connected }: { enabled: ImChannel[]; connected: ImChannel[] }) {
+  const online = new Set(connected);
+  const list = enabled.length ? enabled : connected;
+  return list.length ? <div className="about-channel-badges">
+    {list.map((channel) => {
+      const live = online.has(channel);
+      return <Badge tone={live ? "success" : "neutral"} key={channel}>
+        {channelLabel(channel)}{live ? "" : " 离线"}
+      </Badge>;
+    })}
   </div> : <span className="data-subtle">无</span>;
 }
 
@@ -568,8 +575,7 @@ function Runtime({ about }: { about: AboutInfo }) {
       <div><dt>运行时长</dt><dd title={`启动于 ${stampLabel(about.started_at)}`}>{uptimeLabel(about.uptime_seconds)}</dd></div>
     </dl>
     <dl className="about-channel-summary" aria-label="IM 渠道状态">
-      <div><dt>已启用</dt><dd><ChannelBadges channels={about.enabled_channels} /></dd></div>
-      <div><dt>已连接</dt><dd><ChannelBadges channels={about.connected_channels} online /></dd></div>
+      <div><dt>IM 渠道</dt><dd><ChannelBadges enabled={about.enabled_channels} connected={about.connected_channels} /></dd></div>
     </dl>
   </section>;
 }

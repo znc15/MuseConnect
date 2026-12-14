@@ -38,6 +38,11 @@ _ADAPTER_IMPORTS = {
     ChannelType.FEISHU: ("feishu", "FeishuAdapter"),
     ChannelType.DINGTALK: ("dingtalk", "DingTalkAdapter"),
     ChannelType.DISCORD: ("discord", "DiscordAdapter"),
+    ChannelType.WECOM: ("wecom", "WeComAdapter"),
+    ChannelType.SLACK: ("slack", "SlackAdapter"),
+    ChannelType.MATRIX: ("matrix", "MatrixAdapter"),
+    ChannelType.WHATSAPP: ("whatsapp", "WhatsAppAdapter"),
+    ChannelType.LINE: ("line", "LineAdapter"),
 }
 
 

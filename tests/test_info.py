@@ -982,3 +982,58 @@ def test_info_upload_files_endpoint_uploads_and_lists_workspace_files(info_api):
     assert listed.status_code == 200
     listed_names = [item["filename"] for item in listed.json()["files"]]
     assert "report.pdf" in listed_names and "notes.txt" in listed_names
+
+
+async def test_gateway_transient_502_closes_stale_socket_and_retries_once(settings, monkeypatch):
+    from tests.test_muse import Wire
+
+    wires: list[Wire] = []
+
+    def open_wire(*_args, **_kwargs):
+        w = Wire()
+        w.responses["tasks.list"] = {"schedules": [{"id": "daily", "title": "晨报", "enabled": True}]}
+        wires.append(w)
+        return w
+
+    monkeypatch.setattr(sdk, "Gateway", open_wire)
+    settings.cookies_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.cookies_file.write_text('{"hatch_sess": "token"}', encoding="utf-8")
+    gateway = MuseGateway(settings)
+    try:
+        await gateway.connect()
+        assert len(wires) == 1
+
+        def stale_502(method, **kwargs):
+            if method == "tasks.list":
+                raise sdk.GatewayError(502, "upstream vm asleep")
+            return wires[0].respond(method, **kwargs)
+
+        wires[0].call_json.side_effect = stale_502
+        tasks = await gateway.list_tasks()
+        assert [t.task_id for t in tasks] == ["daily"]
+        assert len(wires) == 2
+        wires[0].close.assert_called_once()
+        assert (await gateway.get_status()).connected is True
+
+        def persistent_502(method, **kwargs):
+            if method == "tasks.list":
+                raise sdk.GatewayError(502, "still waking")
+            return wires[-1].respond(method, **kwargs)
+
+        wires[1].call_json.side_effect = persistent_502
+
+        def open_failing_wire(*_args, **_kwargs):
+            w = open_wire()
+            w.call_json.side_effect = persistent_502
+            return w
+
+        monkeypatch.setattr(sdk, "Gateway", open_failing_wire)
+        with pytest.raises(MuseGatewayError):
+            await gateway.list_tasks()
+        assert len(wires) == 3
+        wires[1].close.assert_called_once()
+        wires[2].close.assert_called_once()
+        assert gateway._gateway is None
+        assert gateway._status.connected is False
+    finally:
+        await gateway.close()

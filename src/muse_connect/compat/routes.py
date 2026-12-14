@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
@@ -537,10 +537,25 @@ def admin_router(
     settings = engine.settings
 
     @router.get("/status")
-    async def status(request: Request) -> dict[str, Any]:
+    async def status(
+        request: Request,
+        page: int | None = Query(default=None, ge=1),
+        page_size: int = Query(default=10, ge=1, le=100),
+    ) -> dict[str, Any]:
         engine = await resolve(request) if resolve else root
         files = await engine.files.list()
-        return {
+        all_sessions = await engine.sessions.visible()
+        total = len(all_sessions)
+        if page is not None:
+            total_pages = max(1, (total + page_size - 1) // page_size)
+            safe_page = min(page, total_pages)
+            start = (safe_page - 1) * page_size
+            sessions_page = all_sessions[start : start + page_size]
+        else:
+            total_pages = 1
+            safe_page = 1
+            sessions_page = all_sessions
+        payload: dict[str, Any] = {
             "enabled": settings.api_enabled,
             "default_mode": settings.api_default_mode,
             "tools_enabled": settings.api_tools_enabled,
@@ -548,7 +563,7 @@ def admin_router(
             "admin_token_configured": bool(settings.admin_token),
             "models": _MODELS,
             "endpoints": _ENDPOINTS,
-            "sessions": await engine.sessions.visible(),
+            "sessions": sessions_page,
             "files": {"count": len(files), "bytes": sum(record.bytes for record in files)},
             "stats": {
                 "requests_total": engine.requests_total,
@@ -558,6 +573,16 @@ def admin_router(
                 "retried_total": engine.retried_total,
             },
         }
+        if page is not None:
+            payload.update(
+                {
+                    "sessions_total": total,
+                    "sessions_page": safe_page,
+                    "sessions_page_size": page_size,
+                    "sessions_total_pages": total_pages,
+                }
+            )
+        return payload
 
     @router.delete("/sessions/{conversation_key}", response_model=None)
     async def delete(conversation_key: str, request: Request) -> dict[str, Any] | JSONResponse:

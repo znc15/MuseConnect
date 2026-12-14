@@ -10,7 +10,16 @@ from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from muse_connect.models import ApprovalRequest, ChannelType
 
-PLAIN_TEXT_CHANNELS = frozenset({ChannelType.QQ, ChannelType.QQ_BOT, ChannelType.FEISHU})
+PLAIN_TEXT_CHANNELS = frozenset(
+    {
+        ChannelType.QQ,
+        ChannelType.QQ_BOT,
+        ChannelType.FEISHU,
+        ChannelType.WECOM,
+        ChannelType.WHATSAPP,
+        ChannelType.LINE,
+    }
+)
 _LIMITS = {ChannelType.TELEGRAM: 3800, ChannelType.QQ: 2800, ChannelType.WEB: 8000}
 _WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?\s*hatch_widget:[^\]\r\n]+\]\]?")
 _EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")

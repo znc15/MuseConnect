@@ -335,3 +335,57 @@ async def test_support_report_drops_free_text_and_untrusted_metadata():
     report = await support_report([event], None, None, service=False, mock=False)
     assert "secret" not in json.dumps(report, default=str)
     assert report["events"][0]["title"] == "其他事件"
+
+
+def test_activities_server_pagination_and_filtered_export(tmp_path):
+    app = build_runtime(isolated_settings(tmp_path, ADMIN_TOKEN="local-test"))
+    with TestClient(app) as client:
+        primary = app.state.context
+
+        async def seed():
+            samples = [
+                ("info", "chat", "收到消息 1", "hello alpha", "telegram"),
+                ("warn", "approval", "等待审批 2", "check beta", "qq"),
+                ("error", "gateway", "连接失败 3", "HTTP 502 gamma", "web"),
+                ("info", "chat", "收到消息 4", "hello delta", "telegram"),
+                ("error", "gateway", "连接失败 5", "HTTP 502 epsilon", "web"),
+            ]
+            for level, kind, title, detail, channel in samples:
+                await primary.store.record_activity(
+                    level=level,
+                    kind=kind,
+                    title=title,
+                    detail=detail,
+                    channel=channel,
+                )
+
+        client.portal.call(seed)
+
+        page1 = client.get("/api/activities", params={"page": 1, "page_size": 2}, headers=HEADERS)
+        assert page1.status_code == 200
+        d1 = page1.json()
+        assert d1["total"] == 5
+        assert d1["page"] == 1 and d1["page_size"] == 2 and d1["total_pages"] == 3
+        assert d1["errors"] == 2 and d1["warnings"] == 1
+        assert [row["title"] for row in d1["activities"]] == ["连接失败 5", "收到消息 4"]
+
+        page2 = client.get("/api/activities", params={"page": 2, "page_size": 2}, headers=HEADERS)
+        d2 = page2.json()
+        assert [row["title"] for row in d2["activities"]] == ["连接失败 3", "等待审批 2"]
+
+        filtered = client.get(
+            "/api/activities",
+            params={"page": 1, "page_size": 10, "level": "error", "channel": "web", "q": "gamma"},
+            headers=HEADERS,
+        ).json()
+        assert filtered["total"] == 1
+        assert [row["title"] for row in filtered["activities"]] == ["连接失败 3"]
+
+        exported = client.get(
+            "/api/activities/export",
+            params={"level": "error", "kind": "gateway"},
+            headers=HEADERS,
+        )
+        assert exported.status_code == 200
+        assert exported.json()["count"] == 2
+        assert exported.json()["levels"] == {"error": 2}

@@ -1,11 +1,12 @@
-import { useRef, useState, type ReactElement } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactElement } from "react";
 import {
-  AlertCircle, Braces, Copy, Files, KeyRound, Layers3, LoaderCircle, Plug, RefreshCw,
+  AlertCircle, Braces, ChevronLeft, ChevronRight, Copy, Files, KeyRound, Layers3, LoaderCircle, Plug, RefreshCw,
   SquareTerminal, Trash2, Waypoints,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
 import { copyText } from "@/components/console/copy";
 import { Badge, Busy, EmptyState, Trouble, type Notify } from "@/components/console/primitives";
+import { ConsoleSelect } from "@/components/console/select";
 import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { useResource } from "@/hooks/use-resource";
@@ -288,69 +289,108 @@ function SessionIdCopy({ id, label, name, notify }: { id: string; label: "会话
   </Button>;
 }
 
-function ApiSessions({ sessions, busy, operation, notify, onRun }: {
-  sessions: CompatSession[]; busy: boolean; operation?: SessionAction; notify: Notify;
-  onRun: (action: SessionAction) => void;
+const sessionPageSizeOptions = [["10", "10 条/页"], ["20", "20 条/页"], ["50", "50 条/页"]] as const;
+
+function ApiSessions({ sessions, total, page, pageSize, totalPages, busy, operation, notify, onRun, onPage, onPageSize }: {
+  sessions: CompatSession[]; total: number; page: number; pageSize: number; totalPages: number;
+  busy: boolean; operation?: SessionAction; notify: Notify;
+  onRun: (action: SessionAction) => void; onPage: (page: number) => void; onPageSize: (size: number) => void;
 }) {
   const cleaningIdle = operation?.kind === "cleanup" && !operation.all;
   const cleaningAll = operation?.kind === "cleanup" && operation.all;
   const CleanupIcon = cleaningAll ? LoaderCircle : Trash2;
   return <section className="panel api-panel api-sessions" aria-labelledby="api-sessions-title">
     <header className="api-section-head">
-      <div className="section-heading"><Layers3 size={19} aria-hidden="true" /><h2 id="api-sessions-title" tabIndex={-1}>API 旁支对话</h2></div>
+      <div className="section-heading">
+        <Layers3 size={19} aria-hidden="true" />
+        <h2 id="api-sessions-title" tabIndex={-1}>API 旁支对话</h2>
+        {total > 0 && <Badge tone="neutral">{total} 个</Badge>}
+      </div>
       <div className="page-actions">
         <Button variant="outline" size="sm" className="action-button" disabled={busy} aria-busy={cleaningIdle}
           onClick={() => onRun({ kind: "cleanup", all: false })}>
           {cleaningIdle && <LoaderCircle size={15} className="motion-safe:animate-spin" aria-hidden="true" />}清理空闲
         </Button>
         <ConfirmRemoval onConfirm={() => onRun({ kind: "cleanup", all: true })}
-          trigger={<Button variant="outline" size="sm" className="action-button" disabled={busy || !sessions.length} aria-busy={cleaningAll}>
+          trigger={<Button variant="outline" size="sm" className="action-button" disabled={busy || !total} aria-busy={cleaningAll}>
             <CleanupIcon size={15} className={cleaningAll ? "motion-safe:animate-spin" : ""} aria-hidden="true" />清理全部
           </Button>} />
       </div>
     </header>
-    {sessions.length ? <ul className="api-session-list">
-      {sessions.map((session) => {
-        const { conversation_key: key, conversation_id: conversationId, session_id: id,
-          title, mode, protocol, model, client, turns, last_used_at: used } = session;
-        const name = title || "未命名对话";
-        const removing = operation?.kind === "delete" && operation.key === key;
-        return <li className="api-session-row" key={key}>
-          <div className="api-session-name">
-            <h3>{name}</h3>
-            <div className="api-session-key"><span>会话键</span><code title={key}>{key}</code></div>
-            {(id || conversationId) && <div className="api-session-ids">
-              {id && <SessionIdCopy id={id} label="会话 ID" name={name} notify={notify} />}
-              {conversationId && <SessionIdCopy id={conversationId} label="conversation_id" name={name} notify={notify} />}
-            </div>}
-          </div>
-          <dl className="api-session-meta">
-            <div><dt>模式</dt><dd>{compatModeLabels[mode]}</dd></div>
-            <div><dt>客户端</dt><dd>{client || "—"}</dd></div>
-            <div><dt>模型</dt><dd><code>{model}</code></dd></div>
-            <div><dt>协议</dt><dd>{protocolLabels[protocol]}</dd></div>
-            <div><dt>轮数</dt><dd>{turns}</dd></div>
-            <div><dt>最近使用</dt><dd><time dateTime={used}>{stampLabel(used)}</time></dd></div>
-          </dl>
-          <ConfirmRemoval name={name} onConfirm={() => onRun({ kind: "delete", key })}
-            trigger={<Button variant="outline" size="sm" className="action-button api-session-delete"
-              disabled={busy} aria-busy={removing} aria-label={`删除「${name}」`}>
-              {removing && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}删除
-            </Button>} />
-        </li>;
-      })}
-    </ul> : <EmptyState title="暂无 API 会话" icon={<Layers3 size={22} aria-hidden="true" />}>
+    {sessions.length ? <>
+      <ul className="api-session-list">
+        {sessions.map((session) => {
+          const { conversation_key: key, conversation_id: conversationId, session_id: id,
+            title, mode, protocol, model, client, turns, last_used_at: used } = session;
+          const name = title || "未命名对话";
+          const removing = operation?.kind === "delete" && operation.key === key;
+          return <li className="api-session-row" key={key}>
+            <div className="api-session-name">
+              <h3>{name}</h3>
+              <div className="api-session-key"><span>会话键</span><code title={key}>{key}</code></div>
+              {(id || conversationId) && <div className="api-session-ids">
+                {id && <SessionIdCopy id={id} label="会话 ID" name={name} notify={notify} />}
+                {conversationId && <SessionIdCopy id={conversationId} label="conversation_id" name={name} notify={notify} />}
+              </div>}
+            </div>
+            <dl className="api-session-meta">
+              <div><dt>模式</dt><dd>{compatModeLabels[mode]}</dd></div>
+              <div><dt>客户端</dt><dd>{client || "—"}</dd></div>
+              <div><dt>模型</dt><dd><code>{model}</code></dd></div>
+              <div><dt>协议</dt><dd>{protocolLabels[protocol]}</dd></div>
+              <div><dt>轮数</dt><dd>{turns}</dd></div>
+              <div><dt>最近使用</dt><dd><time dateTime={used}>{stampLabel(used)}</time></dd></div>
+            </dl>
+            <ConfirmRemoval name={name} onConfirm={() => onRun({ kind: "delete", key })}
+              trigger={<Button variant="outline" size="sm" className="action-button api-session-delete"
+                disabled={busy} aria-busy={removing} aria-label={`删除「${name}」`}>
+                {removing && <LoaderCircle size={14} className="motion-safe:animate-spin" aria-hidden="true" />}删除
+              </Button>} />
+          </li>;
+        })}
+      </ul>
+      {total > 0 && <nav className="pagination-bar" aria-label="API 旁支对话分页">
+        <span className="pagination-info">第 {page} / {totalPages} 页，共 {total} 条</span>
+        <div className="pagination-controls">
+          <ConsoleSelect label="每页条数" value={String(pageSize)} options={sessionPageSizeOptions}
+            disabled={busy} onChange={(value) => onPageSize(Number(value))} />
+          <Button variant="outline" size="sm" className="action-button" disabled={busy || page <= 1}
+            onClick={() => onPage(page - 1)} aria-label="上一页">
+            <ChevronLeft size={14} aria-hidden="true" />上一页
+          </Button>
+          <Button variant="outline" size="sm" className="action-button" disabled={busy || page >= totalPages}
+            onClick={() => onPage(page + 1)} aria-label="下一页">
+            下一页<ChevronRight size={14} aria-hidden="true" />
+          </Button>
+        </div>
+      </nav>}
+    </> : <EmptyState title="暂无 API 会话" icon={<Layers3 size={22} aria-hidden="true" />}>
       通过接入配置发起对话后，可在这里查看会话。
     </EmptyState>}
   </section>;
 }
 
 export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: Notify; go: (page: "settings" | "cookie") => void }) {
-  const { data, error, loading, refresh, update } = useResource(api.compatStatus);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const loadCompat = useCallback(
+    (signal: AbortSignal) => api.compatStatus(signal, { page, pageSize }),
+    [api, page, pageSize],
+  );
+  const { data, error, loading, refresh, update } = useResource(loadCompat);
   const { data: settings, refresh: refreshSettings } = useResource(api.getSettings);
   const [operation, setOperation] = useState<SessionAction>();
   const busy = loading || !!operation;
   const manageDisabled = busy || !!error;
+  const total = data?.sessions_total ?? data?.sessions.length ?? 0;
+  const totalPages = data?.sessions_total_pages ?? Math.max(1, Math.ceil(total / pageSize));
+  const activePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    if (!loading && data?.sessions_total_pages && page > data.sessions_total_pages) {
+      setPage(data.sessions_total_pages);
+    }
+  }, [loading, data?.sessions_total_pages, page]);
 
   async function run(action: SessionAction) {
     if (manageDisabled) return;
@@ -359,12 +399,25 @@ export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: No
       if (action.kind === "delete") {
         const result = await api.deleteCompatSession(action.key);
         if (!result.ok || result.conversation_key !== action.key) throw new ApiError(0, "服务未确认删除，请重试。");
-        update((status) => status && { ...status, sessions: status.sessions.filter(({ conversation_key }) => conversation_key !== action.key) });
+        const remainingOnPage = (data?.sessions.length ?? 1) - 1;
+        update((status) => status && {
+          ...status,
+          sessions: status.sessions.filter(({ conversation_key }) => conversation_key !== action.key),
+          sessions_total: Math.max(0, (status.sessions_total ?? status.sessions.length) - (result.removed ? 1 : 0)),
+        });
         notify({ title: result.removed ? "已删除 API 会话" : "该 API 会话已不存在", status: "success" });
+        if (remainingOnPage <= 0 && page > 1) {
+          setPage((current) => Math.max(1, current - 1));
+          return;
+        }
       } else {
         const result = await api.cleanupCompat(action.all);
         if (!result.ok) throw new ApiError(0, "服务未确认清理，请重试。");
         notify({ title: "API 清理完成", description: `已清理 ${result.removed} 个会话、${result.files_removed} 个文件`, status: "success" });
+        if (page !== 1) {
+          setPage(1);
+          return;
+        }
       }
       await refresh();
     } catch (failure) {
@@ -404,8 +457,9 @@ export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: No
       <ApiConfig features={settings?.api} notify={notify} />
       {data && <>
         <ApiModels models={data.models} />
-        <ApiSessions sessions={data.sessions} busy={manageDisabled} operation={operation} notify={notify}
-          onRun={(action) => void run(action)} />
+        <ApiSessions sessions={data.sessions} total={total} page={activePage} pageSize={pageSize} totalPages={totalPages}
+          busy={manageDisabled} operation={operation} notify={notify} onRun={(action) => void run(action)}
+          onPage={setPage} onPageSize={(next) => { setPageSize(next); setPage(1); }} />
       </>}
     </div>
   </div>;

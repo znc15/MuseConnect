@@ -15,6 +15,8 @@ RUN npm run build \
 FROM python:3.11-slim
 WORKDIR /app
 
+ARG INSTALL_FFMPEG=false
+
 ENV PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
     MUSE_CONNECT_DATA_DIR=/app/data \
@@ -22,7 +24,8 @@ ENV PYTHONUNBUFFERED=1 \
     MUSE_CONNECT_SELF_UPDATE_DIR=/app/.venv
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+       $(if [ "$INSTALL_FFMPEG" = "true" ]; then echo ffmpeg; fi) \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 muse \
     && useradd --uid 10001 --gid muse --create-home muse \

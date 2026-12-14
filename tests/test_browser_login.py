@@ -432,3 +432,33 @@ def test_login_window_only_uses_dedicated_muse_site():
     driver.get_cookie.assert_called_once_with("hatch_sess")
     window.close()
     driver.quit.assert_called_once()
+
+
+@pytest.mark.parametrize("browser", ["embedded"], indirect=True)
+def test_embedded_remote_login_allows_forwarded_https_and_opt_in_http(browser, monkeypatch):
+    _, client, _, _ = browser
+    remote_headers = {"Host": "remote.example"}
+    assert client.get(ROOT, headers=remote_headers).json()["mode"] == "off"
+
+    proxied_headers = {
+        "Host": "remote.example",
+        "X-Forwarded-Proto": "https",
+        "Origin": "https://remote.example",
+    }
+    assert client.get(ROOT, headers=proxied_headers).json()["mode"] == "embedded"
+    started = client.post(
+        ROOT + "/start", headers=proxied_headers, json={"target": None, "automatic": True}
+    )
+    assert started.status_code == 200
+    ticket = {"X-Muse-Login": started.json()["ticket"], **proxied_headers}
+    assert client.post(ROOT + "/cancel", headers=ticket).status_code == 200
+
+    monkeypatch.setenv("MUSE_BROWSER_ALLOW_REMOTE_HTTP", "true")
+    http_headers = {"Host": "192.168.1.20:8080", "Origin": "http://192.168.1.20:8080"}
+    assert client.get(ROOT, headers=http_headers).json()["mode"] == "embedded"
+    started_http = client.post(
+        ROOT + "/start", headers=http_headers, json={"target": None, "automatic": True}
+    )
+    assert started_http.status_code == 200
+    ticket_http = {"X-Muse-Login": started_http.json()["ticket"], **http_headers}
+    assert client.post(ROOT + "/cancel", headers=ticket_http).status_code == 200

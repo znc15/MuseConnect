@@ -62,6 +62,43 @@ _SECTION_FIELDS = {
         "dingtalk", "enabled", "client_id", "client_secret", "robot_code", *_ALLOWLIST_FIELDS
     ),
     "discord": _prefixed("discord", "enabled", "bot_token", *_ALLOWLIST_FIELDS),
+    "wecom": _prefixed(
+        "wecom",
+        "enabled",
+        "corp_id",
+        "agent_id",
+        "secret",
+        "token",
+        "encoding_aes_key",
+        *_ALLOWLIST_FIELDS,
+    ),
+    "slack": _prefixed("slack", "enabled", "bot_token", "app_token", *_ALLOWLIST_FIELDS),
+    "matrix": _prefixed(
+        "matrix",
+        "enabled",
+        "homeserver",
+        "user_id",
+        "access_token",
+        "auto_join",
+        *_ALLOWLIST_FIELDS,
+    ),
+    "whatsapp": _prefixed(
+        "whatsapp",
+        "enabled",
+        "phone_number_id",
+        "access_token",
+        "verify_token",
+        "app_secret",
+        "api_version",
+        *_ALLOWLIST_FIELDS,
+    ),
+    "line": _prefixed(
+        "line",
+        "enabled",
+        "channel_access_token",
+        "channel_secret",
+        *_ALLOWLIST_FIELDS,
+    ),
     "voice": {
         field: field
         for field in (
@@ -149,6 +186,17 @@ _SECRET_FIELDS = {
     "feishu_encrypt_key",
     "dingtalk_client_secret",
     "discord_bot_token",
+    "wecom_secret",
+    "wecom_token",
+    "wecom_encoding_aes_key",
+    "slack_bot_token",
+    "slack_app_token",
+    "matrix_access_token",
+    "whatsapp_access_token",
+    "whatsapp_verify_token",
+    "whatsapp_app_secret",
+    "line_channel_access_token",
+    "line_channel_secret",
     "stt_api_key",
     "tts_api_key",
     "api_keys",
@@ -156,7 +204,13 @@ _SECRET_FIELDS = {
     "update_webhook_secret",
 }
 _CLEARABLE_SECRETS = {"update_github_token", "update_webhook_secret"}
-_WEBHOOK_PATHS = {"qq_bot": "/webhooks/qq-bot", "feishu": "/webhooks/feishu"}
+_WEBHOOK_PATHS = {
+    "qq_bot": "/webhooks/qq-bot",
+    "feishu": "/webhooks/feishu",
+    "wecom": "/webhooks/wecom",
+    "whatsapp": "/webhooks/whatsapp",
+    "line": "/webhooks/line",
+}
 _CHOICES = {
     "onebot_mode": ("reverse", "forward"),
     "qq_bot_mode": ("websocket", "webhook"),
@@ -223,6 +277,8 @@ def _validate_value(attr: str, value: Any) -> Any:
         raise ValueError("update.repo 须为 owner/repo 格式，仅使用字母、数字、点、下划线或连字符。")
     if attr == "update_webhook_url" and value:
         _validate_http_url(value, "update.webhook_url 须为有效的 http:// 或 https:// 地址。")
+    if attr == "matrix_homeserver" and value:
+        _validate_http_url(value, "matrix.homeserver 须为有效的 http:// 或 https:// 地址。")
     if attr == "tts_api_base_url" and value:
         validate_tts_url(value)
     elif attr == "tts_custom_headers":

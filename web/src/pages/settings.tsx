@@ -311,7 +311,10 @@ function PlatformEditor({ platform, onSelect, channels, editor, notify }: {
   const { label, protocol, icon: Icon } = imPlatforms[platform];
   const saved = readSection(view, platform);
   const mode = edits[platform]?.mode ?? saved.mode;
-  const webhook = mode === "webhook" && typeof saved.webhook_path === "string" ? saved.webhook_path : undefined;
+  const webhook = (mode === undefined || mode === "webhook") && typeof saved.webhook_path === "string"
+    ? saved.webhook_path : undefined;
+  const proxyNote = platform === "discord" || platform === "slack" || platform === "matrix"
+    || platform === "whatsapp" || platform === "line";
   return <div className="settings-im-grid">
     <div className="panel settings-platforms" role="group" aria-label="选择 IM 平台">
       {imChannels.map((channel) => {
@@ -337,8 +340,8 @@ function PlatformEditor({ platform, onSelect, channels, editor, notify }: {
       </header>
       <Fields key={platform} section={platform} editor={editor} />
       {webhook && <WebhookAddress path={webhook} notify={notify} />}
-      {platform === "discord" && <p className="settings-proxy-note"><Network size={15} aria-hidden="true" />
-        <span>Discord 连接使用<a href="/proxy" target="_blank" rel="noopener noreferrer">网络代理<span className="sr-only">（在新标签页打开）</span></a>配置。</span>
+      {proxyNote && <p className="settings-proxy-note"><Network size={15} aria-hidden="true" />
+        <span>{label} 连接使用<a href="/proxy" target="_blank" rel="noopener noreferrer">网络代理<span className="sr-only">（在新标签页打开）</span></a>配置。</span>
       </p>}
       <div className="settings-access" role="group" aria-labelledby="settings-access-title" aria-describedby="settings-access-help">
         <div className="settings-access-heading">
@@ -528,7 +531,7 @@ export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }
     <header className="page-heading settings-heading">
       <div className="settings-heading-copy">
         <h1>系统设置</h1>
-        <p>管理 6 大 IM 平台、语音多模态、Muse 轮询、ACP 与 API 兼容。保存后立即生效。</p>
+        <p>管理 11 个 IM 平台、语音多模态、Muse 轮询、ACP 与 API 兼容。保存后立即生效。</p>
       </div>
       <div className="page-actions settings-actions" data-dirty={dirty}>
         <div className="settings-action-status" role="status">
