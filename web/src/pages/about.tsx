@@ -14,7 +14,7 @@ import { useResource, type Resource } from "@/hooks/use-resource";
 import { errorText, health, type ConsoleApi } from "@/lib/api";
 import { channelLabel } from "@/lib/channels";
 import type {
-  AboutInfo, BackupInfo, DeployMode, ImChannel, UpdateChannel, UpdateCheckResult, UpdateJobStatus,
+  AboutInfo, BackupInfo, DeployMode, ImChannel, UpdateChannel, UpdateCheckResult, UpdateJobStatus, UpdateStrategy,
 } from "@/lib/contracts";
 import { fileSize, stampLabel, versionLabel } from "@/lib/presentation";
 import "@/styles/group-chat.css";
@@ -26,15 +26,24 @@ const deployLabels: Record<DeployMode, string> = {
 };
 const deployCommands: Record<DeployMode, string> = {
   docker: "docker compose pull && docker compose up -d",
-  git_source: "git pull origin main && docker compose up -d --build",
+  git_source: "git pull origin main && uv sync && cd web && npm ci && npm run build",
   pip: "pip install -U muse-connect",
 };
-const updateSteps: ReadonlyArray<{ state: UpdateJobStatus["state"]; label: string }> = [
-  { state: "preflight", label: "预检环境" },
-  { state: "backing_up", label: "自动备份" },
-  { state: "triggering", label: "触发更新" },
-  { state: "waiting_restart", label: "等待服务重启" },
-];
+const strategyReadyLabel: Record<UpdateStrategy, string> = {
+  webhook: "在线更新已就绪",
+  git_self: "一键更新已就绪",
+  pip_self: "一键更新已就绪",
+  docker_self: "一键更新已就绪",
+  manual: "在线更新未配置",
+};
+function updateStepsFor(strategy: UpdateStrategy): ReadonlyArray<{ state: UpdateJobStatus["state"]; label: string }> {
+  return [
+    { state: "preflight", label: "预检环境" },
+    { state: "backing_up", label: "自动备份" },
+    { state: "triggering", label: strategy === "webhook" ? "触发更新" : "下载并安装" },
+    { state: "waiting_restart", label: "等待服务重启" },
+  ];
+}
 const updateChannels: ReadonlyArray<{ value: UpdateChannel; label: string; icon: typeof CircleCheck }> = [
   { value: "stable", label: "正式版", icon: CircleCheck },
   { value: "prerelease", label: "预览版", icon: FlaskConical },
@@ -75,9 +84,9 @@ function ChannelBadges({ channels, online }: { channels: ImChannel[]; online?: b
   </div> : <span className="data-subtle">无</span>;
 }
 
-function AboutHero({ about, channel, onChannel, checking, configured, onCheck }: {
+function AboutHero({ about, channel, onChannel, checking, canUpdate, strategy, onCheck }: {
   about: AboutInfo; channel: UpdateChannel; onChannel: (channel: UpdateChannel) => void;
-  checking: boolean; configured: boolean; onCheck: () => void;
+  checking: boolean; canUpdate: boolean; strategy: UpdateStrategy; onCheck: () => void;
 }) {
   const CheckIcon = checking ? LoaderCircle : RefreshCw;
   const deploy = about.deploy_mode ?? "docker";
@@ -91,8 +100,8 @@ function AboutHero({ about, channel, onChannel, checking, configured, onCheck }:
         <p>{about.description}</p>
         <div className="about-hero-meta">
           <span className="about-deploy" data-ready="true">部署方式 {deployLabels[deploy]}</span>
-          <span className="about-webhook-state" data-ready={configured}>
-            <ShieldCheck size={12} aria-hidden="true" />{configured ? "在线更新已就绪" : "在线更新未配置"}
+          <span className="about-webhook-state" data-ready={canUpdate}>
+            <ShieldCheck size={12} aria-hidden="true" />{canUpdate ? strategyReadyLabel[strategy] : "在线更新未配置"}
           </span>
           <div className="about-channel-control">
             <span className="about-channel-label" id="about-channel-label">更新通道</span>
@@ -125,17 +134,21 @@ function AboutHero({ about, channel, onChannel, checking, configured, onCheck }:
   </section>;
 }
 
-function JobProgress({ job }: { job: UpdateJobStatus }) {
+function JobProgress({ job, strategy }: { job: UpdateJobStatus; strategy: UpdateStrategy }) {
+  const steps = updateStepsFor(strategy);
   return <div className="about-progress" aria-label="更新进度">
-    {updateSteps.map((step) => <div className="about-step" key={step.state}
+    {steps.map((step) => <div className="about-step" key={step.state}
       data-state={step.state === job.state ? "active" : stepTone(job, step.state)}>
       <span className="about-step-dot" aria-hidden="true">
         {stepTone(job, step.state) === "done" ? <CircleCheck size={10} /> : null}
       </span>
       <span>{step.label}</span>
     </div>)}
-    {job.message && <p className="about-job-message"><Terminal size={13} aria-hidden="true" />{job.message}</p>}
+    {job.message && !job.error && <p className="about-job-message"><Terminal size={13} aria-hidden="true" />{job.message}</p>}
     {job.error && <p className="about-job-message" data-error="true"><CircleAlert size={13} aria-hidden="true" />{job.error}</p>}
+    {!!job.logs?.length && <ol className="about-job-logs" aria-label="更新日志">
+      {job.logs.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}
+    </ol>}
   </div>;
 }
 
@@ -149,11 +162,19 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
   const [autoBackup, setAutoBackup] = useState(true);
   const [serviceMessage, setServiceMessage] = useState("");
   const handled = useRef("");
+  const jobRef = useRef<UpdateJobStatus | undefined>(undefined);
   const initial = useResource(api.getUpdateStatus);
   const deploy = result?.deploy_mode ?? about?.deploy_mode ?? "docker";
   const configured = result?.webhook_configured ?? about?.webhook_configured ?? false;
+  const strategy: UpdateStrategy = result?.update_strategy ?? about?.update_strategy ?? (configured ? "webhook" : "manual");
+  const canUpdate = result?.can_update ?? about?.can_update ?? (strategy !== "manual");
   const command = result?.upgrade_command || deployCommands[deploy];
+  const currentVersion = result?.current_version ?? about?.version ?? "";
   const target = job?.target_version ?? result?.latest_version ?? null;
+
+  useEffect(() => {
+    jobRef.current = job;
+  }, [job]);
 
   useEffect(() => {
     if (initial.data) setJob(initial.data);
@@ -235,38 +256,58 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
     if (job?.state !== "waiting_restart") return;
     let cancelled = false;
     let attempts = 0;
+    let sawDown = false;
+    let downRecoveries = 0;
     let timer: number | undefined;
+    const prevNorm = currentVersion.replace(/^v/i, "");
+    const targetNorm = target?.replace(/^v/i, "") ?? "";
     const tick = async () => {
       attempts += 1;
       try {
         const info = await health();
         if (cancelled) return;
-        const same = !target || info.version.replace(/^v/i, "") === target.replace(/^v/i, "");
-        setServiceMessage(same
-          ? "更新完成，正在重新加载控制台。"
-          : `服务已恢复，当前版本 ${versionLabel(info.version)}，正在重新加载。`);
-        notify({
-          title: same ? "更新完成" : "服务已恢复",
-          description: `当前版本 ${versionLabel(info.version)}`,
-          status: "success",
-        });
-        window.setTimeout(() => { if (!cancelled) location.reload(); }, 1400);
-        return;
+        const liveNorm = info.version.replace(/^v/i, "");
+        const reachedTarget = Boolean(targetNorm) && liveNorm === targetNorm;
+        const versionChanged = Boolean(prevNorm) && liveNorm !== prevNorm;
+        if (reachedTarget || versionChanged) {
+          setServiceMessage(`已更新至 ${versionLabel(info.version)}，正在重新加载控制台。`);
+          notify({
+            title: "更新完成",
+            description: `当前版本 ${versionLabel(info.version)}`,
+            status: "success",
+          });
+          window.setTimeout(() => { if (!cancelled) location.reload(); }, 1200);
+          return;
+        }
+        if (sawDown) {
+          downRecoveries += 1;
+          if (downRecoveries >= 2) {
+            setServiceMessage(`服务已恢复，当前版本 ${versionLabel(info.version)}，正在重新加载。`);
+            notify({
+              title: "服务已恢复",
+              description: `当前版本 ${versionLabel(info.version)}`,
+              status: "success",
+            });
+            window.setTimeout(() => { if (!cancelled) location.reload(); }, 1200);
+            return;
+          }
+        }
       } catch {
-        // The service is still restarting.
+        sawDown = true;
+        if (!cancelled) setServiceMessage("服务正在重启，等待恢复连接。");
       }
       if (attempts >= 90) {
         setServiceMessage("等待服务重启超时，请稍后手动刷新。");
         return;
       }
-      timer = window.setTimeout(tick, 2000);
+      timer = window.setTimeout(tick, 1800);
     };
     timer = window.setTimeout(tick, 1500);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [job?.state, target, notify]);
+  }, [job?.state, target, currentVersion, notify]);
 
   async function apply() {
     if (applying || job && !["idle", "completed", "failed"].includes(job.state)) return;
@@ -277,10 +318,28 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
       const next = await api.applyUpdate({
         target_version: result?.latest_version ?? undefined,
         create_backup: autoBackup,
+        channel,
       });
-      setJob(next);
-      notify({ title: "在线更新已启动", description: autoBackup ? "先备份数据，再触发更新。" : "正在触发更新。", status: "info" });
+      if (next) setJob(next);
+      if (next?.state === "failed") {
+        const key = `failed:${next.error ?? next.message}`;
+        setApplying(false);
+        if (handled.current !== key) {
+          handled.current = key;
+          notify({ title: "在线更新失败", description: next.error ?? next.message, status: "error" });
+        }
+      } else if (next?.state === "waiting_restart") {
+        void backups.refresh();
+        notify({
+          title: strategy === "webhook" ? "在线更新已触发" : "更新安装完成",
+          description: "正在等待服务重启并加载新版本。",
+          status: "info",
+        });
+      }
     } catch (failure) {
+      if (jobRef.current?.state === "waiting_restart") {
+        return;
+      }
       setApplying(false);
       notify({ title: errorText(failure, "启动在线更新失败。"), status: "error" });
     }
@@ -332,6 +391,37 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
         {result.release_url && <ButtonLink href={result.release_url} target="_blank" rel="noreferrer" variant="outline"
           size="sm" className="action-button"><ExternalLink size={14} aria-hidden="true" />查看 Release</ButtonLink>}
       </header>
+      <div className="about-upgrade-section">
+        {canUpdate ? <>
+          <div className="about-apply">
+            <label>
+              <input type="checkbox" checked={autoBackup} disabled={jobRunning}
+                onChange={(event) => setAutoBackup(event.target.checked)} />
+              更新前自动备份数据
+            </label>
+            <Button className="action-button" disabled={jobRunning || !result.has_update}
+              onClick={() => void apply()}>
+              {jobRunning ? <LoaderCircle className="gc-spin" size={15} /> : <Rocket size={15} />}
+              {jobRunning ? "正在更新" : autoBackup ? "备份并立即更新" : "立即更新"}
+            </Button>
+          </div>
+          {(jobRunning || job?.state === "failed") && job && <JobProgress job={job} strategy={strategy} />}
+          {serviceMessage && <p className="about-job-message" role="status">
+            <LoaderCircle className="gc-spin" size={13} aria-hidden="true" />{serviceMessage}
+          </p>}
+        </> : <>
+          <p className="about-apply-note">
+            <CircleAlert size={14} aria-hidden="true" />
+            {deploy === "docker"
+              ? "当前容器镜像未启用在线更新。拉取新版镜像或叠加 docker-compose.updater.yml 后即可直接点击更新。"
+              : "当前运行环境目录只读，请使用下方升级命令完成更新。"}
+          </p>
+          <div className="about-apply">
+            {deploy === "docker" && <Button variant="outline" className="action-button" disabled={!go}
+              onClick={() => go?.("settings")}><Settings size={15} />前往系统设置</Button>}
+          </div>
+        </>}
+      </div>
       {result.release_notes && <div className="about-upgrade-section">
         <h3><History size={14} aria-hidden="true" />更新说明</h3>
         <div className="markdown about-release-body">
@@ -361,37 +451,6 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
             <Copy size={13} aria-hidden="true" />复制
           </Button>
         </div>
-      </div>
-      <div className="about-upgrade-section">
-        {configured ? <>
-          <div className="about-apply">
-            <label>
-              <input type="checkbox" checked={autoBackup} disabled={applying}
-                onChange={(event) => setAutoBackup(event.target.checked)} />
-              更新前自动备份数据
-            </label>
-            <Button className="action-button" disabled={jobRunning || !result.has_update}
-              onClick={() => void apply()}>
-              {jobRunning ? <LoaderCircle className="gc-spin" size={15} /> : <Rocket size={15} />}
-              {jobRunning ? "正在更新" : "备份并立即在线更新"}
-            </Button>
-          </div>
-          {jobRunning && job && <JobProgress job={job} />}
-          {serviceMessage && <p className="about-job-message" role="status">
-            <LoaderCircle className="gc-spin" size={13} aria-hidden="true" />{serviceMessage}
-          </p>}
-        </> : <>
-          <p className="about-apply-note">
-            <CircleAlert size={14} aria-hidden="true" />
-            {deploy === "pip"
-              ? "Python 包部署请使用升级命令完成更新。"
-              : "未配置在线更新回调。配置 Watchtower 或自定义 Webhook 后可在此一键更新。"}
-          </p>
-          <div className="about-apply">
-            {deploy !== "pip" && <Button variant="outline" className="action-button" disabled={!go}
-              onClick={() => go?.("settings")}><Settings size={15} />前往系统设置</Button>}
-          </div>
-        </>}
       </div>
     </section>
   </div>;
@@ -535,7 +594,7 @@ export function AboutPage({ api, notify, update, onCheck, go }: {
   const about = useResource(api.getAbout);
   const backups = useResource(api.listBackups);
   const [channel, setChannel] = useState<UpdateChannel>(update.data?.channel ?? "stable");
-  const [localResult, setLocalResult] = useState<UpdateCheckResult>();
+  const [localResults, setLocalResults] = useState<Partial<Record<UpdateChannel, UpdateCheckResult>>>({});
   const [localError, setLocalError] = useState("");
   const [localChecking, setLocalChecking] = useState(false);
   const channelTouched = useRef(false);
@@ -547,40 +606,53 @@ export function AboutPage({ api, notify, update, onCheck, go }: {
 
   const defaultChannel = update.data?.channel ?? about.data?.update_channel ?? "stable";
   const matchesDefault = channel === defaultChannel;
+  const localResult = localResults[channel];
   const result = matchesDefault ? update.data : localResult;
   const checking = matchesDefault ? update.loading : localChecking;
   const failure = matchesDefault
     ? update.error ? errorText(update.error, "检查更新失败，请重试。") : update.data?.error ?? undefined
     : localError || localResult?.error || undefined;
 
-  async function check() {
-    if (matchesDefault) {
+  const checkChannel = useCallback(async (targetChannel: UpdateChannel, force = true) => {
+    if (targetChannel === defaultChannel) {
       onCheck();
       return;
     }
     setLocalChecking(true);
     setLocalError("");
     try {
-      setLocalResult(await api.checkUpdate(true, undefined, channel));
+      const checked = await api.checkUpdate(force, undefined, targetChannel);
+      setLocalResults((prev) => ({ ...prev, [targetChannel]: checked }));
     } catch (error) {
       setLocalError(errorText(error, "检查更新失败，请重试。"));
     } finally {
       setLocalChecking(false);
     }
+  }, [api, defaultChannel, onCheck]);
+
+  function handleChannelChange(next: UpdateChannel) {
+    channelTouched.current = true;
+    setChannel(next);
+    setLocalError("");
+    if (next !== defaultChannel && !localResults[next]) {
+      void checkChannel(next, false);
+    }
   }
 
   const configured = result?.webhook_configured ?? about.data?.webhook_configured ?? false;
+  const strategy: UpdateStrategy = result?.update_strategy ?? about.data?.update_strategy ?? (configured ? "webhook" : "manual");
+  const canUpdate = result?.can_update ?? about.data?.can_update ?? (strategy !== "manual");
 
   return <div className="page about-page">
     <PageHeading title="关于与更新" />
     <div className="about-sections">
       {!!about.error && <Trouble retry={() => void about.refresh()}>{errorText(about.error, "读取运行环境失败。")}</Trouble>}
       {about.data && <AboutHero about={about.data} channel={channel}
-        onChannel={(next) => { channelTouched.current = true; setChannel(next); }} checking={checking}
-        configured={configured} onCheck={() => void check()} />}
+        onChannel={handleChannelChange} checking={checking}
+        canUpdate={canUpdate} strategy={strategy} onCheck={() => void checkChannel(channel, true)} />}
       {!about.data && about.loading && <Busy>正在读取运行环境</Busy>}
       <UpdateCenter api={api} about={about.data} result={result} error={failure} checking={checking}
-        channel={channel} notify={notify} onCheck={() => void check()} go={go} backups={backups} />
+        channel={channel} notify={notify} onCheck={() => void checkChannel(channel, true)} go={go} backups={backups} />
       <BackupPanel api={api} notify={notify} backups={backups} />
       {about.data && <div className="about-detail-grid">
         <Runtime about={about.data} /><Credits license={about.data.license} />

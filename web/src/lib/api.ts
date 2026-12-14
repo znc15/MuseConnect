@@ -186,7 +186,7 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       const result = await get<UpdateJobEnvelope>("/api/system/update/status", signal);
       return readUpdateJob(result);
     },
-    applyUpdate: async (body?: { target_version?: string; create_backup?: boolean }) => {
+    applyUpdate: async (body?: { target_version?: string; create_backup?: boolean; channel?: UpdateChannel }) => {
       const result = await post<UpdateJobEnvelope>("/api/system/update/apply", body ?? {});
       return readUpdateJob(result);
     },

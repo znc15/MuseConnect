@@ -725,6 +725,21 @@ textarea.gc-input { resize: vertical; line-height: 1.55; }
 .about-step[data-state="failed"] .about-step-dot { border-color: var(--destructive); background: var(--error-tint); color: var(--destructive); }
 .about-job-message { display: flex; align-items: flex-start; gap: 7px; margin-top: 8px; padding: 8px 9px; border-radius: var(--gc-nested, 8px); background: var(--muted); color: var(--foreground); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; }
 .about-job-message[data-error="true"] { background: var(--error-tint); color: var(--destructive); }
+.about-job-logs {
+  display: grid;
+  gap: 3px;
+  max-height: 160px;
+  overflow-y: auto;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 0.5px solid var(--border);
+  border-radius: var(--gc-nested, 8px);
+  background: var(--background);
+  color: var(--muted-foreground);
+  font: 12px/1.55 var(--font-mono, monospace);
+  list-style: none;
+  overflow-wrap: anywhere;
+}
 .about-backup-panel { padding: 15px 18px; }
 .about-backup-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
 .about-backup-head > div { display: flex; align-items: center; gap: 7px; }

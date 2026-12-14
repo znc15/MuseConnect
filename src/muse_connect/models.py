@@ -350,6 +350,7 @@ class PollEventsResult(BaseModel):
 DeployMode = Literal["docker", "git_source", "pip"]
 UpdateChannel = Literal["stable", "prerelease"]
 UpdateWebhookMode = Literal["watchtower", "custom_post"]
+UpdateStrategy = Literal["webhook", "git_self", "pip_self", "docker_self", "manual"]
 
 
 class ReleaseAsset(BaseModel):
@@ -372,6 +373,8 @@ class UpdateCheckResult(BaseModel):
     deploy_mode: DeployMode = "git_source"
     webhook_configured: bool = False
     webhook_mode: UpdateWebhookMode = "watchtower"
+    can_update: bool = False
+    update_strategy: UpdateStrategy = "manual"
     upgrade_command: str = ""
     assets: list[ReleaseAsset] = Field(default_factory=list)
 
@@ -423,3 +426,5 @@ class AboutInfo(BaseModel):
     deploy_mode: DeployMode = "git_source"
     update_channel: UpdateChannel = "stable"
     webhook_configured: bool = False
+    can_update: bool = False
+    update_strategy: UpdateStrategy = "manual"

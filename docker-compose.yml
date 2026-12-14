@@ -1,5 +1,6 @@
 services:
   muse-connect:
+    image: ghcr.io/znc15/museconnect:${MUSE_CONNECT_IMAGE_TAG:-latest}
     build: .
     env_file: .env
     networks: [default, login]

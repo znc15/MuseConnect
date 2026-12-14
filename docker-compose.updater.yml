@@ -7,6 +7,7 @@
 # private updater network instead.
 services:
   muse-connect:
+    image: ghcr.io/znc15/museconnect:${MUSE_CONNECT_IMAGE_TAG:-latest}
     environment:
       UPDATE_CHANNEL: "${UPDATE_CHANNEL:-stable}"
       UPDATE_CHECK_INTERVAL_HOURS: "${UPDATE_CHECK_INTERVAL_HOURS:-6}"

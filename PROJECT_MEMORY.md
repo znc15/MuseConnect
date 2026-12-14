@@ -1,5 +1,11 @@
 # MuseConnect 项目接续
 
+## 2026-12-14 v0.10.2 全部署形态一键直接点击更新与容器内自更新
+
+- **原生自更新与优雅重启**：`core/updater.py`、`models.py`、`web/update.py`、`main.py`、`__main__.py` 新增 `can_update` 与 `update_strategy`（`webhook` / `git_self` / `pip_self` / `docker_self` / `manual`）。`git_source`、`pip` 与新版非 root Docker 容器（`Dockerfile` 改用 `muse` 拥有的 `/app/.venv` 与静态目录并设 `MUSE_CONNECT_SELF_UPDATE_DIR`）零配置即可在控制台一键热备、拉取安装、SHA-256 校验替换前端静态资源并优雅重启（POSIX `os.execv` 保 PID，Windows 拉起新进程）；已配 Watchtower/Webhook 时优先走回调。同步修复 `docker-compose.yml` 与 `docker-compose.updater.yml` 缺少 GHCR 镜像名的问题。
+- **更新页体验与缺陷修复**：`web/src/pages/about.tsx` 与 `group-chat.css` 将「备份并立即更新 / 立即更新」置顶至更新卡片首屏，切换正式版/预览版自动查询对应通道，展示 4 步进度与实时等宽日志；修复等待重启提前误刷新与失败重复弹窗问题。
+- **验证与发布**：Ruff、全量 pytest 1,204 项（含新增 4 组自更新与安全校验用例）、TypeScript、Vite 构建及隔离 Mock 实机浏览器验证通过；发布标签 `v0.10.2`。[v0.10.2 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.10.2) / [与 v0.10.1 对比](https://github.com/znc15/MuseConnect/compare/v0.10.1...v0.10.2)。
+
 ## 2026-12-14 v0.10.1 同步升级 muse-cli 0.3.33 与更新通道分段切换样式
 
 - **升级 `muse-cli`（`0.3.25` → `0.3.33`）**：同步 `pyproject.toml`、`uv.lock`、`.venv` 及协议说明/测试夹具；上游 Noise 网关连接参数（`app_id=hatch-web`）与令牌校验变更与现有网关封装兼容。

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import sqlite3
+import tarfile
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -30,7 +31,9 @@ from muse_connect.core.updater import (
     OnlineUpdateManager,
     UpdateBusyError,
     UpdateChecker,
+    _extract_static_tarball,
     detect_deploy_mode,
+    detect_update_strategy,
     upgrade_command,
 )
 from muse_connect.models import AttachmentKind, UpdateCheckResult, UpdateJobStatus
@@ -616,3 +619,237 @@ async def test_online_update_proxy_only_failure_is_readable(
     status = await manager.start_update(create_backup=False)
     assert status.state == "failed"
     assert "仅走代理" in (status.error or "")
+
+
+def _make_tar_gz(entries: dict[str, bytes], *, symlink: tuple[str, str] | None = None) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in entries.items():
+            info = tarfile.TarInfo(name=name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        if symlink is not None:
+            link = tarfile.TarInfo(name=symlink[0])
+            link.type = tarfile.SYMTYPE
+            link.linkname = symlink[1]
+            tar.addfile(link)
+    return buf.getvalue()
+
+
+def test_detect_update_strategy_covers_all_modes(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    monkeypatch.setattr(updater, "_project_root", lambda: repo)
+    monkeypatch.setattr(updater, "_static_dir", lambda: static_dir)
+    monkeypatch.delenv("MUSE_CONNECT_SELF_UPDATE_DIR", raising=False)
+
+    monkeypatch.setattr(updater.shutil, "which", lambda name: "/usr/bin/git" if name == "git" else None)
+    assert detect_update_strategy(settings, "git_source") == "git_self"
+    assert detect_update_strategy(settings, "pip") == "pip_self"
+    assert detect_update_strategy(settings, "docker") == "manual"
+
+    venv_dir = tmp_path / "venv"
+    venv_dir.mkdir()
+    monkeypatch.setenv("MUSE_CONNECT_SELF_UPDATE_DIR", str(venv_dir))
+    assert detect_update_strategy(settings, "docker") == "docker_self"
+
+    settings.update_webhook_url = "http://muse-updater:8080/v1/update"
+    assert detect_update_strategy(settings, "git_source") == "webhook"
+    assert detect_update_strategy(settings, "docker") == "webhook"
+
+
+def test_extract_static_tarball_verifies_sha256_and_blocks_traversal(tmp_path: Path) -> None:
+    dest = tmp_path / "static"
+    dest.mkdir()
+    (dest / "index.html").write_text("old", encoding="utf-8")
+
+    good = _make_tar_gz({"index.html": b"<h1>v0.10.2</h1>", "assets/app.js": b"console.log(1)"})
+    digest = hashlib.sha256(good).hexdigest()
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        _extract_static_tarball(good, dest, expected_sha256="0" * 64)
+    assert (dest / "index.html").read_text(encoding="utf-8") == "old"
+
+    evil_path = _make_tar_gz({"../escape.txt": b"boom", "index.html": b"ok"})
+    with pytest.raises(ValueError, match="路径越界"):
+        _extract_static_tarball(evil_path, dest)
+
+    evil_link = _make_tar_gz({"index.html": b"ok"}, symlink=("assets/pwn", "/etc/passwd"))
+    with pytest.raises(ValueError, match="不安全条目"):
+        _extract_static_tarball(evil_link, dest)
+
+    missing_index = _make_tar_gz({"assets/app.js": b"x"})
+    with pytest.raises(ValueError, match="缺少 index.html"):
+        _extract_static_tarball(missing_index, dest)
+
+    _extract_static_tarball(good, dest, expected_sha256=digest)
+    assert (dest / "index.html").read_bytes() == b"<h1>v0.10.2</h1>"
+    assert (dest / "assets" / "app.js").read_bytes() == b"console.log(1)"
+
+
+async def test_git_self_update_rejects_dirty_tree_and_applies_clean_release(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MUSE_CONNECT_DEPLOY_MODE", "git_source")
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "uv.lock").write_text("", encoding="utf-8")
+    static_dir = repo / "src" / "muse_connect" / "web" / "static"
+    static_dir.mkdir(parents=True)
+    (static_dir / "index.html").write_text("old-ui", encoding="utf-8")
+    _write_sqlite(settings.db_path, ["row"])
+
+    monkeypatch.setattr(updater, "_project_root", lambda: repo)
+    monkeypatch.setattr(updater, "_static_dir", lambda: static_dir)
+    monkeypatch.setattr(
+        updater.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in {"git", "uv"} else None,
+    )
+
+    static_tar = _make_tar_gz({"index.html": b"new-ui-0.10.2"})
+    sha_text = f"{hashlib.sha256(static_tar).hexdigest()}  muse-connect-web-static-v0.10.2.tar.gz\n"
+
+    def github(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/releases/tags/v0.10.2"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v0.10.2",
+                    "assets": [
+                        {
+                            "name": "muse-connect-web-static-v0.10.2.tar.gz",
+                            "size": len(static_tar),
+                            "browser_download_url": "https://cdn.example.test/static.tar.gz",
+                        },
+                        {
+                            "name": "SHA256SUMS",
+                            "size": len(sha_text),
+                            "browser_download_url": "https://cdn.example.test/SHA256SUMS",
+                        },
+                    ],
+                },
+            )
+        if url.endswith("/static.tar.gz"):
+            return httpx.Response(200, content=static_tar)
+        if url.endswith("/SHA256SUMS"):
+            return httpx.Response(200, text=sha_text)
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, github)
+    restarted: list[bool] = []
+    manager = OnlineUpdateManager(
+        settings, ProxyManager(settings), restart_callback=lambda: restarted.append(True)
+    )
+
+    # Dirty tree must fail in preflight without creating a backup.
+    async def dirty_cmd(args: list[str], **kwargs: Any) -> tuple[int, str]:
+        if args[1:3] == ["status", "--porcelain"]:
+            return 0, " M src/muse_connect/config.py"
+        return 0, ""
+
+    monkeypatch.setattr(manager, "_run_command", dirty_cmd)
+    dirty_status = await manager.start_update("0.10.2")
+    assert dirty_status.state == "failed"
+    assert "未提交修改" in (dirty_status.error or "")
+    assert dirty_status.backup_id is None and manager.backups.list_backups() == []
+
+    # Invalid version string is rejected before any command runs.
+    bad_ver = await manager.start_update("--evil")
+    assert bad_ver.state == "failed" and "版本号格式无效" in (bad_ver.error or "")
+
+    # Clean tree runs full git self-update + backup + verified static swap + restart scheduling.
+    commands: list[list[str]] = []
+
+    async def clean_cmd(args: list[str], **kwargs: Any) -> tuple[int, str]:
+        commands.append(args)
+        if args[1:3] == ["symbolic-ref", "--quiet"]:
+            return 0, "main"
+        return 0, ""
+
+    monkeypatch.setattr(manager, "_run_command", clean_cmd)
+    scheduled: list[Callable[[], None]] = []
+    monkeypatch.setattr(manager, "_schedule_restart", lambda: scheduled.append(lambda: restarted.append(True)))
+    ok_status = await manager.start_update("0.10.2")
+    assert ok_status.state == "waiting_restart"
+    assert ok_status.target_version == "0.10.2"
+    assert ok_status.backup_id is not None
+    assert (static_dir / "index.html").read_bytes() == b"new-ui-0.10.2"
+    assert any(cmd[1:3] == ["fetch", "origin"] for cmd in commands)
+    assert any(cmd[1:3] == ["merge", "--ff-only"] for cmd in commands)
+    assert any(cmd[1:3] == ["sync", "--frozen"] for cmd in commands)
+    assert len(scheduled) == 1
+
+
+async def test_package_self_update_installs_archive_and_static_assets(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    venv_dir = tmp_path / "venv"
+    venv_dir.mkdir()
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("old", encoding="utf-8")
+    monkeypatch.setenv("MUSE_CONNECT_DEPLOY_MODE", "docker")
+    monkeypatch.setenv("MUSE_CONNECT_SELF_UPDATE_DIR", str(venv_dir))
+    monkeypatch.setattr(updater, "_static_dir", lambda: static_dir)
+    monkeypatch.setattr(updater.shutil, "which", lambda name: None)
+    settings.update_github_token = "ghp_secret"
+
+    static_tar = _make_tar_gz({"index.html": b"docker-ui-0.10.2"})
+    sha_text = f"{hashlib.sha256(static_tar).hexdigest()}  muse-connect-web-static-v0.10.2.tar.gz\n"
+    source_tar = _make_tar_gz({"MuseConnect-0.10.2/pyproject.toml": b"[project]\nname='muse-connect'\n"})
+
+    def github(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/tarball/v0.10.2"):
+            assert request.headers["Authorization"] == "Bearer ghp_secret"
+            return httpx.Response(200, content=source_tar)
+        if url.endswith("/releases/tags/v0.10.2"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v0.10.2",
+                    "assets": [
+                        {
+                            "name": "muse-connect-web-static-v0.10.2.tar.gz",
+                            "size": len(static_tar),
+                            "browser_download_url": "https://cdn.example.test/static.tar.gz",
+                        },
+                        {
+                            "name": "SHA256SUMS",
+                            "size": len(sha_text),
+                            "browser_download_url": "https://cdn.example.test/SHA256SUMS",
+                        },
+                    ],
+                },
+            )
+        if url.endswith("/static.tar.gz"):
+            return httpx.Response(200, content=static_tar)
+        if url.endswith("/SHA256SUMS"):
+            return httpx.Response(200, text=sha_text)
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, github)
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+    installed_cmds: list[list[str]] = []
+
+    async def fake_pip(args: list[str], **kwargs: Any) -> tuple[int, str]:
+        installed_cmds.append(args)
+        assert Path(args[-1]).is_file()
+        return 0, "Successfully installed muse-connect-0.10.2"
+
+    monkeypatch.setattr(manager, "_run_command", fake_pip)
+    restarts: list[bool] = []
+    monkeypatch.setattr(manager, "_schedule_restart", lambda: restarts.append(True))
+
+    status = await manager.start_update("v0.10.2", create_backup=False)
+    assert status.state == "waiting_restart"
+    assert status.target_version == "0.10.2"
+    assert len(installed_cmds) == 1 and installed_cmds[0][1:4] == ["-m", "pip", "install"]
+    assert (static_dir / "index.html").read_bytes() == b"docker-ui-0.10.2"
+    assert restarts == [True]

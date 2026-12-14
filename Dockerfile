@@ -16,20 +16,24 @@ FROM python:3.11-slim
 WORKDIR /app
 
 ENV PYTHONUNBUFFERED=1 \
+    PATH="/app/.venv/bin:$PATH" \
     MUSE_CONNECT_DATA_DIR=/app/data \
-    MUSE_CONNECT_STATIC_DIR=/app/src/muse_connect/web/static
+    MUSE_CONNECT_STATIC_DIR=/app/src/muse_connect/web/static \
+    MUSE_CONNECT_SELF_UPDATE_DIR=/app/.venv
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 muse \
     && useradd --uid 10001 --gid muse --create-home muse \
-    && install -d -o muse -g muse -m 0700 /app/data
+    && install -d -o muse -g muse -m 0700 /app/data \
+    && python -m venv /app/.venv
 
 COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir .
+RUN /app/.venv/bin/pip install --no-cache-dir .
 COPY --from=web-builder /web-static/ /app/src/muse_connect/web/static/
+RUN chown -R muse:muse /app/.venv /app/src/muse_connect/web/static
 
 USER muse
 EXPOSE 8080

@@ -7,7 +7,10 @@ import asyncio
 import getpass
 import json
 import logging
+import os
 import shutil
+import signal
+import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -486,6 +489,16 @@ def _doctor(settings: Settings) -> int:
     return int(errors > 0)
 
 
+def _reexec_current_process() -> None:
+    args = [sys.executable, "-m", "muse_connect", *sys.argv[1:]]
+    _LOG.info("正在重启 MuseConnect 进程以加载新版本。")
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.name == "posix":
+        os.execv(sys.executable, args)
+    subprocess.Popen(args, close_fds=True)
+
+
 def cli() -> int:
     parser = argparse.ArgumentParser(
         prog="muse-connect", description="Muse.ai 的 QQ、Telegram 和 Web 控制台"
@@ -529,13 +542,28 @@ def cli() -> int:
         # Request URLs can contain a Telegram Bot token or a browser media/SSE token.
         logging.getLogger("httpx").setLevel(logging.WARNING)
         logging.getLogger("uvicorn.error").addFilter(_WebSocketLogFilter())
+        app = build_runtime(settings)
+        restart_requested = False
+
+        def _request_restart() -> None:
+            nonlocal restart_requested
+            restart_requested = True
+            sig = signal.SIGTERM if os.name == "posix" else signal.SIGINT
+            signal.raise_signal(sig)
+
+        update_manager = getattr(getattr(app, "state", None), "update_manager", None)
+        if update_manager is not None:
+            update_manager.set_restart_callback(_request_restart)
+
         uvicorn.run(
-            build_runtime(settings),
+            app,
             host=settings.muse_connect_host,
             port=settings.muse_connect_port,
             log_level=log_level.lower(),
             access_log=False,
         )
+        if restart_requested:
+            _reexec_current_process()
         return 0
     if args.command == "doctor":
         return _doctor(settings)

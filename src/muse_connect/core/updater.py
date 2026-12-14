@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import io
 import json
 import logging
 import os
@@ -13,9 +14,10 @@ import re
 import shutil
 import sqlite3
 import sys
+import tarfile
 import tempfile
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from importlib import metadata
@@ -38,6 +40,7 @@ from muse_connect.models import (
     UpdateChannel,
     UpdateCheckResult,
     UpdateJobStatus,
+    UpdateStrategy,
     utc_now,
 )
 from muse_connect.proxy import ProxyManager, ProxyRequiredError
@@ -61,6 +64,10 @@ _BACKUP_SUFFIXES = (".db-wal", ".db-shm", ".db", ".dbtmp", ".tmp")
 _BACKUP_EXCLUDED_DIRS = {"media", "__pycache__", ".cache", "backups"}
 _BACKUP_PATTERN = re.compile(r"^museconnect-backup-\d{8}-\d{6}-v.+?-[0-9a-f]{6}\.zip$")
 _COPY_CHUNK = 1024 * 1024
+_MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+_MAX_STATIC_FILES = 4000
+_SELF_UPDATE_CMD_TIMEOUT = 300.0
+_CREDENTIAL_URL_RE = re.compile(r"(https?|socks5h?)://[^@\s/]+@", re.IGNORECASE)
 
 
 def _parse_version(raw: str) -> tuple[tuple[int, ...], bool] | None:
@@ -97,6 +104,23 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def _static_dir() -> Path:
+    override = os.environ.get("MUSE_CONNECT_STATIC_DIR", "").strip()
+    if override:
+        return Path(override).resolve()
+    return (Path(__file__).resolve().parents[1] / "web" / "static").resolve()
+
+
+def _is_writable_dir(path: Path) -> bool:
+    current = path
+    while not current.exists():
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+    return current.is_dir() and os.access(current, os.W_OK)
+
+
 def detect_deploy_mode() -> DeployMode:
     """Return docker, git_source or pip for the running installation."""
     override = os.environ.get("MUSE_CONNECT_DEPLOY_MODE", "").strip().lower()
@@ -109,8 +133,123 @@ def detect_deploy_mode() -> DeployMode:
     return "pip"
 
 
+def detect_update_strategy(
+    settings: Settings, deploy_mode: DeployMode | None = None
+) -> UpdateStrategy:
+    """Return the active one-click update strategy for this installation."""
+    if settings.update_webhook_url.strip():
+        return "webhook"
+    mode = deploy_mode or detect_deploy_mode()
+    if mode == "git_source":
+        if shutil.which("git") and (_project_root() / ".git").exists():
+            return "git_self"
+        return "manual"
+    if mode == "pip":
+        package_root = Path(__file__).resolve().parents[2]
+        if _is_writable_dir(package_root) and _is_writable_dir(_static_dir()):
+            return "pip_self"
+        return "manual"
+    if mode == "docker":
+        self_dir = os.environ.get("MUSE_CONNECT_SELF_UPDATE_DIR", "").strip()
+        if (
+            self_dir
+            and Path(self_dir).is_dir()
+            and _is_writable_dir(Path(self_dir))
+            and _is_writable_dir(_static_dir())
+        ):
+            return "docker_self"
+        return "manual"
+    return "manual"
+
+
 def upgrade_command(deploy_mode: DeployMode) -> str:
     return _UPGRADE_COMMANDS[deploy_mode]
+
+
+def _normalize_release_tag(raw: str) -> tuple[str, str]:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.startswith("-") or _parse_version(cleaned) is None:
+        raise ValueError("目标版本号格式无效。")
+    version = cleaned[1:] if cleaned.startswith(("v", "V")) else cleaned
+    return version, f"v{version}"
+
+
+def _sanitize_output(text: str) -> str:
+    masked = _CREDENTIAL_URL_RE.sub(r"\1://***@", text)
+    lines = [line.strip() for line in masked.splitlines() if line.strip()]
+    tail = "\n".join(lines[-8:])
+    return tail[-600:] if len(tail) > 600 else tail
+
+
+def _parse_sha256_sums(raw: str, filename: str) -> str | None:
+    for line in raw.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, name = parts
+        name = name.lstrip("*").strip()
+        if Path(name).name == filename and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+            return digest.lower()
+    return None
+
+
+def _extract_static_tarball(
+    archive_bytes: bytes, dest_dir: Path, *, expected_sha256: str | None = None
+) -> None:
+    if expected_sha256:
+        actual = hashlib.sha256(archive_bytes).hexdigest().lower()
+        if not hmac.compare_digest(actual, expected_sha256.lower()):
+            raise ValueError("前端静态资源 SHA-256 校验失败，已中止更新。")
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".static-stage-", dir=dest_dir.parent))
+    backup_old: Path | None = None
+    try:
+        total_bytes = 0
+        file_count = 0
+        staging_root = staging.resolve()
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tar:
+            for member in tar.getmembers():
+                if member.issym() or member.islnk() or member.isdev():
+                    raise ValueError(f"静态资源包包含不安全条目：{member.name}")
+                rel = Path(member.name)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"静态资源包路径越界：{member.name}")
+                if not rel.parts or rel.parts == (".",):
+                    continue
+                target = (staging_root / rel).resolve()
+                if target != staging_root and staging_root not in target.parents:
+                    raise ValueError(f"静态资源包路径越界：{member.name}")
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    file_count += 1
+                    total_bytes += max(0, member.size)
+                    if file_count > _MAX_STATIC_FILES or total_bytes > _MAX_ARCHIVE_BYTES:
+                        raise ValueError("静态资源包体积或文件数量超出安全上限。")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        continue
+                    with extracted, target.open("wb") as out:
+                        shutil.copyfileobj(extracted, out, _COPY_CHUNK)
+        if not (staging_root / "index.html").is_file():
+            raise ValueError("静态资源包缺少 index.html。")
+        if dest_dir.exists():
+            backup_old = dest_dir.parent / f".static-prev-{uuid4().hex[:8]}"
+            dest_dir.rename(backup_old)
+        try:
+            staging.rename(dest_dir)
+            staging = None  # type: ignore[assignment]
+        except Exception:
+            if backup_old is not None and backup_old.exists() and not dest_dir.exists():
+                with suppress(OSError):
+                    backup_old.rename(dest_dir)
+            raise
+    finally:
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        if backup_old is not None and backup_old.exists():
+            shutil.rmtree(backup_old, ignore_errors=True)
 
 
 def _is_http_url(url: str) -> bool:
@@ -209,12 +348,15 @@ class UpdateChecker:
 
     def _decorate(self, result: UpdateCheckResult, channel: UpdateChannel) -> UpdateCheckResult:
         mode = detect_deploy_mode()
+        strategy = detect_update_strategy(self._settings, mode)
         return result.model_copy(
             update={
                 "channel": channel,
                 "deploy_mode": mode,
                 "webhook_configured": bool(self._settings.update_webhook_url.strip()),
                 "webhook_mode": self._settings.update_webhook_mode,
+                "can_update": strategy != "manual",
+                "update_strategy": strategy,
                 "upgrade_command": upgrade_command(mode),
             }
         )
@@ -308,6 +450,8 @@ class UpdateChecker:
 
         statuses = channels.statuses()
         repo_url = f"https://github.com/{self._settings.update_check_repo}"
+        mode = detect_deploy_mode()
+        strategy = detect_update_strategy(self._settings, mode)
         return AboutInfo(
             version=__version__,
             description="连接 Meta Muse、即时通讯平台和 ACP 客户端的自托管网关。",
@@ -321,9 +465,11 @@ class UpdateChecker:
             started_at=started_at,
             enabled_channels=[status.channel.value for status in statuses if status.enabled],
             connected_channels=[status.channel.value for status in statuses if status.connected],
-            deploy_mode=detect_deploy_mode(),
+            deploy_mode=mode,
             update_channel=self._settings.update_channel,
             webhook_configured=bool(self._settings.update_webhook_url.strip()),
+            can_update=strategy != "manual",
+            update_strategy=strategy,
         )
 
 
@@ -524,7 +670,7 @@ class UpdateBusyError(RuntimeError):
 
 
 class OnlineUpdateManager:
-    """Run hot backups and trigger the configured updater webhook."""
+    """Run hot backups, native self-updates, or configured updater webhooks."""
 
     def __init__(
         self,
@@ -534,12 +680,14 @@ class OnlineUpdateManager:
         checker: UpdateChecker | None = None,
         backups: BackupManager | None = None,
         timeout: float = 15.0,
+        restart_callback: Callable[[], None] | None = None,
     ) -> None:
         self._settings = settings
         self._proxy_manager = proxy_manager
         self._checker = checker
         self._backups = backups or BackupManager(settings)
         self._timeout = timeout
+        self._restart_callback = restart_callback
         self._status = UpdateJobStatus(state="idle", deploy_mode=detect_deploy_mode())
         self._running = False
         self._subscribers: set[asyncio.Queue[UpdateJobStatus]] = set()
@@ -552,6 +700,9 @@ class OnlineUpdateManager:
     @property
     def status(self) -> UpdateJobStatus:
         return self._status.model_copy(deep=True)
+
+    def set_restart_callback(self, callback: Callable[[], None] | None) -> None:
+        self._restart_callback = callback
 
     def subscribe(self) -> asyncio.Queue[UpdateJobStatus]:
         queue: asyncio.Queue[UpdateJobStatus] = asyncio.Queue(maxsize=64)
@@ -572,6 +723,12 @@ class OnlineUpdateManager:
                 with suppress(asyncio.QueueFull):
                     queue.put_nowait(snapshot)
 
+    def _step(self, status: UpdateJobStatus, message: str, *, log: str | None = None) -> None:
+        status.message = message
+        status.logs.append(log or message)
+        self._status = status
+        self._publish()
+
     def _fail(self, message: str, *, status: UpdateJobStatus) -> UpdateJobStatus:
         status.state = "failed"
         status.error = message
@@ -583,19 +740,30 @@ class OnlineUpdateManager:
         return status.model_copy(deep=True)
 
     async def start_update(
-        self, target_version: str | None = None, create_backup: bool = True
+        self,
+        target_version: str | None = None,
+        create_backup: bool = True,
+        *,
+        channel: UpdateChannel | None = None,
     ) -> UpdateJobStatus:
         if self._running or self._status.state in _ACTIVE_STATES:
             raise UpdateBusyError("已有更新任务正在执行，请等待完成。")
         # Set synchronously: no await between the guard and the claim.
         self._running = True
         try:
-            return await self._run(target_version, create_backup)
+            return await self._run(target_version, create_backup, channel=channel)
         finally:
             self._running = False
 
-    async def _run(self, target_version: str | None, create_backup: bool) -> UpdateJobStatus:
+    async def _run(
+        self,
+        target_version: str | None,
+        create_backup: bool,
+        *,
+        channel: UpdateChannel | None = None,
+    ) -> UpdateJobStatus:
         mode = detect_deploy_mode()
+        strategy = detect_update_strategy(self._settings, mode)
         status = UpdateJobStatus(
             state="preflight",
             deploy_mode=mode,
@@ -603,41 +771,60 @@ class OnlineUpdateManager:
             started_at=utc_now(),
             message="正在检查更新条件。",
         )
-        status.logs.append(f"部署方式：{mode}。")
+        status.logs.append(f"部署方式：{mode}，更新模式：{strategy}。")
         self._status = status
         self._publish()
 
-        webhook_url = self._settings.update_webhook_url.strip()
-        if not webhook_url:
+        if strategy == "webhook":
+            webhook_url = self._settings.update_webhook_url.strip()
+            if not _is_http_url(webhook_url):
+                return self._fail(
+                    "更新 Webhook 地址无效，请配置为 http:// 或 https:// 地址。", status=status
+                )
+            return await self._run_webhook_update(status, webhook_url, create_backup)
+
+        if strategy == "manual":
             return self._fail(
                 "未配置更新 Webhook。请先设置 UPDATE_WEBHOOK_URL（Docker 推荐叠加 "
                 "docker-compose.updater.yml 使用 Watchtower HTTP API），或手动执行："
                 f"{upgrade_command(mode)}",
                 status=status,
             )
-        if not _is_http_url(webhook_url):
-            return self._fail(
-                "更新 Webhook 地址无效，请配置为 http:// 或 https:// 地址。", status=status
-            )
 
-        backup_id: str | None = None
-        if create_backup:
-            status.state = "backing_up"
-            status.message = "正在创建热备份。"
-            self._publish()
-            try:
-                backup = await asyncio.to_thread(
-                    self._backups.create_backup,
-                    f"更新至 {target_version or 'latest'} 前自动备份",
-                )
-            except Exception as exc:  # noqa: BLE001 - surface any backup failure to the UI
-                return self._fail(
-                    f"自动备份失败，已终止更新：{str(exc) or type(exc).__name__}", status=status
-                )
-            backup_id = backup.backup_id
-            status.backup_id = backup_id
-            status.logs.append(f"备份完成：{backup_id}。")
-            self._publish()
+        return await self._run_self_update(
+            status, strategy, target_version, create_backup, channel=channel
+        )
+
+    async def _create_backup_if_needed(
+        self, status: UpdateJobStatus, target_version: str | None, create_backup: bool
+    ) -> tuple[str | None, UpdateJobStatus | None]:
+        if not create_backup:
+            return None, None
+        status.state = "backing_up"
+        status.message = "正在创建热备份。"
+        self._publish()
+        try:
+            backup = await asyncio.to_thread(
+                self._backups.create_backup,
+                f"更新至 {target_version or 'latest'} 前自动备份",
+            )
+        except Exception as exc:  # noqa: BLE001 - surface any backup failure to the UI
+            return None, self._fail(
+                f"自动备份失败，已终止更新：{str(exc) or type(exc).__name__}", status=status
+            )
+        status.backup_id = backup.backup_id
+        status.logs.append(f"备份完成：{backup.backup_id}。")
+        self._publish()
+        return backup.backup_id, None
+
+    async def _run_webhook_update(
+        self, status: UpdateJobStatus, webhook_url: str, create_backup: bool
+    ) -> UpdateJobStatus:
+        backup_id, failed = await self._create_backup_if_needed(
+            status, status.target_version, create_backup
+        )
+        if failed is not None:
+            return failed
 
         status.state = "triggering"
         status.message = "正在触发在线更新。"
@@ -661,6 +848,325 @@ class OnlineUpdateManager:
         self._status = status
         self._publish()
         return status.model_copy(deep=True)
+
+    def _github_headers(self) -> dict[str, str]:
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"MuseConnect/{__version__}",
+        }
+        token = self._settings.update_github_token.strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    def _subprocess_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["UV_LINK_MODE"] = "copy"
+        proxy_url = self._proxy_manager.resolve("update_check", target_url="https://github.com/")
+        for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            if proxy_url:
+                env[key] = proxy_url
+            else:
+                env.pop(key, None)
+        no_proxy = self._proxy_manager.config.no_proxy.strip()
+        if no_proxy:
+            env["NO_PROXY"] = no_proxy
+            env["no_proxy"] = no_proxy
+        return env
+
+    async def _run_command(
+        self, args: list[str], *, cwd: Path, env: dict[str, str], timeout: float = _SELF_UPDATE_CMD_TIMEOUT
+    ) -> tuple[int, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(cwd),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            raw_out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        except TimeoutError as exc:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            with suppress(Exception):
+                await proc.communicate()
+            raise RuntimeError(f"执行命令超时：{' '.join(args[:3])}") from exc
+        text = raw_out.decode("utf-8", errors="replace") if raw_out else ""
+        return proc.returncode or 0, _sanitize_output(text)
+
+    async def _fetch_release_assets(self, repo: str, tag: str) -> list[ReleaseAsset]:
+        url = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+        kwargs = self._proxy_manager.httpx_client_kwargs(
+            "update_check", target_url=url, timeout=max(self._timeout, 30.0)
+        )
+        async with httpx.AsyncClient(**kwargs) as client:
+            response = await client.get(url, headers=self._github_headers())
+        if response.status_code == 404:
+            return []
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return []
+        return _release_assets(payload)
+
+    async def _download_bytes(
+        self, url: str, *, headers: dict[str, str] | None = None, max_bytes: int = _MAX_ARCHIVE_BYTES
+    ) -> bytes:
+        kwargs = self._proxy_manager.httpx_client_kwargs(
+            "update_check", target_url=url, timeout=max(self._timeout, 120.0)
+        )
+        kwargs["follow_redirects"] = True
+        async with httpx.AsyncClient(**kwargs) as client:
+            async with client.stream("GET", url, headers=headers) as response:
+                response.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes(_COPY_CHUNK):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError("下载的更新包超出体积上限。")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+    async def _install_web_static_from_release(
+        self, repo: str, tag: str, dest_dir: Path, status: UpdateJobStatus
+    ) -> bool:
+        assets = await self._fetch_release_assets(repo, tag)
+        archive_name = f"muse-connect-web-static-{tag}.tar.gz"
+        archive_asset = next((item for item in assets if item.name == archive_name), None)
+        if archive_asset is None or not archive_asset.download_url:
+            return False
+        checksum_asset = next((item for item in assets if item.name == "SHA256SUMS"), None)
+        expected_sha256: str | None = None
+        dl_headers = {"User-Agent": f"MuseConnect/{__version__}"}
+        if checksum_asset is not None and checksum_asset.download_url:
+            raw_sums = await self._download_bytes(
+                checksum_asset.download_url, headers=dl_headers, max_bytes=1024 * 1024
+            )
+            expected_sha256 = _parse_sha256_sums(
+                raw_sums.decode("utf-8", errors="replace"), archive_name
+            )
+        self._step(status, f"正在下载前端静态包 {archive_name}。")
+        archive_bytes = await self._download_bytes(archive_asset.download_url, headers=dl_headers)
+        self._step(status, "正在校验并更新控制台静态资源。")
+        await asyncio.to_thread(
+            _extract_static_tarball, archive_bytes, dest_dir, expected_sha256=expected_sha256
+        )
+        status.logs.append(f"前端静态资源已更新至 {tag}。")
+        self._publish()
+        return True
+
+    async def _resolve_target_tag(
+        self, target_version: str | None, channel: UpdateChannel | None
+    ) -> tuple[str, str]:
+        if target_version and target_version.strip():
+            return _normalize_release_tag(target_version)
+        checker = self._checker or UpdateChecker(self._settings, self._proxy_manager)
+        checked = await checker.check(force=True, channel=channel)
+        if checked.error:
+            raise ValueError(checked.error)
+        if not checked.latest_version:
+            raise ValueError("未找到可用的目标版本。")
+        return _normalize_release_tag(checked.latest_version)
+
+    async def _run_self_update(
+        self,
+        status: UpdateJobStatus,
+        strategy: UpdateStrategy,
+        target_version: str | None,
+        create_backup: bool,
+        *,
+        channel: UpdateChannel | None = None,
+    ) -> UpdateJobStatus:
+        try:
+            version, tag = await self._resolve_target_tag(target_version, channel)
+            env = self._subprocess_env()
+        except (ProxyRequiredError, ValueError) as exc:
+            return self._fail(f"更新预检失败：{exc}", status=status)
+        except (httpx.HTTPError, OSError) as exc:
+            return self._fail(f"检查目标版本失败：{str(exc) or type(exc).__name__}", status=status)
+
+        status.target_version = version
+        repo = self._settings.update_check_repo
+        root = _project_root()
+        static_dir = _static_dir()
+
+        if strategy == "git_self":
+            git_bin = shutil.which("git")
+            if not git_bin or not (root / ".git").exists():
+                return self._fail("当前目录缺少 Git 环境，无法执行自动更新。", status=status)
+            code, out = await self._run_command(
+                [git_bin, "status", "--porcelain", "--untracked-files=no"], cwd=root, env=env
+            )
+            if code != 0:
+                return self._fail(f"检查 Git 工作区状态失败：{out or code}", status=status)
+            if out.strip():
+                return self._fail(
+                    "检测到本地源码存在未提交修改，为避免覆盖改动已中止自动更新。请先提交或暂存修改后再重试。",
+                    status=status,
+                )
+        else:
+            if not _is_writable_dir(static_dir):
+                return self._fail("前端静态资源目录不可写，无法执行自动更新。", status=status)
+
+        _, failed = await self._create_backup_if_needed(status, version, create_backup)
+        if failed is not None:
+            return failed
+
+        status.state = "triggering"
+        self._step(status, f"正在安装 {tag}。")
+        try:
+            if strategy == "git_self":
+                await self._apply_git_self_update(root, repo, tag, static_dir, env, status)
+            else:
+                await self._apply_package_self_update(repo, tag, static_dir, env, status)
+        except ProxyRequiredError as exc:
+            return self._fail(f"更新失败：{exc}", status=status)
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+            return self._fail(f"更新失败：{str(exc) or type(exc).__name__}", status=status)
+
+        status.state = "waiting_restart"
+        status.message = "更新安装完成，正在重启服务并加载新版本。"
+        status.finished_at = utc_now()
+        status.logs.append(f"{tag} 安装完成，准备重启服务。")
+        self._status = status
+        self._publish()
+        self._schedule_restart()
+        return status.model_copy(deep=True)
+
+    async def _apply_git_self_update(
+        self,
+        root: Path,
+        repo: str,
+        tag: str,
+        static_dir: Path,
+        env: dict[str, str],
+        status: UpdateJobStatus,
+    ) -> None:
+        git_bin = shutil.which("git")
+        if not git_bin:
+            raise RuntimeError("未找到 git 命令。")
+        self._step(status, f"正在从远端拉取标签 {tag}。")
+        code, out = await self._run_command(
+            [git_bin, "fetch", "origin", "--tags", "--force"], cwd=root, env=env
+        )
+        if code != 0:
+            raise RuntimeError(f"git fetch 失败：{out or f'退出码 {code}'}")
+        commit_ref = f"{tag}^{{commit}}"
+        code, _ = await self._run_command(
+            [git_bin, "rev-parse", "--verify", commit_ref], cwd=root, env=env
+        )
+        if code != 0:
+            code, out = await self._run_command(
+                [git_bin, "fetch", "origin", "tag", tag, "--no-tags"], cwd=root, env=env
+            )
+            if code != 0:
+                raise RuntimeError(f"未找到发布标签 {tag}：{out or f'退出码 {code}'}")
+        branch_code, branch_out = await self._run_command(
+            [git_bin, "symbolic-ref", "--quiet", "--short", "HEAD"], cwd=root, env=env
+        )
+        anc_code, _ = await self._run_command(
+            [git_bin, "merge-base", "--is-ancestor", "HEAD", commit_ref], cwd=root, env=env
+        )
+        self._step(status, f"正在切换源码至 {tag}。")
+        if branch_code == 0 and branch_out.strip() and anc_code == 0:
+            code, out = await self._run_command(
+                [git_bin, "merge", "--ff-only", commit_ref], cwd=root, env=env
+            )
+        else:
+            code, out = await self._run_command(
+                [git_bin, "checkout", "--detach", commit_ref], cwd=root, env=env
+            )
+        if code != 0:
+            raise RuntimeError(f"切换版本 {tag} 失败：{out or f'退出码 {code}'}")
+
+        self._step(status, "正在同步 Python 依赖。")
+        uv_bin = shutil.which("uv")
+        if uv_bin and (root / "uv.lock").is_file():
+            code, out = await self._run_command([uv_bin, "sync", "--frozen"], cwd=root, env=env)
+            if code != 0:
+                code, out = await self._run_command([uv_bin, "sync"], cwd=root, env=env)
+        else:
+            code, out = await self._run_command(
+                [sys.executable, "-m", "pip", "install", "--no-cache-dir", "-e", str(root)],
+                cwd=root,
+                env=env,
+            )
+        if code != 0:
+            raise RuntimeError(f"同步 Python 依赖失败：{out or f'退出码 {code}'}")
+
+        installed_static = await self._install_web_static_from_release(repo, tag, static_dir, status)
+        if not installed_static:
+            npm_bin = shutil.which("npm")
+            web_dir = root / "web"
+            if not npm_bin or not (web_dir / "package.json").is_file():
+                raise RuntimeError(
+                    f"Release {tag} 未附带预构建前端包且本机未安装 npm，无法更新前端资源。"
+                )
+            self._step(status, "未找到预构建前端包，正在本机构建前端。")
+            install_cmd = [npm_bin, "ci"] if (web_dir / "package-lock.json").is_file() else [npm_bin, "install"]
+            code, out = await self._run_command(install_cmd, cwd=web_dir, env=env)
+            if code != 0:
+                raise RuntimeError(f"前端依赖安装失败：{out or f'退出码 {code}'}")
+            code, out = await self._run_command([npm_bin, "run", "build"], cwd=web_dir, env=env)
+            if code != 0:
+                raise RuntimeError(f"前端构建失败：{out or f'退出码 {code}'}")
+
+    async def _apply_package_self_update(
+        self,
+        repo: str,
+        tag: str,
+        static_dir: Path,
+        env: dict[str, str],
+        status: UpdateJobStatus,
+    ) -> None:
+        tarball_url = f"https://api.github.com/repos/{repo}/tarball/{tag}"
+        self._step(status, f"正在下载源码包 {tag}。")
+        archive_bytes = await self._download_bytes(tarball_url, headers=self._github_headers())
+        tmp_dir = Path(tempfile.mkdtemp(prefix="muse-self-update-"))
+        try:
+            archive_path = tmp_dir / f"muse-connect-{tag}.tar.gz"
+            await asyncio.to_thread(archive_path.write_bytes, archive_bytes)
+            self._step(status, "正在安装新版本 Python 包。")
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                cmd = [
+                    uv_bin,
+                    "pip",
+                    "install",
+                    "--python",
+                    sys.executable,
+                    "--upgrade",
+                    str(archive_path),
+                ]
+            else:
+                cmd = [
+                    sys.executable,
+                    "-m",
+                    "pip",
+                    "install",
+                    "--no-cache-dir",
+                    "--upgrade",
+                    str(archive_path),
+                ]
+            code, out = await self._run_command(cmd, cwd=tmp_dir, env=env)
+            if code != 0:
+                raise RuntimeError(f"安装新版本包失败：{out or f'退出码 {code}'}")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+        installed_static = await self._install_web_static_from_release(repo, tag, static_dir, status)
+        if not installed_static:
+            raise RuntimeError(f"Release {tag} 缺少预构建前端包 muse-connect-web-static-{tag}.tar.gz。")
+
+    def _schedule_restart(self) -> None:
+        callback = self._restart_callback
+        if callback is None:
+            return
+        with suppress(RuntimeError):
+            asyncio.get_running_loop().call_later(0.8, callback)
 
     async def _trigger(
         self, url: str, status: UpdateJobStatus, backup_id: str | None

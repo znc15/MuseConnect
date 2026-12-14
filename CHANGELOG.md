@@ -12,6 +12,22 @@
 
 ### 变更（Changed）
 
+## [0.10.2] - 2026-12-14
+
+### 新增（Added）
+- **全部署形态直接点击更新**：在控制台「关于与更新」页实现零配置一键更新。Git 源码部署自动完成工作区预检、SQLite 热备、拉取版本标签与依赖同步、下载并经 `SHA256SUMS` 校验预构建静态资源原子替换（缺失时回退本机构建）及优雅重启；Python 包与新版 Docker 容器同步支持下载安装新版本与静态包并重启；已配置 Watchtower 或自定义 Webhook 时优先沿用回调链路。
+- **非 root 容器内自更新支持**：`Dockerfile` 改用非 root 用户 `muse` 拥有的 `/app/.venv` 与静态资源目录，单容器运行无需挂载 `docker.sock` 亦可直接点击更新。
+
+### 变更（Changed）
+- **优化更新页交互与进度展示**：检测到新版本时将「备份并立即更新 / 立即更新」操作区置顶至更新卡片首屏；切换「正式版 / 预览版」自动查询对应通道；新增 4 步进度与实时等宽步骤日志。
+
+### 修复（Fixed）
+- 修复 `docker-compose.yml` 与 `docker-compose.updater.yml` 缺少 `image: ghcr.io/znc15/museconnect` 配置导致 Watchtower 无法拉取 GHCR 新镜像的问题。
+- 修复更新页等待服务重启轮询在旧进程尚未退出时提前刷新页面，以及更新失败时重复弹出失败通知的问题。
+
+### 升级说明
+备份 `.env` 与 `data/` 后按[升级指南](https://github.com/znc15/MuseConnect/blob/v0.10.2/README.md#升级已有实例)升级至 `v0.10.2`（或拉取 `ghcr.io/znc15/museconnect:v0.10.2` 镜像）。升级至 `v0.10.2` 后，后续版本可直接在控制台「关于与更新」页一键点击更新。
+
 ## [0.10.1] - 2026-12-14
 
 ### 变更（Changed）
@@ -287,6 +303,7 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.10.2]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.2
 [0.10.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.1
 [0.10.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.10.0
 [0.9.2]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.2

@@ -236,6 +236,7 @@ export interface TTSTestResponse {
 export type DeployMode = "docker" | "git_source" | "pip";
 export type UpdateChannel = "stable" | "prerelease";
 export type UpdateWebhookMode = "watchtower" | "custom_post";
+export type UpdateStrategy = "webhook" | "git_self" | "pip_self" | "docker_self" | "manual";
 
 export interface ReleaseAsset {
   name: string;
@@ -261,6 +262,8 @@ export interface AboutInfo {
   deploy_mode?: DeployMode;
   update_channel?: UpdateChannel;
   webhook_configured?: boolean;
+  can_update?: boolean;
+  update_strategy?: UpdateStrategy;
 }
 
 export interface UpdateCheckResult {
@@ -277,6 +280,8 @@ export interface UpdateCheckResult {
   deploy_mode?: DeployMode;
   webhook_configured?: boolean;
   webhook_mode?: UpdateWebhookMode;
+  can_update?: boolean;
+  update_strategy?: UpdateStrategy;
   upgrade_command?: string;
   assets?: ReleaseAsset[];
 }

@@ -19,6 +19,7 @@ _HEARTBEAT_SECONDS = 15.0
 class UpdateApplyRequest(BaseModel):
     target_version: str | None = None
     create_backup: bool = True
+    channel: UpdateChannel | None = None
 
 
 class BackupCreateRequest(BaseModel):
@@ -69,7 +70,9 @@ def create_update_router(
     async def apply_update(body: UpdateApplyRequest) -> dict[str, Any]:
         try:
             status = await update_manager.start_update(
-                body.target_version, create_backup=body.create_backup
+                body.target_version,
+                create_backup=body.create_backup,
+                channel=body.channel,
             )
         except UpdateBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
