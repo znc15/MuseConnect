@@ -177,7 +177,18 @@ export interface SettingsView {
     compact_threshold_chars: number;
     warm_pool_size: number;
   };
-  update: { repo: string };
+  update: {
+    repo: string;
+    channel?: UpdateChannel;
+    github_token?: string;
+    has_github_token?: boolean;
+    check_interval_hours?: number;
+    webhook_url?: string;
+    webhook_secret?: string;
+    has_webhook_secret?: boolean;
+    webhook_mode?: UpdateWebhookMode;
+    backup_keep?: number;
+  };
   api: {
     enabled: boolean;
     keys: string;
@@ -194,6 +205,8 @@ export interface SettingsView {
     lock_timeout_sec: number;
     tool_validation: boolean;
     tool_repair_retries: number;
+    tool_repeat_limit?: number;
+    tool_nudge?: boolean;
     rate_limit_per_min: number;
     max_concurrency: number;
     retry_max: number;
@@ -220,6 +233,16 @@ export interface TTSTestResponse {
   auth_failed?: boolean;
 }
 
+export type DeployMode = "docker" | "git_source" | "pip";
+export type UpdateChannel = "stable" | "prerelease";
+export type UpdateWebhookMode = "watchtower" | "custom_post";
+
+export interface ReleaseAsset {
+  name: string;
+  size: number;
+  download_url: string;
+}
+
 export interface AboutInfo {
   name: string;
   version: string;
@@ -235,6 +258,9 @@ export interface AboutInfo {
   started_at: string;
   enabled_channels: ImChannel[];
   connected_channels: ImChannel[];
+  deploy_mode?: DeployMode;
+  update_channel?: UpdateChannel;
+  webhook_configured?: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -247,6 +273,33 @@ export interface UpdateCheckResult {
   release_notes: string;
   checked_at: string;
   error: string | null;
+  channel?: UpdateChannel;
+  deploy_mode?: DeployMode;
+  webhook_configured?: boolean;
+  webhook_mode?: UpdateWebhookMode;
+  upgrade_command?: string;
+  assets?: ReleaseAsset[];
+}
+
+export interface BackupInfo {
+  backup_id: string;
+  filename: string;
+  version: string;
+  size_bytes: number;
+  created_at: string;
+  note: string;
+}
+
+export interface UpdateJobStatus {
+  state: "idle" | "preflight" | "backing_up" | "triggering" | "waiting_restart" | "completed" | "failed";
+  deploy_mode: DeployMode;
+  target_version: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  backup_id: string | null;
+  message: string;
+  error: string | null;
+  logs: string[];
 }
 
 export interface TelegramSyncCommandsResponse {
@@ -669,6 +722,117 @@ export interface ApprovalRequest {
   session_id: SessionId;
   created_at: string;
   decided_at: string | null;
+}
+
+export type OrchestrationMode = "mention_or_all" | "round_robin" | "moderator";
+export type ReplyStrategy = "sequential" | "parallel";
+export type OutputSyncMode = "all_bot_replies" | "final_summary_only" | "manual_push";
+export type InboundTriggerMode = "always" | "mention_or_prefix";
+export type MemberAccentColor = "teal" | "indigo" | "iris" | "amber" | "crimson" | "jade";
+
+export interface GroupMember {
+  member_id: string;
+  group_id: string;
+  account_id: string;
+  display_name: string;
+  role_prompt: string;
+  muse_session_id: string | null;
+  accent_color: MemberAccentColor;
+  sort_order: number;
+  enabled: boolean;
+  auto_reply: boolean;
+  last_synced_msg_id: number;
+  created_at: string;
+}
+
+export interface GroupOutputBinding {
+  binding_id: string;
+  group_id: string;
+  channel: ImChannel;
+  scope: "group" | "private";
+  chat_id: string;
+  thread_id: string | null;
+  label: string;
+  enabled: boolean;
+  sync_mode: OutputSyncMode;
+  include_user_messages: boolean;
+  include_attachments: boolean;
+  inbound_enabled: boolean;
+  inbound_trigger: InboundTriggerMode;
+  inbound_prefix: string;
+  created_at: string;
+}
+
+export interface GroupDeliveryRecord {
+  delivery_id: string;
+  binding_id: string;
+  channel: string;
+  scope: string;
+  chat_id: string;
+  label: string;
+  ok: boolean;
+  error: string | null;
+  delivered_at: string;
+}
+
+export interface GroupMessage {
+  id: number;
+  group_id: string;
+  round_id: string;
+  sender_type: "user" | "bot" | "im_user" | "system";
+  sender_id: string;
+  sender_name: string;
+  account_id: string | null;
+  member_id: string | null;
+  accent_color: string | null;
+  text: string;
+  attachments: Attachment[];
+  mentioned_member_ids: string[];
+  source_binding_id: string | null;
+  source_channel: string | null;
+  is_summary: boolean;
+  deliveries: GroupDeliveryRecord[];
+  created_at: string;
+}
+
+export interface GroupChat {
+  group_id: string;
+  name: string;
+  description: string;
+  orchestration_mode: OrchestrationMode;
+  reply_strategy: ReplyStrategy;
+  max_auto_rounds: number;
+  moderator_member_id: string | null;
+  archived: boolean;
+  running: boolean;
+  thinking_member_ids: string[];
+  members: GroupMember[];
+  outputs: GroupOutputBinding[];
+  last_message_preview: string;
+  last_message_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GroupOutputCandidate {
+  channel: ImChannel;
+  scope: "group" | "private";
+  chat_id: string;
+  thread_id: string | null;
+  label: string;
+  source: "push_route" | "im_binding";
+}
+
+export interface GroupStreamEvent {
+  type: "message" | "member_thinking" | "member_done" | "member_error" | "round_started" | "round_finished" | "delivery" | "group_updated";
+  group_id: string;
+  round_id?: string;
+  member_id?: string;
+  message?: GroupMessage;
+  deliveries?: GroupDeliveryRecord[];
+  error?: string;
+  thinking_member_ids?: string[];
+  running?: boolean;
 }
 
 export interface ActivityEvent {
