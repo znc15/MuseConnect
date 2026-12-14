@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +45,81 @@ CREATE TABLE IF NOT EXISTS handled_events (
     created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_handled_events_created ON handled_events(created_at);
+
+CREATE TABLE IF NOT EXISTS group_chats (
+    group_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    orchestration_mode TEXT NOT NULL DEFAULT 'mention_or_all',
+    reply_strategy TEXT NOT NULL DEFAULT 'sequential',
+    max_auto_rounds INTEGER NOT NULL DEFAULT 1,
+    moderator_member_id TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS group_members (
+    member_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES group_chats(group_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    role_prompt TEXT NOT NULL DEFAULT '',
+    muse_session_id TEXT,
+    accent_color TEXT NOT NULL DEFAULT 'teal',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    auto_reply INTEGER NOT NULL DEFAULT 1,
+    last_synced_msg_id INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(group_id, account_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    group_id TEXT NOT NULL REFERENCES group_chats(group_id) ON DELETE CASCADE,
+    round_id TEXT NOT NULL DEFAULT '',
+    sender_type TEXT NOT NULL,
+    sender_id TEXT NOT NULL DEFAULT '',
+    sender_name TEXT NOT NULL,
+    account_id TEXT,
+    member_id TEXT,
+    accent_color TEXT,
+    text TEXT NOT NULL DEFAULT '',
+    attachments_json TEXT NOT NULL DEFAULT '[]',
+    mentioned_member_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_binding_id TEXT,
+    source_channel TEXT,
+    is_summary INTEGER NOT NULL DEFAULT 0,
+    deliveries_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_group_messages_group_id ON group_messages(group_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS group_output_bindings (
+    binding_id TEXT PRIMARY KEY,
+    group_id TEXT NOT NULL REFERENCES group_chats(group_id) ON DELETE CASCADE,
+    route_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT,
+    label TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    sync_mode TEXT NOT NULL DEFAULT 'all_bot_replies',
+    include_user_messages INTEGER NOT NULL DEFAULT 0,
+    include_attachments INTEGER NOT NULL DEFAULT 1,
+    inbound_enabled INTEGER NOT NULL DEFAULT 1,
+    inbound_trigger TEXT NOT NULL DEFAULT 'mention_or_prefix',
+    inbound_prefix TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE(group_id, route_id)
+);
+CREATE INDEX IF NOT EXISTS idx_group_outputs_route ON group_output_bindings(route_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_group_inbound_route
+    ON group_output_bindings(route_id) WHERE enabled = 1 AND inbound_enabled = 1;
+
 CREATE TABLE IF NOT EXISTS activity_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     level TEXT NOT NULL,
@@ -66,16 +143,23 @@ class StateStore:
         self.db_path = db_path
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        self._until_prune = 1
         self._subscribers: set[asyncio.Queue[ActivityEvent]] = set()
 
     async def initialize(self, *, read_only: bool = False) -> None:
         if read_only:
             self._conn = await aiosqlite.connect(f"{self.db_path.resolve().as_uri()}?mode=ro", uri=True)
+            await self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.row_factory = aiosqlite.Row
             return
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = await aiosqlite.connect(str(self.db_path))
         self._conn.row_factory = aiosqlite.Row
+        if str(self.db_path) != ":memory:":
+            await self._conn.executescript(
+                "PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
+            )
+        await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA_SQL)
         await self._conn.commit()
 
@@ -89,6 +173,18 @@ class StateStore:
         if self._conn is None:
             raise RuntimeError("StateStore is not initialized")
         return self._conn
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Serialize a unit of work with other users of the shared connection."""
+        async with self._lock:
+            try:
+                yield self.conn
+                if self.conn.in_transaction:
+                    await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
 
     @staticmethod
     def make_conversation_key(channel: ChannelType, scope: ChatScope, chat_id: str) -> str:
@@ -184,13 +280,31 @@ class StateStore:
     async def mark_event_handled(self, event_key: str, origin_channel: str = "") -> bool:
         """Returns True if newly marked, False if already handled (dedup)."""
         now = utc_now().isoformat()
-        async with self._lock:
-            cursor = await self.conn.execute(
+        async with self.transaction() as db:
+            self._until_prune -= 1
+            if self._until_prune <= 0:
+                await self._prune_handled_events(30, 50000)
+                self._until_prune = 256
+            cursor = await db.execute(
                 "INSERT OR IGNORE INTO handled_events (event_key, origin_channel, created_at) VALUES (?, ?, ?)",
                 (event_key, origin_channel, now),
             )
-            await self.conn.commit()
             return cursor.rowcount > 0
+
+    async def prune_handled_events(self, keep_days: int = 30, max_rows: int = 50000) -> None:
+        async with self.transaction():
+            await self._prune_handled_events(keep_days, max_rows)
+
+    async def _prune_handled_events(self, keep_days: int, max_rows: int) -> None:
+        cutoff = (utc_now() - timedelta(days=keep_days)).isoformat()
+        await self.conn.execute("DELETE FROM handled_events WHERE created_at < ?", (cutoff,))
+        await self.conn.execute(
+            """DELETE FROM handled_events WHERE rowid IN (
+                SELECT rowid FROM handled_events ORDER BY created_at DESC, rowid DESC
+                LIMIT -1 OFFSET ?
+            )""",
+            (max_rows,),
+        )
 
     async def is_event_handled(self, event_key: str) -> bool:
         async with self._lock:
