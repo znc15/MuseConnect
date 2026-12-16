@@ -12,6 +12,31 @@
 
 ### 变更（Changed）
 
+## [0.11.1] - 2026-12-16
+
+### 新增（Added）
+- **多账号配额感知故障转移**：在账号路由新增持久化 `FailoverPolicy`（支持 `priority` 优先级主备、`least_used` 最低已用额度与 `round_robin` 轮询三种策略、可配置账号池与周额度切换阈值）；主账号失效或周用量达到阈值时自动切流并记录系统活动日志，控制台「账号分配」支持完整配置与修订号保护。
+- **完整备份、脱敏模式与控制台一键恢复**：热备份补齐 `acp_threads.json`、`acp_sessions/` 与 `compat_files/`；支持 `include_secrets=false` 脱敏备份；新增 `POST /api/system/backups/{id}/restore` 及「关于与更新」恢复入口，先完成严格 ZIP 路径/符号链接/体积与清单校验，再自动创建恢复前快照，通过 SQLite Online Backup API 写回数据库并保留脱敏恢复下的现有凭证。
+- **Compat API 结构化输出与标准音频端点**：支持 OpenAI `response_format` 与 Responses `text.format`（`text`、`json_object`、`json_schema`），校验失败自动走修复预算重试；新增 `POST /v1/audio/transcriptions` 与 `POST /v1/audio/speech` 端点并接入已有 STT/TTS 能力。
+- **可观测性与短效安全票据**：新增免鉴权 `/readyz` SQLite 探活、管理鉴权 Prometheus `/metrics` 指标导出与 `MUSE_LOG_FORMAT=json` 结构化日志；新增 60 秒有界 `StreamTicketStore` 与 `POST /api/auth/stream-ticket`，备份下载切换为一次性短效票据。
+- **CI 门禁与前端单元测试**：新增 `.github/workflows/ci.yml`（后端、前端、安装脚本三路门禁），`release.yml` 接入发版前 `verify` 校验与 Buildx 缓存；前端新增 `typecheck`、18 项原生单元测试与全局 `ErrorBoundary`。
+
+### 变更（Changed）
+- **并发与持久化治理**：修复 `MuseWatcher` 启停竞态、先投递后标记重试与历史绑定分层轮询；SQLite 引入 `PRAGMA user_version` 迁移与索引、活动日志批量裁剪；推送与群聊输出改为并发投递，ACP 文件锁与 5 个新 IM 渠道磁盘读写移入线程池；SPA 静态路由补齐缓存与安全响应头。
+- **11 渠道能力拉齐与媒体增强**：渠道适配器引入反应与打字心跳能力声明并接入路由；Matrix 持久化同步游标并支持安全 HTML Markdown 渲染；Slack 格式化输出 `mrkdwn`；`muse-connect doctor` 覆盖全部 11 个 IM 渠道；STT 支持自定义本地无 Key 地址，OpenAI TTS 在 `ogg` 请求直接输出 `opus`；MCP Hub 支持并发建连、代理管控与断线自动重连。
+- **前端主包瘦身与体验提升**：开启严格未使用检查，移除未启用的音效系统与零引用动效组件（静态包无 `AudioContext`/`createConvolver`），拆分 `about.css`、仅保留 Manrope latin 子集，挂载中文 `LocaleProvider` 并为消息行加 `React.memo` 与稳定 Markdown 配置。
+- **Docker 与安装脚本优化**：`Dockerfile` 固定前端构建平台、后端改用 `uv:0.12` + `uv.lock` 分层缓存与 `--no-editable`；`docker-compose.yml` 为 `muse-browser` 补充健康检查与内存上限；`install.sh` 合并保留已有 `.env` 配置，修复 `--build` 上下文、`--repo` 镜像覆盖与特殊字符幂等转义。
+
+### 修复（Fixed）
+- 修复 QQ Bot Webhook `op=13` Ed25519 签名预言机漏洞并为 `op=0` 增加 300 秒防重放校验；收口 WhatsApp 空密钥、飞书签名降级、OneBot 非本机免密、无 `ADMIN_TOKEN` 反代绕过、JSON CSRF、Webhook 2 MiB 请求体上限、`/api/auth/verify` 防爆破限流、浏览器登录反代头校验与自更新重定向 SSRF / 跨主机 `Authorization` 泄露。
+- 修复 ACP 只读白名单放行 `env` 与 `pytest` 的安全风险并扩充密钥脱敏正则。
+- 修复 Slack Socket Mode 调用 `resolve_proxy` 导致建连必崩及私有附件 302 下载问题；修复 5 个新 IM 渠道附件子目录引发的磁盘泄漏与群聊附件 404；修复企业微信群聊触发、AMR 语音转码与 `httpx.URL` 日志脱敏，以及 LINE 本地附件静默丢弃。
+- 修复 Compat API 多轮 `tool_choice=required` 与新任务追问失效、历史重复熔断误伤、中英文 Token 估算偏差，以及 ACP 解析器误解析 Markdown 围栏代码块内 `<muse_tool>` 示例的问题。
+- 修复多 Muse 群聊平行模式上下文游标推进导致漏读同期成员回复、跨会话去重键碰撞、SemVer 预发布版本比较失效、更新检查周期热生效、代理连通性测试错读旧 `proxy_only`，以及总览页 11 渠道拓扑裁切、群聊中文 IME 回车误发与运行态同步问题。
+
+### 升级说明
+已有实例可在控制台「关于与更新」页直接一键更新，或拉取 `ghcr.io/znc15/museconnect:v0.11.1`（精简版） / `v0.11.1-ffmpeg`（含 FFmpeg）；源码部署拉取 `v0.11.1` 标签后同步 Python 依赖并重建 `web/` 静态资源即可。
+
 ## [0.11.0] - 2026-12-14
 
 ### 新增（Added）

@@ -1,5 +1,35 @@
 # MuseConnect 项目接续
 
+## 2026-12-16 v0.11.1 安全加固、基建性能治理与核心功能扩展（三阶段合一发布）
+
+- 本版本汇总发布三阶段全部改动（均由 OMP 开发并经 Gemini 独立审查与返工闭环），按模块分 6 笔 commit 推送至 `main` 并打标签 `v0.11.1`：[v0.11.1 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.1) / [与 v0.11.0 对比](https://github.com/znc15/MuseConnect/compare/v0.11.0...v0.11.1)。
+
+### 第三阶段：核心功能扩展（OMP 开发并经 Gemini 独立验收）
+
+- **账号故障转移与配额调度**：`web/routing.py` 新增持久化 `FailoverPolicy`（开关、priority/least_used/round_robin、账号池、额度阈值），`web/accounts.py` 在首选账号不可用或周用量达到阈值时按策略切换并写入 `kind="system"` 活动日志；账号删除与路由 prune 同步清理失效池成员；控制台「账号分配」增加故障转移设置与 revision 保存。
+- **完整备份与一键恢复**：备份补齐 `acp_threads.json`、`acp_sessions/`、`compat_files/`，新增凭证脱敏选项与 `include_secrets` 标记；`restore_backup` 校验 ZIP 路径、符号链接、体积、文件数与 manifest，支持恢复前热备快照、SQLite backup API 写回主/子账号库、清理 WAL/SHM、POSIX 敏感文件权限，并提供 admin 恢复接口和 About 页二次确认恢复。
+- **Compat 增强**：支持 OpenAI `response_format` 与 Responses `text.format` 的文本、JSON 对象、JSON Schema 输出，提示词注入约束，无工具调用时解析并校验 JSON，失败使用修复预算后返回 `invalid_structured_output`；Token 估算区分 ASCII 与 CJK；ACP 解析器跳过 Markdown 围栏内的示例工具调用；新增 `/v1/audio/transcriptions` 与 `/v1/audio/speech`，复用 `/v1` 鉴权并接入 STT/TTS。
+- **可观测性**：新增免鉴权 `/readyz`（SQLite 探活）与 admin 保护的 Prometheus `/metrics`，覆盖网关、渠道、账号额度、Watcher、Compat 和审批/绑定指标；日志新增 `muse_log_format`，text 模式使用 ISO UTC 时间戳，json 模式输出单行结构化日志，uvicorn 日志沿用同一根配置。
+- **MCP Hub 与短效票据**：MCP Server 并发启动、HTTP/SSE 可选代理、工具调用传输异常自动重连一次；`StreamTicketStore` 提供 60 秒有界票据与 scope/一次性校验，新增 `POST /api/auth/stream-ticket`，`require_stream_admin` 兼容 `ticket`、`token` 与 Bearer；About 页下载备份改为先申请 `backup_download` 一次性票据，避免长效令牌进入下载历史和反代日志。
+- **独立审查返工**：`restore_backup` 先完成归档、路径、符号链接、体积与 manifest 校验，再创建 pre-restore 快照；脱敏备份恢复保留现有 `muse-cli/cookies.txt` 与 `profiles.key`；`profiles/` 改为增量覆盖非数据库文件，跳过 `media/` 与 `*.db`，数据库统一走 SQLite Online Backup API；`round_robin` 仅在实际切到非首选账号时推进游标；Markdown 围栏按实际反引号数量闭合并支持流式扩展；TTS 音频文件读取移至线程；前端故障转移关闭时不再因草稿阈值非法阻止保存。
+- **验证**：`uv run ruff check src tests` 0 错误；全量 pytest **1,320 项通过，1 项跳过**（新增 `tests/test_phase3.py` 22 项）；前端 `npm run typecheck`、`npm run test`（18 项，新增 3 项）与 Vite 构建全绿，产物已同步到 `src/muse_connect/web/static/`。未执行 git commit / push。
+
+## 2026-12-15 第二阶段 v0.12.0 工程基建、性能治理、渠道拉齐与前端瘦身（OMP 开发并经 Gemini 独立验收）
+
+- **CI/CD 与镜像**：新增 `.github/workflows/ci.yml`（backend/frontend/scripts）；`release.yml` 增加 `verify` 门禁（ruff、pytest、tsc）并让 `build-web`/`docker` 依赖它，Docker 构建启用 GHA 缓存；`Dockerfile` 前端固定构建平台、后端改用 `uv sync --frozen` 分层缓存与 `--chown=muse:muse`；`docker-compose.yml` 为 `muse-browser` 增加 `/status` 健康检查与可配置 `mem_limit`。
+- **并发、存储与内存边界**：`muse/watcher.py` 修复启动/停止竞态、投递失败不标记重试、损坏游标回退快照、按活跃度分层轮询绑定会话；`store.py` 引入 `PRAGMA user_version` 迁移（v1 新增成员/绑定索引）与活动日志批量裁剪（读取前保证 1000 条语义）；`group_chat.py` 仅加载未归档群关联数据并并发投递输出绑定；`web/app.py` 将 ACP 文件锁放入线程、SPA 排除 `webhooks` 并统一静态缓存与安全头；`core/router.py` 改为弱引用会话锁、受限会话列表缓存、并发推送；`compat/files.py` 限制过期文件索引；`web/accounts.py` 为引擎访问增加租约、子账号代理热更新监听随关闭注销。
+- **渠道、代理与媒体**：渠道适配器新增反应/打字心跳能力声明并接入路由；5 个新渠道磁盘读写改线程池；Matrix 持久化同步游标并支持安全 HTML Markdown 渲染；Slack 格式化输出 `mrkdwn`；修复 `proxy.py` 连通性检测误用旧 `proxy_only`；`doctor` 覆盖全部 11 个 IM 渠道；STT 允许自定义/本地地址免 Key（官方 OpenAI 仍需 Key）；OpenAI TTS 在 `ogg` 请求直接使用 `opus`。
+- **前端瘦身与容错**：开启 `noUnusedLocals/noUnusedParameters`，新增 `typecheck`/`test`（Node 原生测试 + 轻量 TS loader）；删除 11 个未启用音效及其死代码路径、6 个零引用动效文件；主包移除 `AudioContext`/`createConvolver`；Manrope 仅保留 latin 字体子集；About 样式拆分至 `about.css` 并清理 console 死 `.about-*` 规则；新增 `ErrorBoundary`、统一 SSE 重连 Hook（在线/离线感知与退避）、中文 `LocaleProvider`、消息行 `memo` 与稳定 Markdown 配置。
+- **验收修正**：Dockerfile 使用 `ghcr.io/astral-sh/uv:0.12`、`UV_NO_CACHE=1` 与第二次 `uv sync --no-editable`；修复 Matrix 行内代码双重转义；`start()` 仅在首次 `poll_once()` 正常返回后创建后台任务；`release.yml` 的 `verify` 覆盖前端测试；`list_groups` 未归档消息过滤下推子查询。
+- **验证**：Ruff 0 错误；全量 pytest **1,298 项通过，1 项跳过**（新增 23 项）；`npm run typecheck`、`npm run test`（14 项）与 Vite 构建全绿；静态产物 63 文件 / 1,672,906 字节 → 60 文件 / 1,609,960 字节，主包无 `AudioContext`/`createConvolver`；`install.sh` LF、`bash -n`、`--dry-run` 与 YAML 语法校验通过。未执行 git commit / push。
+
+## 2026-12-15 v0.11.1 安全加固与运行期缺陷止血（OMP 开发并经 Gemini 独立验收）
+
+- **鉴权与 Webhook 安全**：QQ Bot `op=13` 限制 challenge 令牌/时间戳格式，`op=0` 增加 300 秒防重放；WhatsApp 未配置 App Secret 时 fail-closed 返回 403；飞书配置 Encrypt Key 后回调必须携带有效 `X-Lark-Signature`（官方 challenge 保持兼容）；OneBot 无 Token 反向 WS 仅允许回环接入；无 `ADMIN_TOKEN` 时携带反代头直接拒绝；管理端 JSON 接口校验 `Content-Type`、`/webhooks/*` 限制 2 MiB、历史消息 `limit` 上限 200、`/api/auth/verify` 增加按 IP 60 秒限流。
+- **运行期缺陷**：Slack Socket Mode 改用 `ProxyManager.resolve` 并在不支持的代理场景阻断直连，附件重定向不向非 Slack 域泄漏 Authorization，上传失败中止完成调用；WeCom/LINE/Matrix/WhatsApp/Slack 附件统一写入 `media_dir` 根目录并支持递归媒体清理；ACP 只读白名单移出 `env`/`pytest` 并扩充密钥脱敏；Compat API 修复多轮 `tool_choice=required`、新任务追问与历史重复熔断误伤；群聊平行模式同步游标改为 cutoff，跨群去重键纳入 `chat_id`/`thread_id`；SemVer 预发布完整比较与更新检查周期热生效；前端修复总览 11 渠道裁切、群聊 IME 与运行态、关于页依赖及存储容错；`install.sh` 合并保留既有 `.env`、`--repo` 镜像覆盖、`--build` 自动补齐上下文、权限与强随机令牌回退。
+- **验收返工**：下载重定向仅允许 GitHub 官方 HTTPS 域或与初始 URL 同源，跨主机剥离 Authorization 并按跳转目标重解析代理，备份 ZIP 先设 `0o600` 再原子替换；WeCom 日志脱敏改为基于 `record.getMessage()` 覆盖 `httpx.URL` 参数；`install.sh` 采用单引号或 `$$` 双引号编码并配套往返解码，连续 dry-run 幂等；`/api/auth/verify` 限流器成功后删除 IP 键并清理过期条目、限制追踪上限；群聊 `group_updated` 同步 `running` 并以 `running` 为单一渲染源。
+- **验证**：Ruff 0 错误；全量 pytest **1,275 项通过，1 项跳过**（Windows 下 POSIX bash 测试跳过，已用 bash 工具完成两轮 `--dry-run` 幂等实测）；`tsc --noEmit` 与 Vite 构建通过并更新 `src/muse_connect/web/static/`；`install.sh` 纯 LF、`bash -n` 与 `--dry-run` 合并/转义/仓库覆盖验证通过。未执行 git commit / push。
+
 ## 2026-12-14 v0.11.0 分页优化、502 网关自愈、11 个 IM 平台、Docker 可选 FFmpeg 与一键安装脚本
 
 - **分页与日志按页读取**：`compat/routes.py` 为 `GET /api/compat/status` 增加 `page`/`page_size` 分页（未传 `page` 时保持原契约），`web/src/pages/api-access.tsx` 增加 API 旁支对话分页控件；`store.py`、`web/accounts.py`、`web/app.py` 增加 SQLite `LIMIT / OFFSET` 与服务端筛选分页（`GET /api/activities` 与筛选导出 `GET /api/activities/export`），`web/src/hooks/use-live-activity.ts` 与 `web/src/pages/activity.tsx` 取消全量读取 1,000 条，改为按页拉取（默认 30 条/页）。
