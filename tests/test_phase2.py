@@ -8,6 +8,7 @@ import json
 import weakref
 from datetime import timedelta
 from pathlib import Path
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -287,7 +288,7 @@ async def test_router_weak_locks_and_bounded_session_cache(harness):
     for index in range(40):
         router._remember_sessions(f"key-{index}", [])
     assert len(router._session_lists) <= router._SESSION_CACHE_LIMIT
-    router._session_list_seen["key-39"] = 0.0
+    router._session_list_seen["key-39"] = monotonic() - router._SESSION_CACHE_TTL - 1.0
     assert router._cached_sessions("key-39") is None
 
 
