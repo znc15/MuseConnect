@@ -16,6 +16,10 @@ const view = {
     tts_model: "", tts_language: "", tts_voice: "", tts_rate: "+0%",
   },
   muse: { yolo_mode: false },
+  browser: {
+    login_mode: "auto", allow_remote_http: false, driver_url: "", vnc_address: "",
+    vnc_password: "", has_vnc_password: false,
+  },
   acp: {},
   update: { repo: "a/b", channel: "stable", github_token: "", has_github_token: false, check_interval_hours: 6,
     webhook_mode: "watchtower", webhook_url: "", webhook_secret: "", has_webhook_secret: false, backup_keep: 5 },
@@ -54,6 +58,43 @@ test("builds TTS preview without untouched secrets", () => {
   assert.equal(preview.tts_api_key, "new-key");
   const untouched = ttsPreviewVoice(view);
   assert.equal(Object.hasOwn(untouched, "tts_api_key"), false);
+});
+
+test("shows only the browser fields the mode can use", () => {
+  assert.equal(isSettingsSection("browser"), true);
+  assert.equal(settingsSectionLabel("browser"), "网页登录");
+  const driver = settingField("browser", "driver_url");
+  const address = settingField("browser", "vnc_address");
+  const password = settingField("browser", "vnc_password");
+  for (const mode of ["auto", "embedded", "docker"]) {
+    assert.equal(isSettingFieldVisible(driver, { login_mode: mode }), true, mode);
+  }
+  assert.equal(isSettingFieldVisible(driver, { login_mode: "cdp" }), false);
+  assert.equal(isSettingFieldVisible(address, { login_mode: "docker" }), false);
+  assert.equal(isSettingFieldVisible(address, { login_mode: "embedded" }), true);
+  assert.equal(isSettingFieldVisible(password, { login_mode: "chrome" }), false);
+  assert.equal(isSettingFieldVisible(password, { login_mode: "auto" }), true);
+});
+
+test("builds browser patches, masks addresses and clears the VNC password", () => {
+  const mode = settingsPatch(view, { browser: { login_mode: "cdp", allow_remote_http: true } });
+  assert.deepEqual(mode.patch, { browser: { login_mode: "cdp", allow_remote_http: true } });
+  assert.equal(mode.issue, undefined);
+
+  const clear = settingsPatch(view, { browser: { vnc_password: "" } });
+  assert.deepEqual(clear.patch, { browser: { clear_vnc_password: true } });
+  assert.equal(clear.changes[0].after, "清除");
+
+  const address = settingsPatch(view, { browser: { vnc_address: "vnc.internal:5900" } });
+  assert.deepEqual(address.patch, { browser: { vnc_address: "vnc.internal:5900" } });
+  assert.deepEqual(
+    { before: address.changes[0].before, after: address.changes[0].after },
+    { before: "未填写", after: "新增" },
+  );
+  assert.equal(JSON.stringify(address.changes).includes("vnc.internal"), false);
+
+  const hidden = settingsPatch(view, { browser: { login_mode: "chrome", vnc_address: "ignored:5900" } });
+  assert.deepEqual(hidden.patch, { browser: { login_mode: "chrome" } });
 });
 
 test("builds patches, ignores hidden fields, clears secrets and validates numbers", () => {

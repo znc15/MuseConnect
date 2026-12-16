@@ -90,6 +90,14 @@ export interface LoginOptions {
   error: string;
 }
 
+export interface LoginScreenGrant {
+  grant: string;
+  transport?: "vnc" | "cdp";
+  vnc_password?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface LoginProgress {
   phase: "opening" | "waiting" | "checking" | "ready" | "failed" | "cancelled";
   remaining: number;
@@ -230,6 +238,14 @@ export interface SettingsView {
     reply_timeout_sec: number;
     reply_quiet_sec: number;
     media_quiet_sec: number;
+  };
+  browser: {
+    login_mode: "auto" | "cdp" | "embedded" | "chrome" | "edge" | "docker" | "off";
+    allow_remote_http: boolean;
+    driver_url: string;
+    vnc_address: string;
+    vnc_password: string;
+    has_vnc_password: boolean;
   };
   acp: {
     enabled: boolean;

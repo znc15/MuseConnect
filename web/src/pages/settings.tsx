@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  AudioLines, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Network, Plug, RadioTower,
+  AudioLines, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Monitor, Network, Plug, RadioTower,
   RotateCcw, Save, SquareTerminal, Timer, Undo2, Volume2, Waypoints,
 } from "lucide-react";
 import { AlertDialog, Dialog } from "radix-ui";
@@ -408,7 +408,10 @@ export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }
   const { patch, changes, issue: invalid } = view ? settingsPatch(view, edits) : { patch: {}, changes: [] };
   const dirty = changes.length > 0;
   const busy = resource.loading || !!operation;
-  const resetScope: SettingsSection[] = tab === "im" ? [platform] : tab === "tools" ? ["acp", "update"] : [tab];
+  const resetScope: SettingsSection[] = tab === "im" ? [platform]
+    : tab === "tools" ? ["acp", "update"]
+    : tab === "muse" ? ["muse", "browser"]
+    : [tab];
   const resetName = tab === "tools" ? "ACP 与更新" : sectionNames(resetScope);
 
   useLayoutEffect(() => {
@@ -449,6 +452,7 @@ export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }
   function showIssue(next: SettingIssue) {
     const { section } = next;
     if (isImChannel(section)) { setPlatform(section); setTab("im"); }
+    else if (section === "browser") setTab("muse");
     else setTab(section === "acp" || section === "update" ? "tools" : section);
     setIssue(next);
   }
@@ -585,9 +589,14 @@ export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }
         </div>}
       </TabsContent>
       <TabsContent value="muse" className="settings-tab-panel">
-        {tab === "muse" && <SettingsPanel id="settings-muse-title" title="轮询与回复" icon={Timer}>
-          <Fields section="muse" editor={editor} />
-        </SettingsPanel>}
+        {tab === "muse" && <div className="settings-section-grid">
+          <SettingsPanel id="settings-muse-title" title="轮询与回复" icon={Timer}>
+            <Fields section="muse" editor={editor} />
+          </SettingsPanel>
+          <SettingsPanel id="settings-browser-title" title="网页登录" icon={Monitor}>
+            <Fields section="browser" editor={editor} />
+          </SettingsPanel>
+        </div>}
       </TabsContent>
       <TabsContent value="tools" className="settings-tab-panel">
         {tab === "tools" && <div className="settings-section-grid settings-tools-grid">

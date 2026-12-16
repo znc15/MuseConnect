@@ -1,7 +1,7 @@
 import { imPlatforms, isImChannel } from "./channels";
 import type { CompatMode, ImChannel, SettingsView, TtsProvider } from "./contracts";
 
-type SettingsSections = SettingsView["channels"] & Pick<SettingsView, "voice" | "muse" | "acp" | "update" | "api">;
+type SettingsSections = SettingsView["channels"] & Pick<SettingsView, "voice" | "muse" | "browser" | "acp" | "update" | "api">;
 export type SettingsSection = keyof SettingsSections;
 export type SettingValue = string | boolean;
 export type SettingsEdits = Partial<Record<SettingsSection, Record<string, SettingValue>>>;
@@ -242,6 +242,24 @@ export const settingsFields = {
     { key: "reply_quiet_sec", label: "文本静默窗口（秒）", kind: "number", min: 0.2, max: 30, hint: "文本停止更新多久后，将当前回复视为完整。" },
     { key: "media_quiet_sec", label: "媒体静默窗口（秒）", kind: "number", min: 1, max: 120, hint: "合并同一条回复中陆续生成的媒体时，等待下一项媒体的时间。" },
   ],
+  browser: [
+    { key: "login_mode", label: "登录方式", kind: "select", options: [
+      ["auto", "自动选择"],
+      ["cdp", "内置无头浏览器"],
+      ["embedded", "远程 Selenium 与 VNC"],
+      ["chrome", "本机 Chrome"],
+      ["edge", "本机 Edge"],
+      ["docker", "独立容器桌面"],
+      ["off", "关闭网页登录"],
+    ] },
+    { key: "allow_remote_http", label: "允许内网 HTTP 远程登录", kind: "switch" },
+    { key: "driver_url", label: "远程 WebDriver 地址", kind: "text", placeholder: "http://muse-browser:4444",
+      when: { field: "login_mode", values: ["auto", "embedded", "docker"] } },
+    { key: "vnc_address", label: "VNC 地址", kind: "text", placeholder: "muse-browser:5900",
+      when: { field: "login_mode", values: ["auto", "embedded"] } },
+    { key: "vnc_password", label: "VNC 密码", kind: "secret",
+      when: { field: "login_mode", values: ["auto", "embedded"] } },
+  ],
   acp: [
     { key: "enabled", label: "启用 ACP", kind: "switch" },
     { key: "default_mode", label: "默认工作模式", kind: "select", options: [["local_coding", "本地编码（local_coding）"], ["cloud_muse", "云端 Muse（cloud_muse）"]] },
@@ -274,7 +292,10 @@ export const settingsFields = {
   ],
 } as const satisfies { [S in SettingsSection]: readonly SettingField<keyof SettingsSections[S] & string>[] };
 
-const sectionLabels = { voice: "语音与多模态", muse: "Muse 行为", acp: "ACP", update: "更新检查", api: "API 兼容" };
+const sectionLabels = {
+  voice: "语音与多模态", muse: "Muse 行为", browser: "网页登录",
+  acp: "ACP", update: "更新检查", api: "API 兼容",
+};
 
 export function isSettingsSection(section: string): section is SettingsSection {
   return isImChannel(section) || Object.hasOwn(sectionLabels, section);
@@ -286,6 +307,10 @@ export function settingsSectionLabel(section: string) {
 }
 
 const sectionDefaults: Partial<Record<SettingsSection, SettingValues>> = {
+  browser: {
+    login_mode: "auto", allow_remote_http: false, driver_url: "", vnc_address: "",
+    vnc_password: "", has_vnc_password: false,
+  },
   update: {
     repo: "", channel: "stable", github_token: "", check_interval_hours: 6,
     webhook_mode: "watchtower", webhook_url: "", webhook_secret: "", backup_keep: 5,
@@ -355,7 +380,7 @@ function describeChange(section: SettingsSection, field: SettingField, saved: Se
     return { section, field, before: configured ? "已配置" : "未配置", after: !value ? "清除" : configured ? "替换" : "新增" };
   }
   // URLs, account lists and custom request templates can include private data.
-  if (field.kind === "textarea" || field.kind === "text" && (isImChannel(section) || field.key.endsWith("_url"))) {
+  if (field.kind === "textarea" || field.kind === "text" && (isImChannel(section) || /_(url|address)$/.test(field.key))) {
     return { section, field, before: previous ? "已填写" : "未填写", after: !value ? "清空" : previous ? "已修改" : "新增" };
   }
   function label(v: string | boolean | number) {
@@ -393,6 +418,8 @@ export function settingsPatch(view: SettingsView, edits: SettingsEdits) {
         delta.clear_github_token = true;
       } else if (section === "update" && key === "webhook_secret" && value === "") {
         delta.clear_webhook_secret = true;
+      } else if (section === "browser" && key === "vnc_password" && value === "") {
+        delta.clear_vnc_password = true;
       } else delta[key] = value;
     }
     if (!Object.keys(delta).length) continue;

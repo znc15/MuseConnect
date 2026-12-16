@@ -1,7 +1,7 @@
 import type {
   AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ActivityPage, ApprovalRequest, BackupInfo, BackupRestoreResult, ChatSendResponse, CompatCleanupResponse, CompatStatus,
   AccountRouting, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
-  Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, MemberAccentColor,
+  Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, LoginScreenGrant, MemberAccentColor,
   MuseAccount, MuseActivityInfo, RoutingChange, MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
   MuseSearchHit, MuseSession, MuseTaskInfo, OrchestrationMode, OutputSyncMode, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, ReplyStrategy, SessionId, SettingsUpdateResponse,
@@ -167,7 +167,7 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     loginOptions: (signal: AbortSignal) => get<LoginOptions>("/api/browser-login", signal),
     startBrowserLogin: (target: string | null) =>
       post<LoginProgress & { ticket: string }>("/api/browser-login/start", { target, automatic: true }),
-    loginScreen: (ticket: string) => browserLogin<{ grant: string }>("screen", ticket),
+    loginScreen: (ticket: string) => browserLogin<LoginScreenGrant>("screen", ticket),
     loginProgress: (ticket: string) => browserLogin<LoginProgress>("status", ticket),
     verifyBrowserLogin: (ticket: string) => browserLogin<LoginProgress>("verify", ticket),
     confirmBrowserLogin: (ticket: string, label: string) =>

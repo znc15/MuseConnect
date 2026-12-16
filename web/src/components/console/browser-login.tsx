@@ -123,7 +123,7 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
   const detail = failure || (ready ? (renewing ? "确认后更新此账号的登录。" : "请核对要绑定的账号。")
     : phase === "waiting" ? (mock || embedded ? "" : "在新窗口完成登录后，这里会自动显示账号。")
     : pending ? "" : mock ? "使用模拟账号体验绑定流程。"
-    : embedded ? "登录使用此服务器上的独立浏览器。确认后保存账号。"
+    : embedded ? "在下方画面完成登录，确认后保存账号。"
     : legacy ? "在独立登录桌面完成登录后，自动识别账号。"
     : "登录后自动识别账号，确认后保存。");
   const working = busy || phase === "checking" || phase === "opening";
