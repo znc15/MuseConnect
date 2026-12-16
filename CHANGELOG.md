@@ -12,6 +12,18 @@
 
 ### 变更（Changed）
 
+## [0.11.2] - 2026-12-16
+
+### 新增（Added）
+- **远程与内置网页登录**：系统设置「网页登录」可配置登录方式、远程 WebDriver 地址、VNC 地址与 VNC 密码，保存后立即生效；新增 `MUSE_BROWSER_DRIVER_URL`、`MUSE_BROWSER_VNC_ADDR`、`MUSE_BROWSER_VNC_PASSWORD`。跨电脑访问或无图形桌面时自动改用内置无头浏览器画面，经 CDP 推送 1024×768 登录画面并转发鼠标、键盘、文本与前进后退操作，无需 VNC 与额外容器。
+
+### 修复（Fixed）
+- 修复新启动 Linux CI 虚拟机运行时间短于缓存 TTL 时 `test_router_weak_locks_and_bounded_session_cache` 误报失败的问题，以及无图形桌面 CI 环境下网页登录测试夹具依赖本机显示环境的问题。
+- 升级 GitHub Actions 的 `astral-sh/setup-uv` 至 `v10.4.2`（原生 Node 24），消除 CI 弃用警告。
+
+### 变更（Changed）
+- **网页登录安全边界**：远程登录默认要求 HTTPS 或可信反向代理，内网 HTTP 需开启 `MUSE_BROWSER_ALLOW_REMOTE_HTTP`；VNC 密码仅在登录画面的单次票据响应中返回，系统设置始终掩码并可单独清除。
+
 ## [0.11.1] - 2026-12-16
 
 ### 新增（Added）

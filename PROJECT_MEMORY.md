@@ -1,5 +1,13 @@
 # MuseConnect 项目接续
 
+## 2026-12-16 v0.11.2 远程网页登录（A+B 方案）与 CI 修复
+
+- **可配置远程 Selenium 与 VNC（方案 A）**：`config.py`、`.env.example` 新增 `MUSE_BROWSER_LOGIN`、`MUSE_BROWSER_ALLOW_REMOTE_HTTP`、`MUSE_BROWSER_DRIVER_URL`、`MUSE_BROWSER_VNC_ADDR`、`MUSE_BROWSER_VNC_PASSWORD`；`core/settings_manager.py` 新增 `browser` 区段、密钥掩码与 `clear_vnc_password`、地址校验与 `is_overridden()`；`web/login_display.py` 提供 `parse_vnc_address()` 与 `resolve_remote_targets()`，`LoginDisplay(host, port)` 连接解析后的 VNC 目标；`web/login_window.py` 改用 `self.driver_url`，保留 `LoginWindow(mode, proxy)` 两参数构造。
+- **内置 CDP 无头登录画面（方案 B）**：新增 `web/cdp_display.py`，经 loopback CDP 推送 1024×768 screencast、ack 背压限流、转发鼠标/键盘/文本/前进后退、跟随第三方登录弹窗并在关闭后回退主标签页；`web/browser_login.py` 改为按请求动态解析模式，`chrome`/`edge` 跨电脑访问或无图形桌面时自动切到 `cdp:*`，`_Attempt` 记录本次启动快照（launch/transport/driver/vnc/display）。
+- **控制台**：`web/src/lib/contracts.ts`、`api.ts`、`settings-fields.ts`、`pages/settings.tsx` 新增「网页登录」区段（Muse 行为页并排、resetScope 含 browser）；新增 `lib/cdp-screen.ts`、`components/console/cdp-screen.tsx`，`login-screen.tsx` 按 `transport` 分流 CDP 与 VNC，VNC 密码走 RFB credentials，校验失败提示检查网页登录设置。
+- **审查返工与 CI 修复**：完成 Gemini 独立审查 4 项返工（Edge 探测、CDP `Target.detachedFromTarget` 读 `params.sessionId`、`/screen` WS 升级复核、前端粘贴/双击/15s 超时/IME）；排查并修复导致 `v0.11.1` CI/Release 失败的 `test_phase2.py` 低开机时长 `monotonic()` 假定、无头 Linux CI 下 `test_browser_login.py` 夹具缺失 `has_gui_display` 桩，以及将 `ci.yml`/`release.yml` 的 `astral-sh/setup-uv` 升至 `v10.4.2`。
+- **验证**：`uv run ruff check src tests` 0 错误；全量 pytest **1,362 项通过，1 项跳过**（并模拟无头 Linux 与 90s 低开机时长通过）；`npm run typecheck`、`npm run test`（28 项）与 Vite 构建全绿；Kettu 浏览器深色/亮色实测系统设置「网页登录」与真实无头 Chrome CDP 推流 `muse.ai` 正常。
+
 ## 2026-12-16 v0.11.1 安全加固、基建性能治理与核心功能扩展（三阶段合一发布）
 
 - 本版本汇总发布三阶段全部改动（均由 OMP 开发并经 Gemini 独立审查与返工闭环），按模块分 6 笔 commit 推送至 `main` 并打标签 `v0.11.1`：[v0.11.1 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.1) / [与 v0.11.0 对比](https://github.com/znc15/MuseConnect/compare/v0.11.0...v0.11.1)。
