@@ -19,6 +19,7 @@ from muse_connect.media.tts import (
 )
 from muse_connect.models import IM_CHANNELS, VoiceMode
 from muse_connect.store import StateStore
+from muse_connect.web.login_display import parse_vnc_address, validate_driver_url
 
 SETTINGS_KV_KEY = "system:runtime_settings"
 SECRET_MASK = "••••••••"
@@ -171,6 +172,9 @@ _SECTION_FIELDS = {
         "webhook_mode": "update_webhook_mode",
         "backup_keep": "update_backup_keep",
     },
+    "browser": _prefixed(
+        "browser", "login_mode", "allow_remote_http", "driver_url", "vnc_address", "vnc_password"
+    ),
 }
 _FIELD_LABELS = {
     attr: f"{section}.{key}"
@@ -202,8 +206,9 @@ _SECRET_FIELDS = {
     "api_keys",
     "update_github_token",
     "update_webhook_secret",
+    "browser_vnc_password",
 }
-_CLEARABLE_SECRETS = {"update_github_token", "update_webhook_secret"}
+_CLEARABLE_SECRETS = {"update_github_token", "update_webhook_secret", "browser_vnc_password"}
 _WEBHOOK_PATHS = {
     "qq_bot": "/webhooks/qq-bot",
     "feishu": "/webhooks/feishu",
@@ -224,6 +229,7 @@ _CHOICES = {
     "api_default_mode": ("side", "main", "ephemeral"),
     "update_channel": ("stable", "prerelease"),
     "update_webhook_mode": ("watchtower", "custom_post"),
+    "browser_login_mode": ("auto", "cdp", "embedded", "chrome", "edge", "docker", "off"),
 }
 _RANGES = {
     "muse_watch_interval_sec": (0.5, 60.0),
@@ -279,6 +285,10 @@ def _validate_value(attr: str, value: Any) -> Any:
         _validate_http_url(value, "update.webhook_url 须为有效的 http:// 或 https:// 地址。")
     if attr == "matrix_homeserver" and value:
         _validate_http_url(value, "matrix.homeserver 须为有效的 http:// 或 https:// 地址。")
+    if attr == "browser_driver_url" and value:
+        _validate_driver_url(value)
+    if attr == "browser_vnc_address" and value:
+        _validate_vnc_address(value)
     if attr == "tts_api_base_url" and value:
         validate_tts_url(value)
     elif attr == "tts_custom_headers":
@@ -303,6 +313,24 @@ def _validate_http_url(url: str, message: str) -> None:
     except ValueError:
         pass
     raise ValueError(message)
+
+
+def _validate_driver_url(url: str) -> None:
+    try:
+        validate_driver_url(url)
+    except ValueError:
+        raise ValueError(
+            "browser.driver_url 须为不含凭据的 http:// 或 https:// 地址，端口须为 1 至 65535。"
+        ) from None
+
+
+def _validate_vnc_address(raw: str) -> None:
+    try:
+        parse_vnc_address(raw)
+    except ValueError:
+        raise ValueError(
+            "browser.vnc_address 须为 host:port 格式，支持域名、IPv4 与 [IPv6]，端口默认 5900。"
+        ) from None
 
 
 def _validate_onebot_connection(values: dict[str, Any]) -> None:
@@ -407,6 +435,12 @@ class RuntimeSettingsManager:
 
     def _read_values(self) -> dict[str, Any]:
         return {attr: getattr(self.settings, attr) for attr in _FIELD_LABELS}
+
+    def is_overridden(self, attr: str) -> bool:
+        """True when the runtime settings page changed this value since startup."""
+        if attr not in self._env_snapshot:
+            return False
+        return getattr(self.settings, attr) != self._env_snapshot[attr]
 
     def _apply(self, values: dict[str, Any]) -> set[str]:
         changed = set()

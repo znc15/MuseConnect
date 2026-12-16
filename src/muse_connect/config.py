@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     # Web Admin security
     admin_token: str = Field(default="", alias="ADMIN_TOKEN", repr=False)
 
+    # Web sign-in (remote Selenium + VNC, or the built-in CDP screen)
+    browser_login_mode: str = Field(default="auto", alias="MUSE_BROWSER_LOGIN")
+    browser_allow_remote_http: bool = Field(default=False, alias="MUSE_BROWSER_ALLOW_REMOTE_HTTP")
+    browser_driver_url: str = Field(default="", alias="MUSE_BROWSER_DRIVER_URL")
+    browser_vnc_address: str = Field(default="", alias="MUSE_BROWSER_VNC_ADDR")
+    browser_vnc_password: str = Field(default="", alias="MUSE_BROWSER_VNC_PASSWORD", repr=False)
+
     # OpenAI / Anthropic compatibility API
     api_enabled: bool = Field(default=True, alias="API_ENABLED")
     api_keys: str = Field(default="", alias="API_KEYS", repr=False)

@@ -11,38 +11,66 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
 
 from fastapi import HTTPException
 
 from muse_connect.muse.gateway import _cookie_header, parse_cookie_input
 from muse_connect.proxy import ProxyManager, ProxyRequiredError, ProxyValidationError
+from muse_connect.web.login_display import DEFAULT_DRIVER_URL
 
 MUSE_SITE = "https://muse.ai/"
-_DOCKER_DRIVER = "http://muse-browser:4444"
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_SCREEN_WIDTH = 1024
+_SCREEN_HEIGHT = 768
+_CHROME_COMMANDS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
+_EDGE_COMMANDS = ("microsoft-edge", "microsoft-edge-stable")
 
 
-def browser_mode() -> str:
-    requested = os.getenv("MUSE_BROWSER_LOGIN", "").strip().lower() or "auto"
-    if requested != "auto":
-        return requested
+def _windows_chrome(root: str) -> bool:
+    directory = os.getenv(root)
+    return bool(
+        directory and (Path(directory) / "Google/Chrome/Application/chrome.exe").is_file()
+    )
+
+
+def detect_local_browser() -> str:
+    """Return ``"chrome"`` or ``"edge"`` for the browser installed on this host."""
     if sys.platform == "win32":
-        for root in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-            directory = os.getenv(root)
-            if directory and (Path(directory) / "Google/Chrome/Application/chrome.exe").is_file():
-                return "chrome"
+        if any(_windows_chrome(root) for root in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA")):
+            return "chrome"
         return "edge"
     if sys.platform == "darwin":
-        return (
-            "edge"
-            if not Path("/Applications/Google Chrome.app").exists()
-            and Path("/Applications/Microsoft Edge.app").exists()
-            else "chrome"
-        )
-    if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
-        return "headless"
-    return (
-        "edge" if shutil.which("microsoft-edge") and not shutil.which("google-chrome") else "chrome"
-    )
+        chrome = Path("/Applications/Google Chrome.app").exists()
+        edge = Path("/Applications/Microsoft Edge.app").exists()
+        return "edge" if not chrome and edge else "chrome"
+    chrome = any(shutil.which(name) for name in _CHROME_COMMANDS)
+    edge = any(shutil.which(name) for name in _EDGE_COMMANDS)
+    return "edge" if edge and not chrome else "chrome"
+
+
+def has_gui_display() -> bool:
+    if sys.platform in ("win32", "darwin"):
+        return True
+    return bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
+
+
+def _loopback_ws_url(raw: str) -> str:
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme != "ws"
+        or parsed.hostname not in _LOOPBACK_HOSTS
+        or port is None
+        or not 1 <= port <= 65535
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return ""
+    return raw
 
 
 def login_proxy(manager: ProxyManager) -> str | None:
@@ -61,10 +89,23 @@ def login_proxy(manager: ProxyManager) -> str | None:
 class LoginWindow:
     """Use the stock browser UI, never a console-hosted password form or an existing profile."""
 
-    def __init__(self, mode: str, proxy: str | None):
+    def __init__(self, mode: str, proxy: str | None, *, driver_url: str | None = None):
         self.mode = mode
         self.proxy = proxy
+        self.driver_url = driver_url or DEFAULT_DRIVER_URL
         self.driver: Any = None
+        self.cdp_ws_url = ""
+        self.cdp_is_browser_target = False
+
+    @property
+    def cdp(self) -> bool:
+        return self.mode == "cdp" or self.mode.startswith("cdp:")
+
+    @property
+    def browser(self) -> str:
+        if self.mode == "edge" or self.mode == "cdp:edge":
+            return "edge"
+        return detect_local_browser() if self.mode == "cdp" else "chrome"
 
     def open(self) -> None:
         from selenium import webdriver
@@ -73,7 +114,8 @@ class LoginWindow:
 
         # WebDriver's debug transport may include response bodies and login URLs.
         logging.getLogger("selenium.webdriver.remote.remote_connection").setLevel(logging.WARNING)
-        options = webdriver.EdgeOptions() if self.mode == "edge" else webdriver.ChromeOptions()
+        edge = self.browser == "edge"
+        options = webdriver.EdgeOptions() if edge else webdriver.ChromeOptions()
         options.page_load_strategy = "none"
         options.add_argument("--no-first-run")
         options.add_argument("--disable-sync")
@@ -89,19 +131,29 @@ class LoginWindow:
             options.add_argument(f"--proxy-server={self.proxy}")
             options.add_argument("--proxy-bypass-list=<-loopback>")
             options.add_argument("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+        if self.cdp:
+            options.add_argument("--headless=new")
+            options.add_argument(f"--window-size={_SCREEN_WIDTH},{_SCREEN_HEIGHT}")
+            # HiDPI scaling would shift every forwarded pointer coordinate.
+            options.add_argument("--force-device-scale-factor=1")
+            options.add_argument("--disable-gpu")
+            if sys.platform.startswith("linux"):
+                # Small /dev/shm breaks Chrome in containers even without root.
+                options.add_argument("--disable-dev-shm-usage")
+                if hasattr(os, "geteuid") and os.geteuid() == 0:
+                    options.add_argument("--no-sandbox")
         if self.mode in ("docker", "embedded"):
             options.add_argument("--start-maximized")
             # Keep driver control traffic on the private Compose network.
             config = ClientConfig(
-                remote_server_addr=_DOCKER_DRIVER,
+                remote_server_addr=self.driver_url,
                 timeout=35,
                 proxy=Proxy(raw={"proxyType": "direct"}),
             )
             self.driver = webdriver.Remote(
-                command_executor=_DOCKER_DRIVER, options=options, client_config=config
+                command_executor=self.driver_url, options=options, client_config=config
             )
         else:
-            edge = self.mode == "edge"
             path = shutil.which("msedgedriver" if edge else "chromedriver")
             if not path:
                 from selenium.webdriver.common.selenium_manager import SeleniumManager
@@ -133,11 +185,83 @@ class LoginWindow:
             launch = webdriver.Edge if edge else webdriver.Chrome
             self.driver = launch(options=options, service=service(executable_path=path))
         self.driver.get(MUSE_SITE)
+        if self.cdp:
+            self.cdp_ws_url, self.cdp_is_browser_target = self._discover_cdp()
+
+    def _debugger_address(self) -> tuple[str, int]:
+        capabilities = getattr(self.driver, "capabilities", None) or {}
+        for key in ("goog:chromeOptions", "ms:edgeOptions"):
+            value = capabilities.get(key)
+            address = value.get("debuggerAddress") if isinstance(value, dict) else None
+            if not isinstance(address, str) or not address:
+                continue
+            host, _, raw = address.rpartition(":")
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            if host in _LOOPBACK_HOSTS and raw.isascii() and raw.isdigit():
+                port = int(raw)
+                if 1 <= port <= 65535:
+                    return host, port
+        raise HTTPException(503, "内置浏览器未提供调试端口，请重试。")
+
+    def _discover_cdp(self) -> tuple[str, bool]:
+        host, port = self._debugger_address()
+        address = f"[{host}]" if ":" in host else host
+        # The browser proxy must not be consulted for the loopback debugging port.
+        opener = build_opener(ProxyHandler({}))
+        version = self._probe(opener, f"http://{address}:{port}/json/version")
+        browser = _loopback_ws_url(str(version.get("webSocketDebuggerUrl") or ""))
+        if browser:
+            return browser, True
+        listing = self._probe(opener, f"http://{address}:{port}/json/list", list_only=True)
+        pages = [
+            item
+            for item in listing
+            if isinstance(item, dict)
+            and item.get("type") == "page"
+            and _loopback_ws_url(str(item.get("webSocketDebuggerUrl") or ""))
+        ]
+        pages.sort(key=lambda item: not str(item.get("url") or "").startswith(MUSE_SITE))
+        if pages:
+            return _loopback_ws_url(str(pages[0]["webSocketDebuggerUrl"])), False
+        raise HTTPException(503, "无法连接内置浏览器的调试端口，请重试。")
+
+    @staticmethod
+    def _probe(opener: Any, url: str, *, list_only: bool = False) -> Any:
+        try:
+            with opener.open(url, timeout=5) as reply:
+                raw = reply.read(65536)
+        except Exception:
+            if list_only:
+                return []
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            return [] if list_only else {}
+        if list_only:
+            return data if isinstance(data, list) else []
+        return data if isinstance(data, dict) else {}
 
     def is_open(self) -> bool:
         return bool(self.driver.window_handles)
 
     def authorize(self) -> str | None:
+        try:
+            return self._authorize()
+        except Exception as exc:
+            if type(exc).__name__ != "NoSuchWindowException":
+                raise
+        # An OAuth popup closed under us; fall back to the first remaining tab.
+        with suppress(Exception):
+            handles = self.driver.window_handles
+            if not handles:
+                return None
+            self.driver.switch_to.window(handles[0])
+            return self._authorize()
+        return None
+
+    def _authorize(self) -> str | None:
         # Only the new sign-in session requested by the administrator is eligible.
         url = urlsplit(self.driver.current_url)
         if url.scheme != "https" or url.netloc != "muse.ai":

@@ -270,6 +270,14 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "webhook_mode": "watchtower",
             "backup_keep": 5,
         },
+        "browser": {
+            "login_mode": "auto",
+            "allow_remote_http": False,
+            "driver_url": "",
+            "vnc_address": "",
+            "vnc_password": "",
+            "has_vnc_password": False,
+        },
     }
 
 
@@ -914,3 +922,54 @@ async def test_router_subscribes_and_pushes_to_new_im_channels(
     await router.handle_auth_error("Fixture Cookie expired")
     assert adapter.prompts == [("admin", approval.approval_id, ChatScope.PRIVATE)]
     assert adapter.sent[-1].chat_id == "admin" and "Cookie" in adapter.sent[-1].text
+
+
+async def test_browser_settings_validate_mask_and_hot_apply(
+    settings: Settings, store: StateStore
+) -> None:
+    manager = RuntimeSettingsManager(settings)
+    view, changed = await manager.update(
+        store,
+        {
+            "browser": {
+                "login_mode": "embedded",
+                "allow_remote_http": True,
+                "driver_url": "http://10.0.0.5:4444",
+                "vnc_address": "[fd00::5]:5901",
+                "vnc_password": "private-vnc",
+            }
+        },
+    )
+    assert changed == ["browser"]
+    assert settings.browser_login_mode == "embedded"
+    assert settings.browser_allow_remote_http is True
+    assert settings.browser_driver_url == "http://10.0.0.5:4444"
+    assert settings.browser_vnc_address == "[fd00::5]:5901"
+    assert settings.browser_vnc_password == "private-vnc"
+    assert manager.is_overridden("browser_login_mode") is True
+    assert manager.is_overridden("browser_vnc_password") is True
+    section = view["browser"]
+    assert section["vnc_password"] == SECRET_MASK and section["has_vnc_password"] is True
+    assert "private-vnc" not in json.dumps(view)
+    masked = manager.to_view()
+    assert await manager.update(store, masked) == (masked, [])
+
+    cleared, changed = await manager.update(store, {"browser": {"clear_vnc_password": True}})
+    assert changed == ["browser"]
+    assert settings.browser_vnc_password == ""
+    assert cleared["browser"] == {**section, "vnc_password": "", "has_vnc_password": False}
+
+    for payload in (
+        {"login_mode": "vnc"},
+        {"driver_url": "ftp://10.0.0.5:4444"},
+        {"driver_url": "http://user:pw@10.0.0.5:4444"},
+        {"driver_url": "http://10.0.0.5:0"},
+        {"driver_url": "http://10.0.0.5:65536"},
+        {"vnc_address": "http://10.0.0.5:5900"},
+        {"vnc_address": "10.0.0.5:0"},
+        {"vnc_address": "::1:5900"},
+    ):
+        with pytest.raises(ValueError):
+            await manager.update(store, {"browser": payload})
+    assert settings.browser_login_mode == "embedded"
+    assert settings.browser_driver_url == "http://10.0.0.5:4444"
