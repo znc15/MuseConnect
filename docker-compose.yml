@@ -1,6 +1,6 @@
 services:
   muse-connect:
-    image: ghcr.io/znc15/museconnect:${MUSE_CONNECT_IMAGE_TAG:-latest}
+    image: ${MUSE_CONNECT_IMAGE:-ghcr.io/znc15/museconnect}:${MUSE_CONNECT_IMAGE_TAG:-latest}
     build:
       context: .
       args:
@@ -139,6 +139,13 @@ services:
   muse-browser:
     image: selenium/standalone-chromium:156.0-chromedriver-156.0-grid-4.55.0-20261212
     shm_size: 2gb
+    mem_limit: "${MUSE_BROWSER_MEM_LIMIT:-1536m}"
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' --fail --silent --show-error http://127.0.0.1:4444/status || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
     networks: [login]
     environment:
       SE_START_NO_VNC: "false"

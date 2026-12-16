@@ -180,12 +180,16 @@ validate_port() {
 }
 
 generate_token() {
-  if command -v openssl >/dev/null 2>&1; then
-    openssl rand -hex 24
-  elif [ -r /dev/urandom ]; then
+  if [ -r /dev/urandom ]; then
     od -An -tx1 -N 24 /dev/urandom | tr -d ' \n'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 24
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import secrets; print(secrets.token_hex(24))'
+  elif command -v python >/dev/null 2>&1; then
+    python -c 'import secrets; print(secrets.token_hex(24))'
   else
-    date +%s%N | sha256sum | cut -c1-48
+    die "无法生成安全随机令牌：缺少 /dev/urandom、openssl 或 python3。"
   fi
 }
 
@@ -257,16 +261,78 @@ ensure_docker() {
 }
 
 escape_env_value() {
-  # Strip CR/LF to prevent env injection
-  printf "%s" "$1" | tr -d '\r\n'
+  # Strip CR/LF to prevent env injection. Use single quotes for literal values
+  # (Compose and shell both keep $ literal), and double quotes with $$ for $
+  # escaping when the value itself contains a single quote.
+  local value escaped
+  value="$(printf "%s" "$1" | tr -d '\r\n')"
+  case "$value" in
+    *[\\\$\`\"\']*)
+      if [ "${value#*\'}" = "$value" ]; then
+        printf "'%s'" "$value"
+      else
+        escaped="$(printf "%s" "$value" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\$/\$\$/g')"
+        printf '"%s"' "$escaped"
+      fi
+      ;;
+    *)
+      printf "%s" "$value"
+      ;;
+  esac
 }
 
 read_existing_env() {
   local env_file="$1"
   local key="$2"
+  local value=""
   if [ -f "$env_file" ]; then
-    grep -E "^${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- || true
+    value="$(grep -E "^${key}=" "$env_file" 2>/dev/null | tail -n 1 | cut -d'=' -f2- || true)"
+    case "$value" in
+      \'*\')
+        value="${value#\'}"
+        value="${value%\'}"
+        ;;
+      \"*\")
+        value="${value#\"}"
+        value="${value%\"}"
+        value="$(printf "%s" "$value" | sed -e 's/\$\$/\$/g' -e 's/\\"/"/g' -e 's/\\\\/\\/g')"
+        ;;
+    esac
   fi
+  printf "%s" "$value"
+}
+
+copy_build_context() {
+  local source_dir="$1"
+  local dest_dir="$2"
+  local entry
+  for entry in Dockerfile .dockerignore pyproject.toml uv.lock README.md LICENSE src web; do
+    if [ -e "${source_dir}/${entry}" ]; then
+      cp -a "${source_dir}/${entry}" "${dest_dir}/"
+    fi
+  done
+}
+
+fetch_build_context() {
+  local dest_dir="$1"
+  local tmp_dir archive extracted
+  tmp_dir="$(mktemp -d)"
+  archive="${tmp_dir}/source.tar.gz"
+  if ! download_file "https://github.com/${REPO}/archive/refs/heads/${BRANCH}.tar.gz" "$archive"; then
+    rm -rf "$tmp_dir"
+    die "无法下载 ${REPO}@${BRANCH} 的构建源码，请检查网络或改用 --tag 拉取预构建镜像。"
+  fi
+  if ! tar -xzf "$archive" -C "$tmp_dir"; then
+    rm -rf "$tmp_dir"
+    die "构建源码压缩包解压失败。"
+  fi
+  extracted="$(find "$tmp_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+  if [ -z "$extracted" ] || [ ! -f "${extracted}/Dockerfile" ] || [ ! -d "${extracted}/src" ] || [ ! -d "${extracted}/web" ]; then
+    rm -rf "$tmp_dir"
+    die "下载的源码缺少 Dockerfile/src/web 构建上下文。"
+  fi
+  copy_build_context "$extracted" "$dest_dir"
+  rm -rf "$tmp_dir"
 }
 
 collect_options() {
@@ -337,7 +403,7 @@ prepare_files() {
       cp "${script_dir}/docker-compose.yml" "${INSTALL_DIR}/docker-compose.yml"
       [ -f "${script_dir}/.env.example" ] && cp "${script_dir}/.env.example" "${INSTALL_DIR}/.env.example"
       if [ "$BUILD_LOCAL" -eq 1 ]; then
-        cp "${script_dir}/Dockerfile" "${INSTALL_DIR}/Dockerfile"
+        copy_build_context "$script_dir" "$INSTALL_DIR"
       fi
     fi
     ok "已准备本地 docker-compose.yml"
@@ -346,6 +412,18 @@ prepare_files() {
     download_file "${raw_base}/docker-compose.yml" "${INSTALL_DIR}/docker-compose.yml"
     download_file "${raw_base}/.env.example" "${INSTALL_DIR}/.env.example" || true
     ok "部署文件下载完成"
+  fi
+
+  if [ "$BUILD_LOCAL" -eq 1 ]; then
+    if [ ! -f "${INSTALL_DIR}/Dockerfile" ] || [ ! -d "${INSTALL_DIR}/src" ] || [ ! -d "${INSTALL_DIR}/web" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then
+        warn "Dry-run: 缺少本地构建上下文，将在正式执行时下载 ${REPO}@${BRANCH} 源码。"
+      else
+        info "缺少 Dockerfile/src/web，正在下载 ${REPO}@${BRANCH} 构建源码..."
+        fetch_build_context "$INSTALL_DIR"
+        ok "构建上下文准备完成"
+      fi
+    fi
   fi
 
   if [ -f "${INSTALL_DIR}/.env" ]; then
@@ -375,17 +453,36 @@ EOF
   local proxy_enabled="false"
   [ -n "$PROXY_URL" ] && proxy_enabled="true"
 
-  local clean_token clean_proxy clean_tag
+  local repo_lower clean_token clean_proxy clean_tag clean_image
+  repo_lower="$(printf "%s" "$REPO" | tr '[:upper:]' '[:lower:]')"
   clean_token="$(escape_env_value "$ADMIN_TOKEN")"
   clean_proxy="$(escape_env_value "$PROXY_URL")"
   clean_tag="$(escape_env_value "$IMAGE_TAG")"
+  clean_image="$(escape_env_value "ghcr.io/${repo_lower}")"
 
-  cat > "${INSTALL_DIR}/.env" <<EOF
+  local env_file="${INSTALL_DIR}/.env"
+  local tmp_env="${env_file}.tmp.$$"
+  : > "$tmp_env"
+  if [ -f "$env_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        "# Generated by MuseConnect install.sh"*) continue ;;
+      esac
+      local key="${line%%=*}"
+      case "$key" in
+        MUSE_CONNECT_HOST|MUSE_CONNECT_PORT|MUSE_CONNECT_HOST_PORT|MUSE_CONNECT_DATA_DIR|MUSE_CONNECT_IMAGE_TAG|MUSE_CONNECT_IMAGE|INSTALL_FFMPEG|ADMIN_TOKEN|MUSE_BROWSER_LOGIN|MUSE_BROWSER_ALLOW_REMOTE_HTTP|PROXY_ENABLED|HTTP_PROXY|HTTPS_PROXY|UPDATE_CHECK_REPO)
+          continue ;;
+      esac
+      printf '%s\n' "$line" >> "$tmp_env"
+    done < "$env_file"
+  fi
+  cat >> "$tmp_env" <<EOF
 # Generated by MuseConnect install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)
 MUSE_CONNECT_HOST=0.0.0.0
 MUSE_CONNECT_PORT=8080
 MUSE_CONNECT_HOST_PORT=${HOST_PORT}
 MUSE_CONNECT_DATA_DIR=/app/data
+MUSE_CONNECT_IMAGE=${clean_image}
 MUSE_CONNECT_IMAGE_TAG=${clean_tag}
 INSTALL_FFMPEG=${USE_FFMPEG}
 
@@ -399,13 +496,17 @@ HTTPS_PROXY=${clean_proxy}
 
 UPDATE_CHECK_REPO=${REPO}
 EOF
-  chmod 600 "${INSTALL_DIR}/.env"
+  mv "$tmp_env" "$env_file"
+  chmod 600 "$env_file"
 
   mkdir -p "${INSTALL_DIR}/data"
-  chmod 700 "${INSTALL_DIR}/data"
+  chmod 700 "${INSTALL_DIR}/data" 2>/dev/null || true
   # Container runs as non-root UID 10001 (muse)
   if [ "$(id -u)" -eq 0 ] || [ -n "$SUDO" ]; then
     run_root chown -R 10001:10001 "${INSTALL_DIR}/data" 2>/dev/null || true
+  else
+    warn "未检测到 root/sudo，无法将 data/ 所有者改为 UID 10001，已放宽目录权限以便容器写入。"
+    chmod -R a+rwX "${INSTALL_DIR}/data" 2>/dev/null || true
   fi
   ok "已写入 ${INSTALL_DIR}/.env 并初始化数据目录"
 }
