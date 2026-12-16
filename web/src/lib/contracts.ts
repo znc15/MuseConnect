@@ -60,11 +60,21 @@ export interface MuseAccount {
   quota_error: string;
 }
 
+export type FailoverStrategy = "priority" | "least_used" | "round_robin";
+
+export interface FailoverPolicy {
+  enabled: boolean;
+  strategy: FailoverStrategy;
+  pool: string[];
+  quota_threshold_percent: number;
+}
+
 export interface AccountRouting {
   revision: string;
   service: string;
   channels: Partial<Record<ImChannel, string>>;
   keys: { id: string; position: number; account: string | null }[];
+  failover: FailoverPolicy;
 }
 
 export interface RoutingChange {
@@ -72,6 +82,7 @@ export interface RoutingChange {
   service?: string;
   channels?: Partial<Record<ImChannel, string | null>>;
   keys?: Record<string, string | null>;
+  failover?: FailoverPolicy;
 }
 
 export interface LoginOptions {
@@ -346,6 +357,15 @@ export interface BackupInfo {
   size_bytes: number;
   created_at: string;
   note: string;
+  include_secrets: boolean;
+}
+
+export interface BackupRestoreResult {
+  ok: boolean;
+  backup_id: string;
+  pre_backup_id: string | null;
+  restored_files: number;
+  restart_required: boolean;
 }
 
 export interface UpdateJobStatus {

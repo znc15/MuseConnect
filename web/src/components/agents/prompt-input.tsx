@@ -17,7 +17,7 @@ import {
   useState,
 } from "react";
 import { ClipResizeFrame } from "@/components/agents/clip-resize-frame";
-import { Button } from "@/components/motion/button";
+import { Button } from "@/components/motion/button/base";
 import {
   DropdownMenu,
   DropdownMenuContent,

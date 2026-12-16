@@ -5,6 +5,9 @@ import { Button } from "@/components/motion/button/base";
 import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
 import { imChannels, imPlatforms } from "@/lib/channels";
 import type { AccountRouting, MuseAccount } from "@/lib/contracts";
+import {
+  FAILOVER_STRATEGIES, failoverChanged, normalizeFailover, parseQuotaThreshold, togglePoolMember,
+} from "@/lib/failover";
 import type { Resource } from "@/hooks/use-resource";
 import { accountName, type Accounts } from "./accounts";
 import { Trouble, type Notify } from "./primitives";
@@ -28,20 +31,33 @@ function RoutingDialog({ initial, api, rows, close, saved, reload }: {
   const [service, setService] = useState(initial.service);
   const [channels, setChannels] = useState(initial.channels);
   const [keys, setKeys] = useState(initial.keys);
+  const savedFailover = normalizeFailover(initial.failover);
+  const [failover, setFailover] = useState(savedFailover);
+  const [thresholdInput, setThresholdInput] = useState(String(savedFailover.quota_threshold_percent));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
   const names = choices(rows);
+  const knownAccounts = new Set(rows.map((row) => row.id));
+  const threshold = parseQuotaThreshold(thresholdInput);
+  const thresholdValid = !failover.enabled || threshold !== null;
+  const pool = failover.pool.filter((id) => knownAccounts.has(id));
+  const currentFailover = {
+    ...failover,
+    pool,
+    quota_threshold_percent: threshold ?? savedFailover.quota_threshold_percent,
+  };
   function options(selected: string | null | undefined, canFollow = true) {
     const available = names.filter(([id], i) => id === selected || (rows[i].cookie_present && !rows[i].expired));
     return canFollow ? [[follow, "跟随服务账号"] as const, ...available] : available;
   }
   const changed = service !== initial.service
     || imChannels.some((ch) => channels[ch] !== initial.channels[ch])
-    || keys.some((key, i) => key.account !== initial.keys[i].account);
+    || keys.some((key, i) => key.account !== initial.keys[i].account)
+    || failoverChanged(savedFailover, currentFailover);
 
   async function save() {
-    if (!changed || saving) return;
+    if (!changed || !thresholdValid || saving) return;
     setSaving(true);
     setError("");
     try {
@@ -49,6 +65,7 @@ function RoutingDialog({ initial, api, rows, close, saved, reload }: {
         revision: initial.revision, service,
         channels: Object.fromEntries(imChannels.map((ch) => [ch, channels[ch] ?? null])),
         keys: Object.fromEntries(keys.map((key) => [key.id, key.account])),
+        failover: currentFailover,
       });
       saved(result);
     } catch (failure) {
@@ -85,12 +102,46 @@ function RoutingDialog({ initial, api, rows, close, saved, reload }: {
                   ? { ...k, account: value === follow ? null : value } : k))} />)}
             </div>
           </section>}
+          <section className="routing-failover">
+            <h3>故障转移与配额调度</h3>
+            <label className="routing-toggle">
+              <input type="checkbox" checked={failover.enabled} disabled={saving}
+                onChange={(event) => setFailover({ ...failover, enabled: event.target.checked })} />
+              启用故障转移
+            </label>
+            <div className="routing-grid routing-failover-fields" data-disabled={!failover.enabled}>
+              <ConsoleSelect label="调度策略" value={failover.strategy}
+                options={FAILOVER_STRATEGIES.map((item) => [item.value, item.label] as const)}
+                onChange={(value) => setFailover({ ...failover, strategy: value as typeof failover.strategy })}
+                disabled={saving || !failover.enabled} />
+              <label className="routing-threshold">
+                <span>额度切换阈值（%）</span>
+                <input type="number" min={1} max={100} step="any" value={thresholdInput}
+                  disabled={saving || !failover.enabled} aria-invalid={!thresholdValid}
+                  onChange={(event) => setThresholdInput(event.target.value)} />
+              </label>
+            </div>
+            {!thresholdValid && <div className="field-error" role="alert">
+              额度切换阈值须在 1 到 100 之间。
+            </div>}
+            <fieldset className="routing-pool" disabled={saving || !failover.enabled}>
+              <legend>参与账号池</legend>
+              {names.map(([id, label]) => <label key={id}>
+                <input type="checkbox" checked={pool.includes(id)}
+                  onChange={(event) => setFailover({
+                    ...failover,
+                    pool: togglePoolMember(pool, id, event.target.checked),
+                  })} />
+                {label}
+              </label>)}
+            </fieldset>
+          </section>
         </div>
         {error && <div className="field-error" role="alert">{error}</div>}
         <div className="proxy-dialog-actions">
           <Dialog.Close asChild><Button variant="outline" disabled={saving}>取消</Button></Dialog.Close>
           {conflict ? <Button onClick={reload}>重新加载</Button> :
-            <Button onClick={() => void save()} disabled={!changed || saving}>
+            <Button onClick={() => void save()} disabled={!changed || !thresholdValid || saving}>
               {saving && <LoaderCircle size={15} className="motion-safe:animate-spin" />}{saving ? "验证账号中…" : "保存分配"}
             </Button>}
         </div>

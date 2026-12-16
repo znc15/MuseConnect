@@ -8,7 +8,6 @@ import {
 } from "motion/react";
 import {
   forwardRef,
-  type MouseEvent,
   type PointerEvent,
   type ReactNode,
   useCallback,
@@ -16,8 +15,6 @@ import {
   useState,
 } from "react";
 import { EASE_OUT, SPRING_PRESS } from "@/lib/ease";
-import { useSound } from "@/lib/sound";
-import { pressSound } from "@/lib/sounds/press";
 import { cn } from "@/lib/utils";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "outline";
@@ -35,8 +32,6 @@ export interface ButtonProps extends Omit<
   pressScale?: number;
   /** Spawn a Material-style ripple from the press point. Off by default. */
   ripple?: boolean;
-  /** Play a soft press sound. Off by default; a `SoundProvider` can mute it app-wide. */
-  sound?: boolean;
   children?: ReactNode;
 }
 
@@ -77,7 +72,6 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
       size = "md",
       pressScale = 0.97,
       ripple = false,
-      sound = false,
       className,
       children,
       onPointerDown,
@@ -89,20 +83,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
     const reduce = useReducedMotion();
     const [ripples, setRipples] = useState<Ripple[]>([]);
     const nextId = useRef(0);
-    const play = useSound(pressSound, { enabled: sound });
-
-    const handleClick = useCallback(
-      (event: MouseEvent<HTMLButtonElement>) => {
-        // `detail` is 0 for a click the keyboard made; a pointer press already sounded.
-        if (event.detail === 0) play();
-        onClick?.(event);
-      },
-      [play, onClick],
-    );
 
     const handlePointerDown = useCallback(
       (event: PointerEvent<HTMLButtonElement>) => {
-        play();
         if (ripple && !reduce) {
           const rect = event.currentTarget.getBoundingClientRect();
           const size = Math.max(rect.width, rect.height) * 2;
@@ -119,7 +102,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         }
         onPointerDown?.(event);
       },
-      [ripple, reduce, onPointerDown, play],
+      [ripple, reduce, onPointerDown],
     );
 
     return (
@@ -131,7 +114,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
         whileTap={reduce ? undefined : { scale: pressScale }}
         transition={SPRING_PRESS}
         onPointerDown={handlePointerDown}
-        onClick={handleClick}
+        onClick={onClick}
         className={cn(
           "inline-flex items-center justify-center font-medium select-none",
           "transition-colors",

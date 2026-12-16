@@ -1,5 +1,5 @@
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type ClipboardEvent, type DragEvent, type FormEvent, type MouseEvent,
 } from "react";
 import {
@@ -8,11 +8,11 @@ import {
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
 import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
 import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
 import { MessageBubble, MessageBubbleContent } from "@/components/agents/message-bubble";
 import { PromptInput } from "@/components/agents/prompt-input";
+import { markdownRemarkPlugins, useMarkdownComponents } from "@/components/console/chat-markdown";
 import { Busy, EmptyState, Mark, Trouble, type Notify } from "@/components/console/primitives";
 import { SessionActions } from "@/components/console/session-actions";
 import { copyText } from "@/components/console/copy";
@@ -254,7 +254,7 @@ interface MessageActions {
   regenerate?: () => void;
 }
 
-function Message({
+const Message = memo(function Message({
   item, api, pendingState, onPickChoice, choicesDisabled, copy, quote, regenerate,
 }: MessageActions & {
   item: MuseMessage;
@@ -265,7 +265,7 @@ function Message({
 }) {
   const own = item.role === "user";
   const name = own ? "你" : item.role === "assistant" ? "Muse" : "系统";
-  const mediaUrl = api.mediaUrl;
+  const components = useMarkdownComponents(api.mediaUrl);
   const choices = item.choices ?? [];
   return (
     <article className={cn("chat-message", own && "chat-message-own", item.is_commentary && "chat-commentary")}>
@@ -285,17 +285,9 @@ function Message({
         <MessageBubble variant={own ? "tint" : "ghost"} align={own ? "end" : "start"} animateIn={!!pendingState} className="chat-bubble">
           <MessageBubbleContent className="chat-bubble-content">
             {item.text && <div className="markdown">
-              <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
-                a({ href, children }) {
-                  return <a href={mediaUrl(href) ?? href} target="_blank" rel="noreferrer">{children}</a>;
-                },
-                img({ src, alt }) {
-                  const url = mediaUrl(typeof src === "string" ? src : undefined);
-                  return url ? <img src={url} alt={alt || "图片"} referrerPolicy="no-referrer" /> : alt || null;
-                },
-                pre({ children }) { return <pre tabIndex={0}>{children}</pre>; },
-                table({ children }) { return <div className="markdown-table" tabIndex={0}><table>{children}</table></div>; },
-              }}>{normalizeChatMarkdown(item.text)}</Markdown>
+              <Markdown remarkPlugins={markdownRemarkPlugins} skipHtml components={components}>
+                {normalizeChatMarkdown(item.text)}
+              </Markdown>
             </div>}
             {!!item.attachments.length && <div className="message-attachments">
               {item.attachments.map((attachment, index) => <AttachmentLink
@@ -309,9 +301,9 @@ function Message({
       </div>
     </article>
   );
-}
+});
 
-function MessageDays({
+const MessageDays = memo(function MessageDays({
   items, api, onPickChoice, pending, copy, quote, regenerate,
 }: MessageActions & {
   items: MuseMessage[];
@@ -336,7 +328,7 @@ function MessageDays({
       </div>
     );
   });
-}
+});
 
 interface SessionRailProps {
   sessions: Resource<MuseSession[]>;
@@ -501,13 +493,17 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
   const [regenerate, setRegenerate] = useState<MuseMessage>();
   const [createTitle, setCreateTitle] = useState("");
   const [createError, setCreateError] = useState("");
-  const [dragging, setDragging] = useState(false);
+   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const nextTurn = useRef(0);
   const viewport = useRef<HTMLDivElement>(null);
   const stream = useRef<HTMLDivElement>(null);
   const followTail = useRef(true);
   const previousSession = useRef<string | undefined>(undefined);
+  const messagesRef = useRef<MuseMessage[] | undefined>(undefined);
+  const sendRef = useRef<(draft: Draft, source: "composer" | "action" | number) => Promise<void>>(
+    async () => {},
+  );
 
   const available = sessions.data;
   const selected = available?.find((session) => sessionKey(session.session_id) === selectedKey);
@@ -659,15 +655,28 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
     updateConversation((chat) => ({ ...chat, draft: next }));
   }
 
-  function quote(text: string) {
+  const quote = useCallback((text: string) => {
     const block = text.trim().replace(/^/gm, "> ");
-    updateDraft({ ...draft, text: block + "\n\n" + draft.text });
+    setConversations((previous) => {
+      const chat = previous[key] ?? emptyConversation;
+      return {
+        ...previous,
+        [key]: { ...chat, draft: { ...chat.draft, text: block + "\n\n" + chat.draft.text } },
+      };
+    });
     requestAnimationFrame(() => {
       const input = document.getElementById(composerInputId) as HTMLTextAreaElement | null;
       input?.focus({ preventScroll: true });
       input?.setSelectionRange(input.value.length, input.value.length);
     });
-  }
+  }, [key]);
+
+  const copyMessage = useCallback((text: string) => void copyText(text, "已复制消息", notify), [notify]);
+
+  const requestRegenerate = useCallback(() => {
+    const latest = messagesRef.current;
+    if (latest?.length) setRegenerate(latest[latest.length - 1]);
+  }, []);
 
   function restoreDraft(note: SendNote) {
     const recovered = note.draft;
@@ -704,6 +713,9 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
       if (error instanceof ApiError && error.status === 409) void sessions.refresh();
     }
   }
+  messagesRef.current = messages;
+  sendRef.current = send;
+  const pickChoice = useCallback((text: string) => void sendRef.current({ text, files: [] }, "action"), []);
 
   const railProps = {
     sessions, currentKey: key, select, creating: creating || managing, createOpen, setCreateOpen, createTitle,
@@ -818,9 +830,9 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
               </Button>
             </div>}
             {selected && !!messages?.length && <MessageDays items={messages} api={api} pending={pending}
-              copy={(text) => void copyText(text, "已复制消息", notify)} quote={writable ? quote : undefined}
-              regenerate={writable && !replying && !reading && !failedRead ? () => setRegenerate(messages[messages.length - 1]) : undefined}
-              onPickChoice={(text) => void send({ text, files: [] }, "action")} />}
+              copy={copyMessage} quote={writable ? quote : undefined}
+              regenerate={writable && !replying && !reading && !failedRead ? requestRegenerate : undefined}
+              onPickChoice={pickChoice} />}
             {sendNotes.map((note) => (
               <div className="chat-send-note" key={note.id}>
                 <Trouble>

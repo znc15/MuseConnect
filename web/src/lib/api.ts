@@ -1,5 +1,5 @@
 import type {
-  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ActivityPage, ApprovalRequest, BackupInfo, ChatSendResponse, CompatCleanupResponse, CompatStatus,
+  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ActivityPage, ApprovalRequest, BackupInfo, BackupRestoreResult, ChatSendResponse, CompatCleanupResponse, CompatStatus,
   AccountRouting, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
   Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, MemberAccentColor,
   MuseAccount, MuseActivityInfo, RoutingChange, MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
@@ -119,6 +119,11 @@ function withToken(url: URL, token: string) {
   return url.pathname + url.search;
 }
 
+export function backupDownloadPath(backupId: string, ticket?: string) {
+  const path = `/api/system/backups/${encodeURIComponent(backupId)}/download`;
+  return ticket ? `${path}?ticket=${encodeURIComponent(ticket)}` : path;
+}
+
 export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
   function scoped<T>(path: string, options: RequestInit) {
     const headers = new Headers(options.headers);
@@ -195,14 +200,37 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       const result = await get<BackupInfo[] | { backups: BackupInfo[] }>("/api/system/backups", signal);
       return Array.isArray(result) ? result : result.backups;
     },
-    createBackup: async (note?: string) => {
-      const result = await post<BackupInfo | { backup: BackupInfo }>("/api/system/backups", { note: note ?? "" });
+    createBackup: async (note?: string, includeSecrets = true) => {
+      const result = await post<BackupInfo | { backup: BackupInfo }>("/api/system/backups", {
+        note: note ?? "",
+        include_secrets: includeSecrets,
+      });
       return "backup_id" in result ? result : result.backup;
     },
+    restoreBackup: (backupId: string, createPreSnapshot = true) =>
+      post<BackupRestoreResult>(`/api/system/backups/${encodeURIComponent(backupId)}/restore`, {
+        create_pre_snapshot: createPreSnapshot,
+      }),
+    createStreamTicket: (scope: "backup_download" | "stream" = "stream", oneTime = false) =>
+      post<{ ticket: string; expires_in: number }>("/api/auth/stream-ticket", {
+        scope,
+        one_time: oneTime,
+      }),
     downloadBackup: async (backupId: string, filename: string) => {
-      const response = await fetch(`/api/system/backups/${encodeURIComponent(backupId)}/download`, {
+      let ticket = "";
+      try {
+        const issued = await post<{ ticket: string; expires_in: number }>(
+          "/api/auth/stream-ticket",
+          { scope: "backup_download", one_time: true },
+        );
+        ticket = issued.ticket;
+      } catch {
+        // Older servers or deployments without admin auth can still download directly.
+      }
+      const path = backupDownloadPath(backupId, ticket || undefined);
+      const response = await fetch(path, {
         cache: "no-store",
-        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        headers: !ticket && token ? { Authorization: `Bearer ${token}` } : undefined,
       });
       if (!response.ok) throw new ApiError(response.status, `下载失败（HTTP ${response.status}）。`);
       const blobUrl = URL.createObjectURL(await response.blob());

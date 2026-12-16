@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
-  Activity, BellRing, CircleAlert, ListChecks, LoaderCircle,
+  Activity, BellRing, CircleAlert, LoaderCircle,
   Plus, RadioTower, RefreshCw, Save, Send, SlidersHorizontal, Trash2, UsersRound, type LucideIcon,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";

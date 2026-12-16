@@ -3,6 +3,7 @@ import { ArrowRight, KeyRound, LoaderCircle, RefreshCw } from "lucide-react";
 import { MotionConfig } from "motion/react";
 import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
 import { Button } from "@/components/motion/button/base";
+import { ErrorBoundary } from "@/components/console/error-boundary";
 import { Busy, GateCard, Trouble } from "@/components/console/primitives";
 import { Shell, usePage } from "@/components/console/shell";
 import { accountName, AccountMenu, useAccounts } from "@/components/console/accounts";
@@ -12,9 +13,35 @@ import { useTheme } from "@/hooks/use-theme";
 import { ACCOUNT_KEY, ApiError, createApi, errorText, health, PRIMARY_ACCOUNT, TOKEN_KEY, verify } from "@/lib/api";
 import { isImChannel } from "@/lib/channels";
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
+import { LocaleProvider } from "@/lib/i18n";
+import { zhMessages } from "@/lib/messages-zh";
 import type { HistorySearch } from "@/pages/info";
 import type { AccountDrafts } from "@/pages/chat";
 import { OverviewPage } from "@/pages/overview";
+
+function storageGet(kind: "localStorage" | "sessionStorage", key: string): string | null {
+  try {
+    return window[kind].getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storageSet(kind: "localStorage" | "sessionStorage", key: string, value: string): void {
+  try {
+    window[kind].setItem(key, value);
+  } catch {
+    return;
+  }
+}
+
+function storageRemove(kind: "localStorage" | "sessionStorage", key: string): void {
+  try {
+    window[kind].removeItem(key);
+  } catch {
+    return;
+  }
+}
 
 const AboutPage = lazy(() => import("@/pages/about").then(({ AboutPage }) => ({ default: AboutPage })));
 const AcpPage = lazy(() => import("@/pages/acp").then(({ AcpPage }) => ({ default: AcpPage })));
@@ -128,7 +155,7 @@ function Console({
     void refreshStatus();
     void readPending.current();
   }, [refreshStatus]);
-  const live = useLiveActivity(api, handleActivity, handleReconnect, page === "activity");
+  const live = useLiveActivity(api, handleActivity, handleReconnect);
   // The gateway can return pending requests only. Keep the decisions confirmed
   // by this console visible when subsequent stream-triggered reads arrive.
   const visibleApprovals = useMemo(() => {
@@ -150,12 +177,13 @@ function Console({
     <Button onClick={() => { go("cookie"); selectAccount(PRIMARY_ACCOUNT); }}>进入账号管理</Button>
   </GateCard>;
 
-  return <>
+  return <ErrorBoundary>
     <Shell page={page} go={go} pending={pending} connectedChannels={connectedChannels} stream={live.state}
       accountMenu={<AccountMenu accounts={accounts} manage={manage.current} />}
       version={healthInfo.version} hasUpdate={!!updateCheck.data?.has_update && !updateCheck.data.error} {...appearance}
       onLogout={healthInfo.auth_required ? () => { if (confirmLeave()) onLogout(); } : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} accounts={accounts} />}
+      <ErrorBoundary>
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
         {page === "info" && <InfoPage api={api} go={go} notify={notify} initialSearch={historySearch} sessionRevision={live.sessionRevision}
           openChat={(id, search) => {
@@ -211,11 +239,12 @@ function Console({
           </div>
         )}
       </Suspense>
+      </ErrorBoundary>
     </Shell>
     <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="top-right" fixed
       onPause={pause} onResume={resume}
       labels={{ dismiss: "关闭通知", region: "通知", more: "另有 {count} 条通知" }} />
-  </>;
+  </ErrorBoundary>;
 }
 
 function SignIn({ onSignIn, initialError }: { onSignIn: (token: string) => void; initialError: string }) {
@@ -265,9 +294,9 @@ function SignIn({ onSignIn, initialError }: { onSignIn: (token: string) => void;
 export function App() {
   const appearance = useTheme();
   const drafts = useRef<AccountDrafts>(new Map());
-  const [accountId, setAccountId] = useState(() => sessionStorage.getItem(ACCOUNT_KEY) || PRIMARY_ACCOUNT);
+  const [accountId, setAccountId] = useState(() => storageGet("sessionStorage", ACCOUNT_KEY) || PRIMARY_ACCOUNT);
   const selectAccount = useCallback((id: string) => {
-    sessionStorage.setItem(ACCOUNT_KEY, id);
+    storageSet("sessionStorage", ACCOUNT_KEY, id);
     setAccountId(id);
   }, []);
   const [info, setInfo] = useState<Health>();
@@ -285,7 +314,7 @@ export function App() {
         const result = await health(signal);
         if (signal.aborted) return;
         if (!result.ok) throw new ApiError(503, "MuseConnect 服务尚未就绪。");
-        const saved = result.auth_required ? localStorage.getItem(TOKEN_KEY) : null;
+        const saved = result.auth_required ? storageGet("localStorage", TOKEN_KEY) : null;
         let verified: string | null = result.auth_required ? null : "";
         if (saved) {
           try {
@@ -294,7 +323,7 @@ export function App() {
           } catch (error) {
             if (signal.aborted) return;
             if (!(error instanceof ApiError) || error.status !== 401) throw error;
-            localStorage.removeItem(TOKEN_KEY);
+            storageRemove("localStorage", TOKEN_KEY);
             setSignInError("已保存的 Token 已失效，请重新登录。");
           }
         }
@@ -309,28 +338,29 @@ export function App() {
   }, [bootAttempt]);
 
   const signIn = (verified: string) => {
-    localStorage.setItem(TOKEN_KEY, verified);
+    storageSet("localStorage", TOKEN_KEY, verified);
     setSignInError("");
     setToken(verified);
   };
   const logout = useCallback(() => {
     drafts.current.clear();
-    sessionStorage.removeItem(ACCOUNT_KEY);
+    storageRemove("sessionStorage", ACCOUNT_KEY);
     setAccountId(PRIMARY_ACCOUNT);
-    localStorage.removeItem(TOKEN_KEY);
+    storageRemove("localStorage", TOKEN_KEY);
     setSignInError("");
     setToken(null);
   }, []);
   const expire = useCallback(() => {
     drafts.current.clear();
-    sessionStorage.removeItem(ACCOUNT_KEY);
+    storageRemove("sessionStorage", ACCOUNT_KEY);
     setAccountId(PRIMARY_ACCOUNT);
-    localStorage.removeItem(TOKEN_KEY);
+    storageRemove("localStorage", TOKEN_KEY);
     setSignInError("管理员 Token 已失效，请重新登录。");
     setToken(null);
   }, []);
 
   return (
+    <LocaleProvider locale="zh-CN" messages={zhMessages}>
     <MotionConfig reducedMotion="user">
       {!info ? (
         <GateCard>
@@ -346,5 +376,6 @@ export function App() {
           healthInfo={info} token={token} onLogout={logout} onExpired={expire} appearance={appearance} />
       )}
     </MotionConfig>
+    </LocaleProvider>
   );
 }

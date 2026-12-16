@@ -24,10 +24,6 @@ import { enabledItems } from "@/components/motion/menu/use-menu-navigation";
 import { SPRING_PANEL } from "@/lib/ease";
 import { type DismissReason, useDismiss } from "@/lib/hooks/use-dismiss";
 import { PresenceGate } from "@/lib/presence-gate";
-import { useSound } from "@/lib/sound";
-import { closeSound } from "@/lib/sounds/close";
-import { openSound } from "@/lib/sounds/open";
-import { selectSound } from "@/lib/sounds/select";
 import { assignRef } from "@/lib/merge-refs";
 import { cn } from "@/lib/utils";
 import { type FocusTarget, RootContext, type RootContextValue, useLevel, useRoot } from "./dropdown-menu/context";
@@ -59,11 +55,6 @@ export interface DropdownMenuProps {
   defaultOpen?: boolean;
   /** Called with the new open state when the menu opens or closes. */
   onOpenChange?: (open: boolean) => void;
-  /**
-   * Play a soft sweep as the menu opens and closes, and a tick for checkbox
-   * and radio rows. Off by default; a `SoundProvider` can mute it app-wide.
-   */
-  sound?: boolean;
 }
 
 export function DropdownMenu({
@@ -71,7 +62,6 @@ export function DropdownMenu({
   open: controlledOpen,
   defaultOpen = false,
   onOpenChange,
-  sound = false,
 }: DropdownMenuProps) {
   const [internalOpen, setInternalOpen] = useState(defaultOpen);
   const [focusTarget, setFocusTarget] = useState<FocusTarget>("first");
@@ -83,24 +73,19 @@ export function DropdownMenu({
   const menuId = useId();
   const triggerId = useId();
   const reduce = useReducedMotion() ?? false;
-  const playOpen = useSound(openSound, { enabled: sound });
-  const playClose = useSound(closeSound, { enabled: sound });
-  const playSelect = useSound(selectSound, { enabled: sound });
 
   useEffect(() => setMounted(true), []);
 
   const setOpen = useCallback(
     (next: boolean, focus: FocusTarget = "first", now = false) => {
       if (next !== open) {
-        if (next) playOpen();
-        else playClose();
         setInstant(now);
       }
       if (next) setFocusTarget(focus);
       if (!controlled) setInternalOpen(next);
       onOpenChange?.(next);
     },
-    [controlled, onOpenChange, open, playOpen, playClose],
+    [controlled, onOpenChange, open],
   );
 
   // Focus goes back to the trigger when the menu closes from inside it, or
@@ -131,9 +116,8 @@ export function DropdownMenu({
       triggerRef,
       reduce,
       mounted,
-      playSelect,
     }),
-    [open, setOpen, focusTarget, instant, menuId, triggerId, reduce, mounted, playSelect],
+    [open, setOpen, focusTarget, instant, menuId, triggerId, reduce, mounted],
   );
 
   return <RootContext.Provider value={value}>{children}</RootContext.Provider>;
@@ -291,7 +275,6 @@ export function DropdownMenuCheckboxItem({
       checked={checked}
       closeOnSelect={closeOnSelect}
       onSelect={() => {
-        if (!closeOnSelect) root.playSelect();
         onCheckedChange?.(!checked);
       }}
     >
@@ -361,8 +344,6 @@ export function DropdownMenuRadioItem({ value, closeOnSelect = false, children, 
       checked={checked}
       closeOnSelect={closeOnSelect}
       onSelect={() => {
-        // A pick that closes the menu sounds through the close sweep instead.
-        if (!closeOnSelect && !checked) root.playSelect();
         group.onValueChange?.(value);
       }}
     >

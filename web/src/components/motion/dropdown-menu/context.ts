@@ -20,8 +20,6 @@ export interface RootContextValue {
   triggerRef: MutableRefObject<HTMLElement | null>;
   reduce: boolean;
   mounted: boolean;
-  /** Plays the select sound when the menu's `sound` prop is on. */
-  playSelect: () => void;
 }
 
 export const RootContext = createContext<RootContextValue | null>(null);

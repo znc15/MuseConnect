@@ -7,6 +7,7 @@ import {
 import { AlertDialog, RadioGroup } from "radix-ui";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { useEventSource } from "@/hooks/use-event-source";
 import { copyText } from "@/components/console/copy";
 import { Badge, Busy, Mark, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import { Button, ButtonLink } from "@/components/motion/button/base";
@@ -17,9 +18,10 @@ import type {
   AboutInfo, BackupInfo, DeployMode, ImChannel, UpdateChannel, UpdateCheckResult, UpdateJobStatus, UpdateStrategy,
 } from "@/lib/contracts";
 import { fileSize, stampLabel, versionLabel } from "@/lib/presentation";
-import "@/styles/group-chat.css";
+import "@/styles/about.css";
 
 type UpdateState = Pick<Resource<UpdateCheckResult>, "data" | "loading" | "error">;
+const UPDATE_EVENT_TYPES = ["update", "update_status", "job"] as const;
 
 const deployLabels: Record<DeployMode, string> = {
   docker: "Docker Compose", git_source: "Git 源码", pip: "Python 包",
@@ -187,48 +189,22 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
     if (initial.data) setJob(initial.data);
   }, [initial.data]);
 
-  useEffect(() => {
-    if (!applying) return;
-    let source: EventSource | undefined;
-    let timer: number | undefined;
-    let disposed = false;
-    let delay = 2000;
-    const accept = (raw: string) => {
-      let value: unknown;
-      try {
-        value = JSON.parse(raw);
-      } catch {
-        return;
-      }
-      const next = jobFromPayload(value);
-      if (next?.state) setJob(next);
-    };
-    const connect = () => {
-      if (disposed) return;
-      source = new EventSource(api.updateEventsUrl());
-      const listener = (message: MessageEvent) => {
-        if (typeof message.data === "string") accept(message.data);
-      };
-      source.onmessage = listener;
-      source.addEventListener("update", listener as EventListener);
-      source.addEventListener("update_status", listener as EventListener);
-      source.addEventListener("job", listener as EventListener);
-      source.onopen = () => { delay = 2000; };
-      source.onerror = () => {
-        if (source?.readyState === EventSource.CLOSED) {
-          window.clearTimeout(timer);
-          timer = window.setTimeout(connect, delay);
-          delay = Math.min(delay * 2, 30_000);
-        }
-      };
-    };
-    connect();
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      source?.close();
-    };
-  }, [api, applying]);
+  const accept = (raw: string) => {
+    let value: unknown;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const next = jobFromPayload(value);
+    if (next?.state) setJob(next);
+  };
+  useEventSource(applying ? api.updateEventsUrl() : null, {
+    events: UPDATE_EVENT_TYPES,
+    onMessage: (message) => {
+      if (typeof message.data === "string") accept(message.data);
+    },
+  });
 
   useEffect(() => {
     if (!applying) return;
@@ -257,7 +233,7 @@ function UpdateCenter({ api, about, result, error, checking, channel, notify, on
       setApplying(false);
       notify({ title: "在线更新失败", description: job.error ?? job.message, status: "error" });
     }
-  }, [job, notify, backups.refresh]);
+  }, [job, notify, backups.refresh, applying]);
 
   useEffect(() => {
     if (job?.state !== "waiting_restart") return;
@@ -467,14 +443,19 @@ function BackupPanel({ api, notify, backups }: {
   api: ConsoleApi; notify: Notify; backups: Resource<BackupInfo[]>;
 }) {
   const [note, setNote] = useState("");
+  const [includeSecrets, setIncludeSecrets] = useState(true);
   const [busy, setBusy] = useState("");
   const [removing, setRemoving] = useState<BackupInfo>();
+  const [restoring, setRestoring] = useState<BackupInfo>();
+  const [restoreResult, setRestoreResult] = useState<{
+    filename: string; preBackupId: string | null; restoredFiles: number;
+  }>();
   const list = backups.data ?? [];
 
   async function create() {
     setBusy("create");
     try {
-      const created = await api.createBackup(note.trim());
+      const created = await api.createBackup(note.trim(), includeSecrets);
       setNote("");
       await backups.refresh();
       notify({ title: "备份已创建", description: created.filename, status: "success" });
@@ -491,6 +472,29 @@ function BackupPanel({ api, notify, backups }: {
       await api.downloadBackup(backup.backup_id, backup.filename);
     } catch (error) {
       notify({ title: errorText(error, "下载备份失败。"), status: "error" });
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function restore(backup: BackupInfo) {
+    setBusy(backup.backup_id);
+    try {
+      const result = await api.restoreBackup(backup.backup_id);
+      setRestoring(undefined);
+      setRestoreResult({
+        filename: backup.filename,
+        preBackupId: result.pre_backup_id,
+        restoredFiles: result.restored_files,
+      });
+      await backups.refresh();
+      notify({
+        title: "备份已恢复",
+        description: result.pre_backup_id ? `恢复前快照 ${result.pre_backup_id}` : backup.filename,
+        status: "success",
+      });
+    } catch (error) {
+      notify({ title: errorText(error, "恢复备份失败。"), status: "error" });
     } finally {
       setBusy("");
     }
@@ -521,7 +525,16 @@ function BackupPanel({ api, notify, backups }: {
     <div className="about-backup-create">
       <input value={note} placeholder="备份备注（可选）" aria-label="备份备注"
         onChange={(event) => setNote(event.target.value)} />
+      <label className="about-backup-secret">
+        <input type="checkbox" checked={includeSecrets} disabled={busy === "create"}
+          onChange={(event) => setIncludeSecrets(event.target.checked)} />
+        包含凭证
+      </label>
     </div>
+    {restoreResult && <p className="about-backup-status" role="status">
+      已从 {restoreResult.filename} 恢复 {restoreResult.restoredFiles} 个文件
+      {restoreResult.preBackupId ? `，恢复前快照 ${restoreResult.preBackupId}` : ""}。请重启 MuseConnect 使其生效。
+    </p>}
     {!!backups.error && <div className="about-upgrade-section">
       <Trouble retry={() => void backups.refresh()}>{errorText(backups.error, "读取备份列表失败。")}</Trouble>
     </div>}
@@ -531,10 +544,17 @@ function BackupPanel({ api, notify, backups }: {
       {list.map((backup) => <div className="about-backup-row" key={backup.backup_id}>
         <div className="about-backup-identity">
           <strong>{backup.filename}</strong>
-          <span>{versionLabel(backup.version)} / {fileSize(backup.size_bytes)} / {stampLabel(backup.created_at)}</span>
+          <span>
+            {versionLabel(backup.version)} / {fileSize(backup.size_bytes)} / {stampLabel(backup.created_at)}
+            {backup.include_secrets === false && <Badge tone="neutral">脱敏</Badge>}
+          </span>
           {backup.note && <span>{backup.note}</span>}
         </div>
         <div className="about-backup-actions">
+          <Button size="icon" variant="ghost" className="gc-icon-button" aria-label={`恢复 ${backup.filename}`}
+            title="恢复备份" disabled={busy === backup.backup_id} onClick={() => setRestoring(backup)}>
+            <ArchiveRestore size={14} />
+          </Button>
           <Button size="icon" variant="ghost" className="gc-icon-button" aria-label={`下载 ${backup.filename}`}
             title="下载备份" disabled={busy === backup.backup_id} onClick={() => void download(backup)}>
             {busy === backup.backup_id ? <LoaderCircle className="gc-spin" size={14} /> : <Download size={14} />}
@@ -556,6 +576,23 @@ function BackupPanel({ api, notify, backups }: {
             <AlertDialog.Cancel asChild><Button variant="outline">取消</Button></AlertDialog.Cancel>
             <AlertDialog.Action asChild>
               <Button disabled={!!busy} onClick={() => { if (removing) void remove(removing); }}>删除</Button>
+            </AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+    <AlertDialog.Root open={!!restoring} onOpenChange={(open) => { if (!open) setRestoring(undefined); }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="proxy-dialog-overlay" />
+        <AlertDialog.Content className="panel proxy-dialog">
+          <AlertDialog.Title>恢复备份？</AlertDialog.Title>
+          <AlertDialog.Description>
+            {restoring?.filename} 将覆盖当前数据库与账号文件，恢复前会自动创建快照。
+          </AlertDialog.Description>
+          <div className="proxy-dialog-actions">
+            <AlertDialog.Cancel asChild><Button variant="outline">取消</Button></AlertDialog.Cancel>
+            <AlertDialog.Action asChild>
+              <Button disabled={!!busy} onClick={() => { if (restoring) void restore(restoring); }}>恢复</Button>
             </AlertDialog.Action>
           </div>
         </AlertDialog.Content>

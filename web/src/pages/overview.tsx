@@ -16,8 +16,11 @@ import { ttsProviderLabels } from "@/lib/settings-fields";
 type ChannelStatuses = ReadonlyMap<ChannelStatus["channel"], ChannelStatus>;
 
 function SignalMap({ connected, channels }: { connected: boolean; channels: ChannelStatuses }) {
+  const count = imChannels.length;
   const ports = imChannels.map((channel, index) => ({
-    channel, y: 28 + 20 * index, active: connected && channelState(channels.get(channel)).id === "connected",
+    channel,
+    y: count <= 1 ? 78 : 16 + (124 * index) / (count - 1),
+    active: connected && channelState(channels.get(channel)).id === "connected",
   }));
   return (
     <svg aria-hidden="true" viewBox="0 0 216 156" className="gateway-map" fill="none">

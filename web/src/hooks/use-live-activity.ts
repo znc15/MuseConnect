@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useEventSource, type StreamState } from "@/hooks/use-event-source";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import type { ActivityEvent, SessionId } from "@/lib/contracts";
 
+export type { StreamState };
 const LIVE_FEED_LIMIT = 30;
+const LIVE_EVENT_TYPES = ["activity"] as const;
 
-export type StreamState = "connecting" | "live" | "reconnecting";
 export const sessionKey = (id: SessionId) => id === null ? "main" : `side:${id}`;
 
 export function activityKey(event: ActivityEvent) {
@@ -25,109 +27,86 @@ export function useLiveActivity(
   api: ConsoleApi,
   onActivity: (event: ActivityEvent) => void,
   onReconnect: () => void,
-  _expanded: boolean,
 ) {
   const [events, setEvents] = useState<ActivityEvent[]>([]);
-  const [state, setState] = useState<StreamState>("connecting");
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [reconnects, setReconnects] = useState(0);
   const [sessionRevision, setSessionRevision] = useState(0);
   const [chatCursors, setChatCursors] = useState<Record<string, string>>({});
+  const controllerRef = useRef<AbortController | undefined>(undefined);
+  const bufferedRef = useRef<ActivityEvent[] | null>(null);
+  const historyRequestedRef = useRef(false);
+  const callbacksRef = useRef({ onActivity, onReconnect });
+  callbacksRef.current = { onActivity, onReconnect };
+
+  const loadHistory = useCallback(() => {
+    historyRequestedRef.current = true;
+    controllerRef.current?.abort();
+    const current = new AbortController();
+    controllerRef.current = current;
+    const receivedDuringRead: ActivityEvent[] = [];
+    bufferedRef.current = receivedDuringRead;
+    setHistoryLoading(true);
+    setHistoryError("");
+    void api.activities(current.signal, LIVE_FEED_LIMIT).then(
+      (history) => {
+        if (!current.signal.aborted) setEvents(mergeEvents(history, receivedDuringRead));
+      },
+      (error: unknown) => {
+        if (!current.signal.aborted) setHistoryError(errorText(error, "读取历史日志失败。"));
+      },
+    ).finally(() => {
+      if (!current.signal.aborted) {
+        bufferedRef.current = null;
+        setHistoryLoading(false);
+      }
+    });
+  }, [api]);
+
   const reloadHistory = useRef<() => void>(() => {});
+  reloadHistory.current = loadHistory;
 
-  useEffect(() => {
-    let source: EventSource;
-    let timer: number | undefined;
-    let controller: AbortController | undefined;
-    let hasOpened = false;
-    let historyRequested = false;
-    let buffered: ActivityEvent[] | null = null;
-    let delay = 2000;
-    let disposed = false;
+  const state = useEventSource(api.eventsUrl(), {
+    events: LIVE_EVENT_TYPES,
+    onOpen: (reconnected) => {
+      loadHistory();
+      if (reconnected) {
+        setReconnects((count) => count + 1);
+        setSessionRevision((revision) => revision + 1);
+        callbacksRef.current.onReconnect();
+      }
+    },
+    onError: () => {
+      if (!historyRequestedRef.current) loadHistory();
+    },
+    onMessage: (message, type) => {
+      if (type !== "activity" || typeof message.data !== "string") return;
+      let event: ActivityEvent;
+      try {
+        event = JSON.parse(message.data) as ActivityEvent;
+      } catch {
+        return;
+      }
+      if (!event || typeof event.created_at !== "string" || typeof event.title !== "string") return;
+      const buffered = bufferedRef.current;
+      if (buffered) {
+        buffered.push(event);
+        if (buffered.length > LIVE_FEED_LIMIT) buffered.shift();
+      }
+      setEvents((previous) => mergeEvents([event], previous));
+      if (event.kind === "session") setSessionRevision((revision) => revision + 1);
+      if (event.kind === "push" || event.kind === "message") {
+        setChatCursors((previous) => ({ ...previous, [sessionKey(event.session_id)]: activityKey(event) }));
+      }
+      callbacksRef.current.onActivity(event);
+    },
+  });
 
-    const loadHistory = () => {
-      historyRequested = true;
-      controller?.abort();
-      const current = new AbortController();
-      controller = current;
-      const receivedDuringRead: ActivityEvent[] = [];
-      buffered = receivedDuringRead;
-      setHistoryLoading(true);
-      setHistoryError("");
-      void api.activities(current.signal, LIVE_FEED_LIMIT).then(
-        (history) => {
-          // The server's snapshot replaces the old window. Only events that
-          // raced this read need merging, including after a Mock restart.
-          if (!current.signal.aborted) setEvents(mergeEvents(history, receivedDuringRead));
-        },
-        (error: unknown) => {
-          if (!current.signal.aborted) setHistoryError(errorText(error, "读取历史日志失败。"));
-        },
-      ).finally(() => {
-        if (!current.signal.aborted) {
-          buffered = null;
-          setHistoryLoading(false);
-        }
-      });
-    };
-    reloadHistory.current = loadHistory;
-
-    const connect = () => {
-      if (disposed) return;
-      source = new EventSource(api.eventsUrl());
-      source.onopen = () => {
-        setState("live");
-        delay = 2000;
-        loadHistory();
-        if (hasOpened) {
-          setReconnects((count) => count + 1);
-          setSessionRevision((revision) => revision + 1);
-          onReconnect();
-        }
-        hasOpened = true;
-      };
-      source.addEventListener("activity", (message: MessageEvent<string>) => {
-        let event: ActivityEvent;
-        try {
-          event = JSON.parse(message.data) as ActivityEvent;
-        } catch {
-          return;
-        }
-        if (!event || typeof event.created_at !== "string" || typeof event.title !== "string") return;
-        if (buffered) {
-          buffered.push(event);
-          if (buffered.length > LIVE_FEED_LIMIT) buffered.shift();
-        }
-        setEvents((previous) => mergeEvents([event], previous));
-        if (event.kind === "session") setSessionRevision((revision) => revision + 1);
-        if (event.kind === "push" || event.kind === "message") {
-          setChatCursors((previous) => ({ ...previous, [sessionKey(event.session_id)]: activityKey(event) }));
-        }
-        onActivity(event);
-      });
-      source.onerror = () => {
-        setState("reconnecting");
-        if (!historyRequested) loadHistory();
-        // The browser retries recoverable network errors. HTTP errors can
-        // close EventSource permanently, so only CLOSED needs a new instance.
-        if (source.readyState === EventSource.CLOSED) {
-          clearTimeout(timer);
-          timer = window.setTimeout(connect, delay);
-          delay = Math.min(delay * 2, 30_000);
-        }
-      };
-    };
-
-    connect();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      controller?.abort();
-      source.close();
-      reloadHistory.current = () => {};
-    };
-  }, [api, onActivity, onReconnect]);
+  useEffect(() => () => {
+    controllerRef.current?.abort();
+    reloadHistory.current = () => {};
+  }, []);
 
   return { events, state, historyLoading, historyError, reconnects, sessionRevision, chatCursors, reloadHistory };
 }

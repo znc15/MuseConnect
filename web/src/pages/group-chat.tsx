@@ -1,5 +1,5 @@
 import {
-  useCallback, useEffect, useMemo, useRef, useState,
+  memo, useCallback, useEffect, useMemo, useRef, useState,
   type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent,
 } from "react";
 import {
@@ -9,11 +9,12 @@ import {
 } from "lucide-react";
 import { AlertDialog, Dialog } from "radix-ui";
 import Markdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { accountName, type Accounts } from "@/components/console/accounts";
 import { copyText } from "@/components/console/copy";
+import { markdownRemarkPlugins, useMarkdownComponents } from "@/components/console/chat-markdown";
 import { Busy, EmptyState, Trouble, type Notify } from "@/components/console/primitives";
 import { Button } from "@/components/motion/button/base";
+import { useEventSource } from "@/hooks/use-event-source";
 import { useResource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import { channelLabel, imChannels, imPlatforms } from "@/lib/channels";
@@ -31,10 +32,7 @@ const PAGE_SIZE = 40;
 const accentOptions: ReadonlyArray<readonly [MemberAccentColor, string]> = [
   ["teal", "青绿"], ["indigo", "靛蓝"], ["iris", "鸢尾"], ["amber", "琥珀"], ["crimson", "绯红"], ["jade", "翡翠"],
 ];
-const orchestrationLabels: Record<OrchestrationMode, string> = {
-  mention_or_all: "提及或全员", round_robin: "多轮接力", moderator: "主持人",
-};
-const strategyLabels: Record<ReplyStrategy, string> = { sequential: "顺序接力", parallel: "并行回复" };
+const GROUP_EVENT_TYPES = ["group_event"] as const;
 const syncLabels: Record<OutputSyncMode, string> = {
   all_bot_replies: "逐条同步", final_summary_only: "仅发总结", manual_push: "手动推送",
 };
@@ -124,11 +122,11 @@ function DeliveryPills({ deliveries }: { deliveries?: GroupDeliveryRecord[] | nu
   </div>;
 }
 
-function GroupMessageRow({ message, api, group, pushing, onCopy, onQuote, onPush }: {
+const GroupMessageRow = memo(function GroupMessageRow({ message, api, group, pushing, onCopy, onQuote, onPush }: {
   message: GroupMessage; api: ConsoleApi; group: GroupChat; pushing: boolean;
   onCopy: (text: string) => void; onQuote: (text: string) => void; onPush: (message: GroupMessage) => void;
 }) {
-  const mediaUrl = api.mediaUrl;
+  const components = useMarkdownComponents(api.mediaUrl);
   const own = message.sender_type === "user";
   const bot = message.sender_type === "bot";
   const im = message.sender_type === "im_user";
@@ -165,17 +163,9 @@ function GroupMessageRow({ message, api, group, pushing, onCopy, onQuote, onPush
       </div>
       <div className="gc-bubble">
         {message.text && <div className="markdown gc-markdown">
-          <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
-            a({ href, children }) {
-              return <a href={mediaUrl(href) ?? href} target="_blank" rel="noreferrer">{children}</a>;
-            },
-            img({ src, alt }) {
-              const url = mediaUrl(typeof src === "string" ? src : undefined);
-              return url ? <img src={url} alt={alt || "图片"} referrerPolicy="no-referrer" /> : alt || null;
-            },
-            pre({ children }) { return <pre tabIndex={0}>{children}</pre>; },
-            table({ children }) { return <div className="markdown-table" tabIndex={0}><table>{children}</table></div>; },
-          }}>{normalizeChatMarkdown(message.text)}</Markdown>
+          <Markdown remarkPlugins={markdownRemarkPlugins} skipHtml components={components}>
+            {normalizeChatMarkdown(message.text)}
+          </Markdown>
         </div>}
         {!!message.attachments.length && <div className="gc-attachments">
           {message.attachments.map((attachment, index) => <GroupAttachment
@@ -185,7 +175,7 @@ function GroupMessageRow({ message, api, group, pushing, onCopy, onQuote, onPush
       </div>
     </div>
   </article>;
-}
+});
 
 function MembersTab({ api, group, accounts, notify, reload }: {
   api: ConsoleApi; group: GroupChat; accounts: Accounts; notify: Notify; reload: () => Promise<GroupChat | undefined>;
@@ -732,10 +722,10 @@ function OutputsTab({ api, group, notify, reload }: {
   </div>;
 }
 
-function Composer({ group, text, files, disabled, sending, mentionOpen, mentionMembers, mentionIndex,
+function Composer({ running, text, files, disabled, sending, mentionOpen, mentionMembers, mentionIndex,
   onText, onFiles, onSend, onStop, onMentionIndex, onMentionClose,
 }: {
-  group: GroupChat; text: string; files: File[]; disabled: boolean; sending: boolean;
+  running: boolean; text: string; files: File[]; disabled: boolean; sending: boolean;
   mentionOpen: boolean; mentionMembers: GroupMember[]; mentionIndex: number;
   onText: (value: string, caret: number) => void; onFiles: (files: File[]) => void;
   onSend: () => void; onStop: () => void; onMentionIndex: (index: number) => void; onMentionClose: () => void;
@@ -782,6 +772,7 @@ function Composer({ group, text, files, disabled, sending, mentionOpen, mentionM
       }
     }
     if (event.key === "Enter" && !event.shiftKey) {
+      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       event.preventDefault();
       onSend();
     }
@@ -835,7 +826,7 @@ function Composer({ group, text, files, disabled, sending, mentionOpen, mentionM
         placeholder={`发送消息，输入 @ 提及成员`} aria-label="群聊消息"
         onChange={(event) => onText(event.target.value, event.target.selectionStart ?? event.target.value.length)}
         onKeyDown={handleKey} onPaste={handlePaste} />
-      {group.running
+      {running
         ? <Button size="icon" variant="outline" className="gc-send gc-stop" aria-label="停止本轮回复"
           title="停止本轮回复" onClick={onStop}><Square size={15} /></Button>
         : <Button size="icon" className="gc-send" aria-label="发送消息" title="发送消息"
@@ -843,7 +834,7 @@ function Composer({ group, text, files, disabled, sending, mentionOpen, mentionM
           {sending ? <LoaderCircle className="gc-spin" size={16} /> : <ArrowUp size={17} />}
         </Button>}
     </div>
-    <p className="gc-composer-note">Enter 发送，Shift + Enter 换行。{group.running ? "机器人正在回复。" : ""}</p>
+    <p className="gc-composer-note">Enter 发送，Shift + Enter 换行。{running ? "机器人正在回复。" : ""}</p>
   </div>;
 }
 
@@ -865,7 +856,6 @@ export function GroupChatPage({ api, accounts, notify }: {
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [thinking, setThinking] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
-  const [streamState, setStreamState] = useState<"connecting" | "live" | "reconnecting">("connecting");
   const [streamError, setStreamError] = useState("");
   const [reconnectRevision, setReconnectRevision] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(() => window.matchMedia("(min-width: 1241px)").matches);
@@ -892,6 +882,13 @@ export function GroupChatPage({ api, accounts, notify }: {
   const loadedFor = useRef<string | undefined>(undefined);
   const activeGroup = useRef<string | undefined>(undefined);
   activeGroup.current = selectedId;
+  const pushRef = useRef<(message: GroupMessage) => void>(() => {});
+  const pushMessage = useCallback((item: GroupMessage) => void pushRef.current(item), []);
+  const copyMessage = useCallback((value: string) => void copyText(value, "已复制消息", notify), [notify]);
+  const quoteMessage = useCallback((value: string) => {
+    setText((current) => `> ${value.replace(/\n/g, "\n> ")}\n\n${current}`);
+    requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".gc-composer-input")?.focus());
+  }, []);
 
   useEffect(() => {
     const loaded = groups.data;
@@ -970,17 +967,13 @@ export function GroupChatPage({ api, accounts, notify }: {
     return () => { cancelled = true; };
   }, [api, selectedId, reconnectRevision]);
 
-  useEffect(() => {
-    if (!selectedId) return;
-    let source: EventSource | undefined;
-    let timer: number | undefined;
-    let disposed = false;
-    let opened = false;
-    let delay = 2000;
-    const accept = (raw: string) => {
+  const streamState = useEventSource(selectedId ? api.groupEventsUrl(selectedId) : null, {
+    events: GROUP_EVENT_TYPES,
+    onMessage: (message) => {
+      if (typeof message.data !== "string" || !selectedId) return;
       let event: GroupStreamEvent;
       try {
-        event = JSON.parse(raw) as GroupStreamEvent;
+        event = JSON.parse(message.data) as GroupStreamEvent;
       } catch {
         return;
       }
@@ -1003,6 +996,7 @@ export function GroupChatPage({ api, accounts, notify }: {
         if (event.thinking_member_ids) setThinking(event.thinking_member_ids);
       } else if (event.type === "round_finished") {
         setRunning(false);
+        setGroup((current) => current ? { ...current, running: false } : current);
         setThinking([]);
         setStreamError("");
         setGroupRevision((revision) => revision + 1);
@@ -1021,45 +1015,22 @@ export function GroupChatPage({ api, accounts, notify }: {
         });
       } else if (event.type === "group_updated") {
         if (event.thinking_member_ids) setThinking(event.thinking_member_ids);
-        if (event.running !== undefined) setRunning(event.running);
+        const nextRunning = event.running;
+        if (nextRunning !== undefined) {
+          setRunning(nextRunning);
+          setGroup((current) => current ? { ...current, running: nextRunning } : current);
+        }
         setGroupRevision((revision) => revision + 1);
         void refreshGroups();
       }
-    };
-    const connect = () => {
-      if (disposed) return;
-      source = new EventSource(api.groupEventsUrl(selectedId));
-      const listener = (message: MessageEvent) => {
-        if (typeof message.data === "string") accept(message.data);
-      };
-      source.onmessage = listener;
-      source.addEventListener("group_event", listener as EventListener);
-      source.onopen = () => {
-        setStreamState("live");
-        delay = 2000;
-        if (opened) {
-          setReconnectRevision((revision) => revision + 1);
-          setGroupRevision((revision) => revision + 1);
-        }
-        opened = true;
-      };
-      source.onerror = () => {
-        setStreamState("reconnecting");
-        if (source?.readyState === EventSource.CLOSED) {
-          window.clearTimeout(timer);
-          timer = window.setTimeout(connect, delay);
-          delay = Math.min(delay * 2, 30_000);
-        }
-      };
-    };
-    setStreamState("connecting");
-    connect();
-    return () => {
-      disposed = true;
-      window.clearTimeout(timer);
-      source?.close();
-    };
-  }, [api, selectedId, refreshGroups]);
+    },
+    onOpen: (reconnected) => {
+      if (reconnected) {
+        setReconnectRevision((revision) => revision + 1);
+        setGroupRevision((revision) => revision + 1);
+      }
+    },
+  });
 
   useEffect(() => {
     const node = viewport.current;
@@ -1162,6 +1133,7 @@ export function GroupChatPage({ api, accounts, notify }: {
       await api.stopGroupRound(groupId);
       if (activeGroup.current !== groupId) return;
       setRunning(false);
+      setGroup((current) => current ? { ...current, running: false } : current);
       setThinking([]);
       notify({ title: "已请求停止本轮回复", status: "neutral" });
     } catch (error) {
@@ -1196,6 +1168,7 @@ export function GroupChatPage({ api, accounts, notify }: {
       setPushing(undefined);
     }
   }
+  pushRef.current = (item) => void push(item);
 
   async function loadEarlier() {
     const first = messages[0];
@@ -1388,7 +1361,7 @@ export function GroupChatPage({ api, accounts, notify }: {
               <option value="moderator">主持人</option>
             </select>
           </label>}
-          {group?.running && <Button size="sm" variant="outline" className="action-button gc-stop-button"
+          {running && <Button size="sm" variant="outline" className="action-button gc-stop-button"
             onClick={() => void stop()}><Square size={13} />停止</Button>}
           <Button size="icon" variant="ghost" className="gc-icon-button" aria-label="群聊设置" title="群聊设置"
             onClick={() => setSettingsOpen(!settingsOpen)}><Settings2 size={17} /></Button>
@@ -1430,12 +1403,7 @@ export function GroupChatPage({ api, accounts, notify }: {
             return <div className="gc-message-entry" key={message.id}>
               {divider && <div className="gc-date">{dayLabel(message.created_at)}</div>}
               {group && <GroupMessageRow message={message} api={api} group={group} pushing={pushing === message.id}
-                onCopy={(value) => void copyText(value, "已复制消息", notify)}
-                onQuote={(value) => {
-                  setText(`> ${value.replace(/\n/g, "\n> ")}\n\n${text}`);
-                  requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>(".gc-composer-input")?.focus());
-                }}
-                onPush={(item) => void push(item)} />}
+                onCopy={copyMessage} onQuote={quoteMessage} onPush={pushMessage} />}
             </div>;
           })}
           {!!thinkingMembers.length && <div className="gc-thinking-row" aria-live="polite">
@@ -1444,7 +1412,7 @@ export function GroupChatPage({ api, accounts, notify }: {
           </div>}
         </div>
       </div>
-      {group ? <Composer group={group} text={text} files={files} disabled={sending}
+      {group ? <Composer running={running} text={text} files={files} disabled={sending}
         sending={sending} mentionOpen={!!mention} mentionMembers={mentionMembers}
         mentionIndex={mention?.index ?? 0}
         onText={(value, caret) => updateText(value, caret)}
