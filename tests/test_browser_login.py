@@ -349,6 +349,33 @@ def test_cancel_during_verification_never_binds(browser):
     assert not cfg.cookies_file.exists()
 
 
+def test_forwarded_proto_and_localhost_host_do_not_trust_public_client(browser):
+    _, client, _, _ = browser
+    spoofed = {
+        "Host": "localhost",
+        "Origin": "https://localhost",
+        "X-Forwarded-Proto": "https",
+    }
+    remote = TestClient(
+        client.app,
+        base_url="http://localhost",
+        headers=ADMIN,
+        client=("203.0.113.9", 50001),
+    )
+    try:
+        assert remote.get(ROOT, headers=spoofed).json()["mode"] == "off"
+        assert (
+            remote.post(
+                ROOT + "/start",
+                headers=spoofed,
+                json={"target": None, "automatic": True},
+            ).status_code
+            in (403, 503)
+        )
+    finally:
+        remote.close()
+
+
 def test_real_mode_rejects_remote_console_and_keeps_manual_login(browser):
     _, client, _, _ = browser
     remote = {"Host": "remote.example", "Origin": "http://remote.example"}

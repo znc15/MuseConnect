@@ -195,6 +195,8 @@ class FakeChannel(ChannelAdapter):
     def __init__(self, channel_type: ChannelType) -> None:
         super().__init__()
         self.channel_type = channel_type
+        self.supports_reactions = channel_type == ChannelType.TELEGRAM
+        self.supports_typing_heartbeat = channel_type == ChannelType.TELEGRAM
         self.connected = True
         self.edit_success = True
         self.sent: list[OutboundMessage] = []

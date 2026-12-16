@@ -251,28 +251,44 @@ class GroupChatManager:
             group.active_round_id = self._rounds.get(group.group_id)
             group.running = group.active_round_id is not None
             group.thinking_member_ids = sorted(self._thinking.get(group.group_id, ()))
+        if group_id is not None:
+            related = "WHERE group_id=?"
+            related_params: tuple[Any, ...] = (group_id,)
+        elif include_archived:
+            related = ""
+            related_params = ()
+        else:
+            related = "WHERE group_id IN (SELECT group_id FROM group_chats WHERE archived=0)"
+            related_params = ()
         for row in await db.execute_fetchall(
-            f"SELECT * FROM group_members {where} ORDER BY sort_order, rowid", params
+            f"SELECT * FROM group_members {related} ORDER BY sort_order, rowid", related_params
         ):
             if group := groups.get(row["group_id"]):
                 group.members.append(GroupMember(**row))
         for row in await db.execute_fetchall(
-            f"SELECT * FROM group_output_bindings {where} ORDER BY rowid", params
+            f"SELECT * FROM group_output_bindings {related} ORDER BY rowid", related_params
         ):
             if group := groups.get(row["group_id"]):
                 group.outputs.append(GroupOutputBinding(**row))
         if groups:
-            latest_sql = (
-                """SELECT m.group_id, m.sender_name, m.text, m.created_at
+            latest_filter = ""
+            latest_params: tuple[Any, ...] = ()
+            if group_id is not None:
+                latest_filter = "WHERE group_id=?"
+                latest_params = (group_id,)
+            elif not include_archived:
+                latest_filter = (
+                    "WHERE group_id IN (SELECT group_id FROM group_chats WHERE archived=0)"
+                )
+            latest_sql = f"""SELECT m.group_id, m.sender_name, m.text, m.created_at
                    FROM group_messages m
                    JOIN (
                        SELECT group_id, MAX(id) AS max_id
                        FROM group_messages
+                       {latest_filter}
                        GROUP BY group_id
                    ) latest ON m.group_id = latest.group_id AND m.id = latest.max_id"""
-                + (" WHERE m.group_id=?" if group_id is not None else "")
-            )
-            for row in await db.execute_fetchall(latest_sql, params):
+            for row in await db.execute_fetchall(latest_sql, latest_params):
                 if group := groups.get(row["group_id"]):
                     body = (row["text"] or "").strip()
                     snippet = f"{row['sender_name']}: {body}" if body else f"{row['sender_name']}: [附件]"
@@ -567,20 +583,48 @@ class GroupChatManager:
         await self._sync(group, trigger)
         last = None
         moderator = group.orchestration_mode == "moderator"
+        sent_attachments: set[str] = set()
+
+        def attachments_for(member: GroupMember, summary: bool) -> list[Attachment] | None:
+            if summary or not trigger.attachments or member.member_id in sent_attachments:
+                return None
+            sent_attachments.add(member.member_id)
+            return trigger.attachments
+
         for index, members in enumerate(plan):
             summary = moderator and index == 1
             if group.reply_strategy == "parallel" and group.orchestration_mode != "round_robin":
+                requests = [
+                    (
+                        member,
+                        attachments_for(member, summary),
+                    )
+                    for member in members
+                ]
                 results = await asyncio.gather(
                     *(
-                        self._turn(group, member, trigger, summary, None if summary else trigger.id)
-                        for member in members
+                        self._turn(
+                            group,
+                            member,
+                            trigger,
+                            summary,
+                            None if summary else trigger.id,
+                            attachments=attachments,
+                        )
+                        for member, attachments in requests
                     )
                 )
                 last = max((m for m in results if m), key=lambda m: m.id, default=last)
             else:
                 for member in members:
                     await asyncio.sleep(0)
-                    result = await self._turn(group, member, trigger, summary)
+                    result = await self._turn(
+                        group,
+                        member,
+                        trigger,
+                        summary,
+                        attachments=attachments_for(member, summary),
+                    )
                     last = result or last
         if last and not moderator:
             await self._deliver(
@@ -618,6 +662,8 @@ class GroupChatManager:
         trigger: GroupMessage,
         summary: bool,
         cutoff: int | None = None,
+        *,
+        attachments: list[Attachment] | None = None,
     ) -> GroupMessage | None:
         gid, mid = group.group_id, member.member_id
         event = dict(round_id=trigger.round_id, member_id=mid)
@@ -639,7 +685,7 @@ class GroupChatManager:
                 reply = await ctx.router.send_from_web(
                     prompt,
                     session_id=member.muse_session_id,
-                    attachments=trigger.attachments or None,
+                    attachments=attachments or None,
                 )
             if not reply.text.strip() and not reply.attachments:
                 raise ValueError("Muse 回复超时。" if reply.timed_out else "Muse 未返回内容。")
@@ -658,7 +704,12 @@ class GroupChatManager:
             )
             async with self.store.transaction() as db:
                 await self._save_message(db, message)
-            member.last_synced_msg_id = message.id
+                if cutoff is not None:
+                    await db.execute(
+                        "UPDATE group_members SET last_synced_msg_id=? WHERE member_id=?",
+                        (cutoff, mid),
+                    )
+            member.last_synced_msg_id = cutoff if cutoff is not None else message.id
             self._emit(gid, "message", round_id=trigger.round_id, message=message.public())
         except Exception as exc:
             # Upstream errors can include private request URLs or credentials.
@@ -720,13 +771,19 @@ class GroupChatManager:
     async def _deliver(
         self, message: GroupMessage, outputs: list[GroupOutputBinding]
     ) -> list[Delivery]:
+        eligible = [
+            output
+            for output in outputs
+            if output.enabled and output.binding_id != message.source_binding_id
+        ]
+        if not eligible:
+            return []
+        text = f"[{message.sender_name}]\n{message.text}"
+        results = await asyncio.gather(
+            *(self._send(output, text, message.attachments) for output in eligible)
+        )
         deliveries = []
-        for output in outputs:
-            if not output.enabled or output.binding_id == message.source_binding_id:
-                continue
-            result = await self._send(
-                output, f"[{message.sender_name}]\n{message.text}", message.attachments
-            )
+        for result in results:
             async with self.store.transaction() as db:
                 await db.execute(
                     """UPDATE group_messages SET deliveries_json=json_insert(deliveries_json,'$[#]',json(?))
@@ -801,7 +858,9 @@ class GroupChatManager:
         if not (text or message.attachments):
             return False
         if message.message_id and not await self.store.mark_event_handled(
-            f"group_in:{message.channel.value}:{message.message_id}", "group_chat"
+            f"group_in:{message.channel.value}:{message.chat_id}:"
+            f"{message.thread_id or ''}:{message.message_id}",
+            "group_chat",
         ):
             return True
         try:

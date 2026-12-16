@@ -396,6 +396,7 @@ class BackupInfo(BaseModel):
     size_bytes: int
     created_at: datetime
     note: str = ""
+    include_secrets: bool = True
 
 
 class UpdateJobStatus(BaseModel):

@@ -14,6 +14,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
@@ -254,6 +255,53 @@ class ChannelLifecycleManager:
                     _LOG.warning("Could not reload %s adapter (%s)", channel_type, type(exc).__name__)
 
 
+def _iso_utc(timestamp: float) -> str:
+    return (
+        datetime.fromtimestamp(timestamp, UTC)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+class _UtcTextFormatter(logging.Formatter):
+    def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
+        return _iso_utc(record.created)
+
+
+class _JsonLogFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        payload: dict[str, str] = {
+            "timestamp": _iso_utc(record.created),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": record.getMessage(),
+        }
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _configure_logging(settings: Settings) -> None:
+    level = settings.muse_connect_log_level.upper()
+    formatter = (
+        _JsonLogFormatter()
+        if settings.muse_log_format == "json"
+        else _UtcTextFormatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(formatter)
+        logging.basicConfig(level=level, handlers=[handler])
+    else:
+        root.setLevel(level)
+    # Request URLs can contain a Telegram Bot token or a browser media/SSE token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    uvicorn_error = logging.getLogger("uvicorn.error")
+    if not any(isinstance(item, _WebSocketLogFilter) for item in uvicorn_error.filters):
+        uvicorn_error.addFilter(_WebSocketLogFilter())
+
+
 class _WebSocketLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         # WebSockets debug frames include single-use login grants and screen data.
@@ -467,7 +515,10 @@ def _doctor(settings: Settings) -> int:
         active = {"muse", "tts"}
         if settings.telegram_enabled:
             active.add("telegram")
-        if settings.stt_api_base_url.strip() and settings.stt_api_key.strip():
+        stt_base = settings.stt_api_base_url.strip()
+        if stt_base and (
+            settings.stt_api_key.strip() or urlsplit(stt_base).hostname != "api.openai.com"
+        ):
             active.add("stt")
         if settings.onebot_enabled:
             active.add("onebot_media")
@@ -493,6 +544,24 @@ def _doctor(settings: Settings) -> int:
         )
     else:
         check(True, "QQ", "已关闭")
+
+    def channel_enabled(enabled: bool, name: str, ok: bool, missing: str) -> None:
+        if enabled:
+            check(ok, name, "已配置" if ok else missing)
+        else:
+            check(True, name, "已关闭")
+
+    channel_enabled(
+        settings.qq_bot_enabled,
+        "官方 QQ Bot",
+        bool(
+            settings.qq_bot_app_id.strip()
+            and settings.qq_bot_client_secret.strip()
+            and settings.qq_bot_mode in {"websocket", "webhook"}
+        ),
+        "请配置 QQ_BOT_APP_ID、QQ_BOT_CLIENT_SECRET 并将 QQ_BOT_MODE 设为 websocket 或 webhook。",
+    )
+
     if settings.telegram_enabled:
         check(
             bool(settings.telegram_bot_token.strip()),
@@ -511,6 +580,77 @@ def _doctor(settings: Settings) -> int:
         )
     else:
         check(True, "Telegram", "已关闭")
+
+    channel_enabled(
+        settings.feishu_enabled,
+        "飞书",
+        bool(settings.feishu_app_id.strip() and settings.feishu_app_secret.strip())
+        and settings.feishu_mode in {"long_connection", "webhook"},
+        "请配置 FEISHU_APP_ID、FEISHU_APP_SECRET 和 FEISHU_MODE。",
+    )
+    channel_enabled(
+        settings.dingtalk_enabled,
+        "钉钉",
+        bool(settings.dingtalk_client_id.strip() and settings.dingtalk_client_secret.strip()),
+        "请配置 DINGTALK_CLIENT_ID 和 DINGTALK_CLIENT_SECRET。",
+    )
+    channel_enabled(
+        settings.discord_enabled,
+        "Discord",
+        bool(settings.discord_bot_token.strip()),
+        "请设置 DISCORD_BOT_TOKEN。",
+    )
+    channel_enabled(
+        settings.wecom_enabled,
+        "企业微信",
+        all(
+            value.strip()
+            for value in (
+                settings.wecom_corp_id,
+                settings.wecom_agent_id,
+                settings.wecom_secret,
+                settings.wecom_token,
+                settings.wecom_encoding_aes_key,
+            )
+        ),
+        "请配置 WECOM_CORP_ID、WECOM_AGENT_ID、WECOM_SECRET、WECOM_TOKEN 和 WECOM_ENCODING_AES_KEY。",
+    )
+    channel_enabled(
+        settings.slack_enabled,
+        "Slack",
+        bool(settings.slack_bot_token.strip() and settings.slack_app_token.strip()),
+        "请配置 SLACK_BOT_TOKEN 和 SLACK_APP_TOKEN。",
+    )
+    channel_enabled(
+        settings.matrix_enabled,
+        "Matrix",
+        _url_configured(settings.matrix_homeserver, {"http", "https"})
+        and bool(settings.matrix_access_token.strip()),
+        "请检查 MATRIX_HOMESERVER 并配置 MATRIX_ACCESS_TOKEN。",
+    )
+    channel_enabled(
+        settings.whatsapp_enabled,
+        "WhatsApp",
+        all(
+            value.strip()
+            for value in (
+                settings.whatsapp_phone_number_id,
+                settings.whatsapp_access_token,
+                settings.whatsapp_verify_token,
+                settings.whatsapp_app_secret,
+            )
+        ),
+        "请配置 WHATSAPP_PHONE_NUMBER_ID、WHATSAPP_ACCESS_TOKEN、WHATSAPP_VERIFY_TOKEN 和 WHATSAPP_APP_SECRET。",
+    )
+    channel_enabled(
+        settings.line_enabled,
+        "LINE",
+        bool(
+            settings.line_channel_access_token.strip()
+            and settings.line_channel_secret.strip()
+        ),
+        "请配置 LINE_CHANNEL_ACCESS_TOKEN 和 LINE_CHANNEL_SECRET。",
+    )
     return int(errors > 0)
 
 
@@ -563,10 +703,7 @@ def cli() -> int:
             overrides["muse_connect_port"] = args.port
         settings = settings.model_copy(update=overrides)
         log_level = settings.muse_connect_log_level.upper()
-        logging.basicConfig(level=log_level)
-        # Request URLs can contain a Telegram Bot token or a browser media/SSE token.
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("uvicorn.error").addFilter(_WebSocketLogFilter())
+        _configure_logging(settings)
         app = build_runtime(settings)
         restart_requested = False
 
@@ -585,6 +722,7 @@ def cli() -> int:
             host=settings.muse_connect_host,
             port=settings.muse_connect_port,
             log_level=log_level.lower(),
+            log_config=None,
             access_log=False,
         )
         if restart_requested:

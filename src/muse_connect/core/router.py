@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
+from weakref import WeakValueDictionary
 
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
@@ -212,8 +213,9 @@ class MessageRouter:
         self._main_chat_lock = asyncio.Lock()
         self._main_requests = 0
         self._active_sessions: dict[str | None, int] = {}
-        self._conversation_locks: dict[str, asyncio.Lock] = {}
+        self._conversation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._session_lists: dict[str, list[MuseSession]] = {}
+        self._session_list_seen: dict[str, float] = {}
         self._approval_messages: dict[tuple[ChannelType, str, str], str] = {}
         self._approval_requests: dict[str, ApprovalRequest] = {}
         self._deciding_approvals: set[str] = set()
@@ -242,8 +244,42 @@ class MessageRouter:
         thread_id = message.thread_id if message.scope == ChatScope.GROUP else None
         return make_route_id(message.channel, message.scope, message.chat_id, thread_id)
 
+    def _conversation_lock(self, key: str) -> asyncio.Lock:
+        lock = self._conversation_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._conversation_locks[key] = lock
+        return lock
+
+    _SESSION_CACHE_LIMIT = 32
+    _SESSION_CACHE_TTL = 3600.0
+
+    def _remember_sessions(self, key: str, sessions: list[MuseSession]) -> None:
+        now = monotonic()
+        self._session_list_seen[key] = now
+        self._session_lists[key] = sessions
+        cutoff = now - self._SESSION_CACHE_TTL
+        expired = [k for k, seen in self._session_list_seen.items() if seen < cutoff]
+        for stale in expired:
+            self._session_list_seen.pop(stale, None)
+            self._session_lists.pop(stale, None)
+        while len(self._session_lists) > self._SESSION_CACHE_LIMIT:
+            oldest = min(self._session_list_seen, key=self._session_list_seen.__getitem__)
+            self._session_list_seen.pop(oldest, None)
+            self._session_lists.pop(oldest, None)
+
+    def _cached_sessions(self, key: str) -> list[MuseSession] | None:
+        seen = self._session_list_seen.get(key)
+        if seen is None or monotonic() - seen > self._SESSION_CACHE_TTL:
+            self._session_list_seen.pop(key, None)
+            self._session_lists.pop(key, None)
+            return None
+        return self._session_lists.get(key)
+
     @staticmethod
     async def _react(adapter: ChannelAdapter, message: InboundMessage, emoji: str) -> None:
+        if not adapter.supports_reactions:
+            return
         with suppress(Exception):
             await adapter.set_reaction(
                 message.chat_id, message.message_id, emoji, scope=message.scope
@@ -289,7 +325,7 @@ class MessageRouter:
             return
         # A callback's message_id refers to our own keyboard card, not a user message.
         react = (
-            message.channel == ChannelType.TELEGRAM
+            adapter.supports_reactions
             and bool(message.message_id)
             and "callback_query" not in message.raw
         )
@@ -375,7 +411,7 @@ class MessageRouter:
                 result["ok"] and result["synced"]
             )
 
-        lock = self._conversation_locks.setdefault(key, asyncio.Lock())
+        lock = self._conversation_lock(key)
         prepared = None
         if (
             self.settings.muse_interject_enabled
@@ -513,7 +549,7 @@ class MessageRouter:
             if binding.muse_session_id != session.session_id or binding.muse_session_title == session.title:
                 continue
             key = binding.conversation_key
-            async with self._conversation_locks.setdefault(key, asyncio.Lock()):
+            async with self._conversation_lock(key):
                 # The IM user may have switched conversations or voice mode while we waited.
                 current = await self.store.get_binding(key)
                 if current and current.muse_session_id == session.session_id:
@@ -566,7 +602,7 @@ class MessageRouter:
                 response = "已切换到主对话（Main Chat）。"
             case "/chats":
                 sessions = await self.muse.list_sessions()
-                self._session_lists[binding.conversation_key] = sessions
+                self._remember_sessions(binding.conversation_key, sessions)
                 response = (
                     "\n".join(
                         f"{index}. {_literal_label(session.title)}"
@@ -918,7 +954,7 @@ class MessageRouter:
             command = "/use <会话ID>" if by_id else "/thread <序号|会话ID>"
             return f"用法：{command}。发送 /chats 查看会话。", False
         numeric = not by_id and argument.isascii() and argument.isdecimal() and len(argument) < 10
-        sessions = self._session_lists.get(binding.conversation_key) if numeric else None
+        sessions = self._cached_sessions(binding.conversation_key) if numeric else None
         if sessions is None:
             sessions = await self.muse.list_sessions()
         index = int(argument) if numeric else 0
@@ -962,7 +998,7 @@ class MessageRouter:
     async def _typing_and_progress(
         self, adapter: ChannelAdapter, message: InboundMessage
     ) -> str | None:
-        if message.channel != ChannelType.TELEGRAM:
+        if not adapter.supports_typing_heartbeat:
             with suppress(Exception):
                 await adapter.send_typing(
                     message.chat_id, message.scope, thread_id=message.thread_id
@@ -1417,10 +1453,11 @@ class MessageRouter:
 
         started = monotonic()
         heartbeat = None
+        adapter = self.channels.get(channel)
         if (
             message is not None
-            and channel == ChannelType.TELEGRAM
-            and (adapter := self.channels.get(channel))
+            and adapter is not None
+            and adapter.supports_typing_heartbeat
         ):
             heartbeat = asyncio.create_task(self._typing_heartbeat(adapter, message))
         self._active_sessions[session_id] = self._active_sessions.get(session_id, 0) + 1
@@ -1611,9 +1648,11 @@ class MessageRouter:
         return "yes" if approve else "no"
 
     async def handle_reaction(self, reaction: ReactionEvent) -> None:
+        adapter = self.channels.get(reaction.channel)
         if (
-            reaction.channel != ChannelType.TELEGRAM
-            or not self.settings.telegram_reaction_approvals
+            not adapter
+            or not adapter.supports_reactions
+            or (reaction.channel == ChannelType.TELEGRAM and not self.settings.telegram_reaction_approvals)
             or not reaction.added_emojis
             or not self._is_admin(reaction.channel, reaction.user_id)
         ):
@@ -1716,10 +1755,7 @@ class MessageRouter:
         choices: list[MuseChoiceGroup] | None = None,
         manual: bool = False,
     ) -> dict[str, Any]:
-        deliveries: list[PushDeliveryItem] = []
-        for target in targets:
-            if not manual and not self.owns_channel(target["channel"]):
-                continue
+        async def deliver(target: dict[str, Any]) -> PushDeliveryItem:
             error = None
             try:
                 adapter = self._connected_adapter(target["channel"])
@@ -1743,7 +1779,16 @@ class MessageRouter:
                 )
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
-            deliveries.append(PushDeliveryItem(**target, ok=error is None, error=error))
+            return PushDeliveryItem(**target, ok=error is None, error=error)
+
+        eligible = [
+            target
+            for target in targets
+            if manual or self.owns_channel(target["channel"])
+        ]
+        deliveries: list[PushDeliveryItem] = list(
+            await asyncio.gather(*(deliver(target) for target in eligible))
+        )
         sent = sum(item.ok for item in deliveries)
         failed = len(deliveries) - sent
         return {

@@ -24,6 +24,11 @@ class UpdateApplyRequest(BaseModel):
 
 class BackupCreateRequest(BaseModel):
     note: str = Field(default="", max_length=200)
+    include_secrets: bool = True
+
+
+class BackupRestoreRequest(BaseModel):
+    create_pre_snapshot: bool = True
 
 
 def _backup_json(backup: Any) -> dict[str, Any]:
@@ -97,8 +102,29 @@ def create_update_router(
 
     @router.post("/backups", dependencies=admin)
     async def create_backup(body: BackupCreateRequest) -> dict[str, Any]:
-        backup = await asyncio.to_thread(update_manager.backups.create_backup, body.note)
+        backup = await asyncio.to_thread(
+            update_manager.backups.create_backup,
+            body.note,
+            include_secrets=body.include_secrets,
+        )
         return {"backup": _backup_json(backup)}
+
+    @router.post("/backups/{backup_id}/restore", dependencies=admin)
+    async def restore_backup(
+        backup_id: str, body: BackupRestoreRequest | None = None
+    ) -> dict[str, Any]:
+        try:
+            update_manager.backups.resolve_backup_path(backup_id)
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(404, "备份不存在。") from exc
+        try:
+            return await asyncio.to_thread(
+                update_manager.backups.restore_backup,
+                backup_id,
+                create_pre_snapshot=True if body is None else body.create_pre_snapshot,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @router.get("/backups/{backup_id}/download", dependencies=stream_admin)
     async def download_backup(backup_id: str) -> FileResponse:
@@ -106,7 +132,16 @@ def create_update_router(
             path = update_manager.backups.resolve_backup_path(backup_id)
         except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(404, "备份不存在。") from exc
-        return FileResponse(path, media_type="application/zip", filename=path.name)
+        return FileResponse(
+            path,
+            media_type="application/zip",
+            filename=path.name,
+            headers={
+                "Cache-Control": "private, no-store",
+                "Referrer-Policy": "no-referrer",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @router.delete("/backups/{backup_id}", dependencies=admin)
     async def delete_backup(backup_id: str) -> dict[str, Any]:

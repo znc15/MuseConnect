@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import os
 import secrets
 from dataclasses import dataclass, field
@@ -21,10 +22,42 @@ from muse_connect.web.login_window import LoginWindow, browser_mode, login_proxy
 
 LOGIN_SECONDS = 300
 CHECK_INTERVAL = 1.0
-_LOCAL = {"localhost", "127.0.0.1", "::1"}
+_LOCAL = {"localhost", "127.0.0.1", "::1", "testclient"}
+
+
+_PRIVATE_NETWORKS = tuple(
+    ipaddress.ip_network(net)
+    for net in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "fc00::/7",
+        "fe80::/10",
+        "::1/128",
+    )
+)
+
+
+def _trusted_proxy(request: HTTPConnection) -> bool:
+    client = request.client
+    host = client.host if client is not None else ""
+    if host in _LOCAL:
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return any(address in network for network in _PRIVATE_NETWORKS if address.version == network.version)
 
 
 def _forwarded_https(request: HTTPConnection) -> bool:
+    if not _trusted_proxy(request):
+        return False
     proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
     return proto == "https"
 
@@ -96,7 +129,11 @@ class BrowserLogins:
             return "当前服务没有图形桌面，请使用包含登录窗口的标准 Compose 部署。"
         if self.mode not in ("chrome", "edge", "docker", "embedded"):
             return "该实例已关闭网页登录。"
-        local = request.url.hostname in _LOCAL
+        local = (
+            request.url.hostname in _LOCAL
+            and request.client is not None
+            and request.client.host in _LOCAL
+        )
         if self.mode in ("docker", "embedded"):
             if self.accounts.service.settings.admin_token in (
                 "",

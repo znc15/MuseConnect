@@ -257,6 +257,66 @@ async def test_parallel_barrier_and_moderator_summary(room):
     assert [m.text for m in room.h.qq.sent] == ["[甲]\n总结结果"]
 
 
+async def test_parallel_rounds_exchange_peer_context_without_own_echo(room):
+    await pair(room)
+    await room.client.patch(room.url, json={"reply_strategy": "parallel"})
+    await send(room, "第一轮")
+    assert "第一轮" in room.a.sends[0][0] and "第一轮" in room.b.sends[0][0]
+    await send(room, "第二轮")
+    prompt_a = room.a.sends[1][0]
+    prompt_b = room.b.sends[1][0]
+    assert "[乙] 乙的观点" in prompt_a and "第二轮" in prompt_a
+    assert "[甲] 甲的观点" not in prompt_a and "第一轮" not in prompt_a
+    assert "[甲] 甲的观点" in prompt_b and "第二轮" in prompt_b
+    assert "[乙] 乙的观点" not in prompt_b and "第一轮" not in prompt_b
+
+
+async def test_round_robin_and_summary_do_not_resend_attachments(room):
+    await pair(room)
+    await room.client.patch(
+        room.url,
+        json={
+            "orchestration_mode": "round_robin",
+            "max_auto_rounds": 2,
+            "reply_strategy": "parallel",
+        },
+    )
+    await room.client.post(
+        room.url + "/messages",
+        data={"text": "带附件", "mentioned_member_ids": json.dumps([room.aid, room.bid])},
+        files={"files": ("once.txt", b"data", "text/plain")},
+    )
+    await finish(room)
+    for sender in (room.a, room.b):
+        assert sender.sends[0][2] and len(sender.sends) >= 2
+        # Every member receives the trigger attachment on its first turn only.
+        assert all(not entry[2] for entry in sender.sends[1:])
+
+
+async def test_same_message_id_in_different_chats_is_not_deduplicated(room):
+    await add(room)
+    room.h.settings.qq_allowed_groups = "200,201"
+    await bind(room, chat_id="200", inbound_trigger="always")
+    await bind(room, chat_id="201", inbound_trigger="always")
+    base = inbound(
+        "跨群消息",
+        chat_id="200",
+        scope=ChatScope.GROUP,
+        user_id="guest",
+        user_name="小王",
+        message_id="same-message-id",
+    )
+    assert await room.manager.handle_inbound(base)
+    await finish(room)
+    assert await room.manager.handle_inbound(base.model_copy(update={"chat_id": "201"}))
+    await finish(room)
+    rows = await history(room)
+    assert [row["text"] for row in rows if row["sender_type"] == "im_user"] == [
+        "跨群消息",
+        "跨群消息",
+    ]
+
+
 async def test_round_robin_limit_and_first_round_mentions(room):
     await pair(room)
     for n in (0, 6):

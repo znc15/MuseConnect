@@ -13,6 +13,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
@@ -159,18 +160,68 @@ def test_only_bearer_auth_accepts_admin_requests_outside_events_and_media(
     assert response.status_code == 401 and response.json() == {"detail": "Invalid admin token"}
 
 
+def test_auth_verify_limiter_prunes_expired_and_bounds_tracked_ips() -> None:
+    limiter = web_app._AuthVerifyLimiter(max_failures=2, window_seconds=60, max_entries=2)
+    limiter.record_failure("a", 0)
+    limiter.record_failure("b", 1)
+    limiter.record_failure("c", 2)
+    assert set(limiter._failures) == {"b", "c"}
+    limiter.succeed("b", 3)
+    assert set(limiter._failures) == {"c"}
+    limiter.record_failure("c", 4)
+    limiter.record_failure("c", 5)
+    with pytest.raises(HTTPException) as blocked:
+        limiter.check("c", 6)
+    assert blocked.value.status_code == 429
+    assert "c" in limiter._failures
+    limiter.check("d", 200)
+    assert set(limiter._failures) == set()
+
+
+def test_web_state_changes_require_json_content_type_body_limits_and_verify_rate_limit(
+    web: tuple[TestClient, AppContext],
+) -> None:
+    client, _ = web
+    csrf = client.put(
+        "/api/settings",
+        content='{"voice":{"stt_model":"csrf"}}',
+        headers={**_HEADERS, "Content-Type": "text/plain"},
+    )
+    assert csrf.status_code == 415
+    proxy_csrf = client.put(
+        "/api/proxy",
+        content="{}",
+        headers={**_HEADERS, "Content-Type": "text/plain"},
+    )
+    assert proxy_csrf.status_code == 415
+    tts_csrf = client.post(
+        "/api/settings/tts/test",
+        content="{}",
+        headers={**_HEADERS, "Content-Type": "text/plain"},
+    )
+    assert tts_csrf.status_code == 415
+    assert client.get("/api/chats/messages?limit=201", headers=_HEADERS).status_code == 422
+    for _ in range(10):
+        assert client.post("/api/auth/verify", json={"token": "wrong"}).status_code == 401
+    assert client.post("/api/auth/verify", json={"token": "wrong"}).status_code == 429
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "testclient", "192.0.2.1"])
 def test_tokenless_mode_restricts_to_loopback(tmp_path: Path, host: str) -> None:
     context = make_context(isolated_settings(tmp_path))
     with TestClient(create_app(context), client=(host, 50000)) as client:
         response = client.post(
-            "/api/auth/verify", json={"token": ""}, headers={"X-Forwarded-For": "127.0.0.1"}
+            "/api/auth/verify",
+            json={"token": ""},
+            headers={"X-Forwarded-For": "127.0.0.1"},
         )
+        direct = client.post("/api/auth/verify", json={"token": ""})
         assert client.get("/healthz").json()["auth_required"] is False
+    assert response.status_code == 403 and "ADMIN_TOKEN" in response.json()["detail"]
     if host == "192.0.2.1":
-        assert response.status_code == 403 and "ADMIN_TOKEN" in response.json()["detail"]
+        assert direct.status_code == 403 and "ADMIN_TOKEN" in direct.json()["detail"]
     else:
-        assert response.json() == {"ok": True, "auth_required": False}
+        assert direct.json() == {"ok": True, "auth_required": False}
 
 
 def test_status_reports_live_config_pending_approvals_and_bindings(

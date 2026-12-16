@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tarfile
 import tempfile
@@ -21,10 +22,10 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime
 from importlib import metadata
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import monotonic
 from typing import Any, cast
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -65,12 +66,30 @@ _BACKUP_EXCLUDED_DIRS = {"media", "__pycache__", ".cache", "backups"}
 _BACKUP_PATTERN = re.compile(r"^museconnect-backup-\d{8}-\d{6}-v.+?-[0-9a-f]{6}\.zip$")
 _COPY_CHUNK = 1024 * 1024
 _MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
+_MAX_ARCHIVE_FILES = 4000
 _MAX_STATIC_FILES = 4000
+_RESTORE_TREES = ("muse-cli", "profiles", "acp_sessions", "compat_files")
+_RESTORE_FILES = ("acp_threads.json", ".env")
+_SENSITIVE_RESTORE_FILES = frozenset(
+    {".env", "muse-cli/cookies.txt", "muse-cli/profiles.key"}
+)
 _SELF_UPDATE_CMD_TIMEOUT = 300.0
 _CREDENTIAL_URL_RE = re.compile(r"(https?|socks5h?)://[^@\s/]+@", re.IGNORECASE)
+_GITHUB_DOWNLOAD_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "codeload.github.com",
+    }
+)
+_PRERELEASE_NUMERIC = re.compile(r"^[0-9]+$")
 
 
-def _parse_version(raw: str) -> tuple[tuple[int, ...], bool] | None:
+def _parse_version(
+    raw: str,
+) -> tuple[tuple[int, ...], tuple[int | str, ...] | None] | None:
     match = _VERSION_PATTERN.fullmatch(raw.strip())
     if match is None:
         return None
@@ -78,7 +97,15 @@ def _parse_version(raw: str) -> tuple[tuple[int, ...], bool] | None:
         core = tuple(int(part) for part in match["core"].split("."))
     except ValueError:
         return None
-    return core, match["prerelease"] is None
+    prerelease_raw = match["prerelease"]
+    if prerelease_raw is None:
+        return core, None
+    identifiers: list[int | str] = []
+    for item in prerelease_raw[1:].split("."):
+        if not item:
+            return None
+        identifiers.append(int(item) if _PRERELEASE_NUMERIC.fullmatch(item) else item)
+    return core, tuple(identifiers)
 
 
 def parse_semver(raw: str) -> tuple[int, ...]:
@@ -87,16 +114,57 @@ def parse_semver(raw: str) -> tuple[int, ...]:
     return version[0] if version else (0, 0, 0)
 
 
+def _compare_versions(
+    latest: tuple[tuple[int, ...], tuple[int | str, ...] | None],
+    current: tuple[tuple[int, ...], tuple[int | str, ...] | None],
+) -> int:
+    latest_core, latest_pre = latest
+    current_core, current_pre = current
+    width = max(len(latest_core), len(current_core))
+    latest_padded = latest_core + (0,) * (width - len(latest_core))
+    current_padded = current_core + (0,) * (width - len(current_core))
+    if latest_padded != current_padded:
+        return 1 if latest_padded > current_padded else -1
+    if latest_pre is None or current_pre is None:
+        if latest_pre is None and current_pre is None:
+            return 0
+        return 1 if latest_pre is None else -1
+    for left, right in zip(latest_pre, current_pre, strict=False):
+        if left == right:
+            continue
+        left_numeric, right_numeric = isinstance(left, int), isinstance(right, int)
+        if left_numeric and right_numeric:
+            return 1 if left > right else -1
+        if left_numeric != right_numeric:
+            return -1 if left_numeric else 1
+        return 1 if str(left) > str(right) else -1
+    if len(latest_pre) == len(current_pre):
+        return 0
+    return 1 if len(latest_pre) > len(current_pre) else -1
+
+
 def is_newer_version(latest: str, current: str) -> bool:
     latest_version, current_version = _parse_version(latest), _parse_version(current)
     if latest_version is None or current_version is None:
         return False
-    latest_core, latest_stable = latest_version
-    current_core, current_stable = current_version
-    width = max(len(latest_core), len(current_core))
-    return (latest_core + (0,) * (width - len(latest_core)), latest_stable) > (
-        current_core + (0,) * (width - len(current_core)),
-        current_stable,
+    return _compare_versions(latest_version, current_version) > 0
+
+
+def _is_trusted_download_url(url: str, origin_url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        origin = urlsplit(origin_url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
+        return False
+    if parsed.scheme.lower() == "https" and host in _GITHUB_DOWNLOAD_HOSTS:
+        return True
+    # Same-origin redirects (including local/test mock servers) stay permitted.
+    return (
+        parsed.scheme.lower() == origin.scheme.lower()
+        and parsed.netloc.lower() == origin.netloc.lower()
     )
 
 
@@ -510,7 +578,14 @@ class BackupManager:
             with suppress(OSError):
                 snapshot.unlink()
 
-    def _add_tree(self, archive: zipfile.ZipFile, root: Path, prefix: str) -> None:
+    def _add_tree(
+        self,
+        archive: zipfile.ZipFile,
+        root: Path,
+        prefix: str,
+        *,
+        skip_names: frozenset[str] = frozenset(),
+    ) -> None:
         if not root.is_dir():
             return
         for dirpath, dirnames, filenames in os.walk(root):
@@ -521,7 +596,11 @@ class BackupManager:
             )
             base = Path(dirpath)
             for filename in sorted(filenames):
-                if filename.endswith(_BACKUP_SUFFIXES) or filename.startswith(".hotcopy-"):
+                if (
+                    filename in skip_names
+                    or filename.endswith(_BACKUP_SUFFIXES)
+                    or filename.startswith(".hotcopy-")
+                ):
                     continue
                 path = base / filename
                 try:
@@ -529,7 +608,16 @@ class BackupManager:
                 except OSError:
                     continue
 
-    def create_backup(self, note: str = "") -> BackupInfo:
+    def create_backup(self, note: str = "", *, include_secrets: bool = True) -> BackupInfo:
+        return self._create_backup(note, include_secrets=include_secrets)
+
+    def _create_backup(
+        self,
+        note: str = "",
+        *,
+        include_secrets: bool = True,
+        preserve: str | None = None,
+    ) -> BackupInfo:
         settings = self._settings
         backups_dir = self.backups_dir
         backups_dir.mkdir(parents=True, exist_ok=True)
@@ -548,6 +636,7 @@ class BackupManager:
             "created_at": created_at.isoformat(),
             "note": note,
             "deploy_mode": detect_deploy_mode(),
+            "include_secrets": include_secrets,
         }
         try:
             with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -558,11 +647,23 @@ class BackupManager:
                     arcname = db_path.relative_to(data_dir).as_posix()
                     with self._hot_copy(db_path) as snapshot:
                         archive.write(snapshot, arcname)
-                self._add_tree(archive, settings.muse_config_dir, "muse-cli")
+                skip = frozenset() if include_secrets else frozenset({"cookies.txt", "profiles.key"})
+                self._add_tree(
+                    archive, settings.muse_config_dir, "muse-cli", skip_names=skip
+                )
                 self._add_tree(archive, data_dir / "profiles", "profiles")
+                for name in ("acp_threads.json",):
+                    path = data_dir / name
+                    if path.is_file():
+                        archive.write(path, name)
+                self._add_tree(archive, data_dir / "acp_sessions", "acp_sessions")
+                self._add_tree(archive, data_dir / "compat_files", "compat_files")
                 env_file = Path.cwd() / ".env"
-                if env_file.is_file():
+                if include_secrets and env_file.is_file():
                     archive.write(env_file, ".env")
+            if os.name == "posix":
+                with suppress(OSError):
+                    os.chmod(partial, 0o600)
             partial.replace(target)
         finally:
             with suppress(OSError):
@@ -574,8 +675,9 @@ class BackupManager:
             size_bytes=target.stat().st_size,
             created_at=created_at,
             note=note,
+            include_secrets=include_secrets,
         )
-        self.prune(protect=filename)
+        self.prune(protect=filename, preserve=preserve)
         return info
 
     def _read_manifest(self, path: Path) -> dict[str, Any]:
@@ -617,6 +719,7 @@ class BackupManager:
                     size_bytes=size_bytes,
                     created_at=created_at,
                     note=str(manifest.get("note") or ""),
+                    include_secrets=manifest.get("include_secrets") is not False,
                 )
             )
         infos.sort(key=lambda item: item.created_at, reverse=True)
@@ -639,11 +742,12 @@ class BackupManager:
             raise FileNotFoundError(backup_id)
         return path
 
-    def prune(self, *, protect: str | None = None) -> int:
+    def prune(self, *, protect: str | None = None, preserve: str | None = None) -> int:
         keep = self._settings.update_backup_keep
-        backups = [info for info in self.list_backups() if info.backup_id != protect]
+        protected = {item for item in (protect, preserve) if item}
+        backups = [info for info in self.list_backups() if info.backup_id not in protected]
         removed = 0
-        for info in backups[max(0, keep - (1 if protect else 0)) :]:
+        for info in backups[max(0, keep - len(protected)) :]:
             try:
                 path = self.resolve_backup_path(info.backup_id)
             except (ValueError, FileNotFoundError):
@@ -663,6 +767,303 @@ class BackupManager:
         except OSError:
             return False
         return True
+
+    @staticmethod
+    def _member_path(name: str) -> tuple[Path, bool]:
+        if not isinstance(name, str) or not name or "\x00" in name:
+            raise ValueError("备份归档包含无效路径。")
+        if "\\" in name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+            raise ValueError("备份归档包含不安全路径。")
+        is_dir = name.endswith("/")
+        raw = name[:-1] if is_dir else name
+        parts = PurePosixPath(raw).parts
+        if (
+            not parts
+            or raw.startswith("/")
+            or any(segment in ("", ".", "..") for segment in raw.split("/"))
+        ):
+            raise ValueError("备份归档包含越界路径。")
+        return Path(*parts), is_dir
+
+    def _extract_restore_archive(
+        self, archive: zipfile.ZipFile, staging: Path
+    ) -> list[str]:
+        infos = archive.infolist()
+        if len(infos) > _MAX_ARCHIVE_FILES:
+            raise ValueError("备份归档文件数超过上限。")
+        seen: set[str] = set()
+        total = 0
+        for info in infos:
+            rel, is_dir = self._member_path(info.filename)
+            if stat.S_ISLNK((info.external_attr >> 16) & 0xFFFF):
+                raise ValueError("备份归档不允许包含符号链接。")
+            if info.flag_bits & 0x1:
+                raise ValueError("备份归档不允许包含加密条目。")
+            if info.filename in seen:
+                raise ValueError("备份归档包含重复条目。")
+            seen.add(info.filename)
+            target = (staging / rel).resolve()
+            if not target.is_relative_to(staging.resolve()):
+                raise ValueError("备份归档包含越界路径。")
+            if not is_dir:
+                if info.file_size < 0:
+                    raise ValueError("备份归档包含无效条目。")
+                total += info.file_size
+                if total > _MAX_ARCHIVE_BYTES:
+                    raise ValueError("备份归档解压体积超过上限。")
+        if "manifest.json" not in seen:
+            raise ValueError("备份归档缺少 manifest.json。")
+
+        restored: list[str] = []
+        written = 0
+        staging_root = staging.resolve()
+        for info in infos:
+            rel, is_dir = self._member_path(info.filename)
+            target = (staging / rel).resolve()
+            if not target.is_relative_to(staging_root):
+                raise ValueError("备份归档包含越界路径。")
+            if is_dir:
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with archive.open(info) as source, target.open("wb") as dest:
+                while chunk := source.read(_COPY_CHUNK):
+                    written += len(chunk)
+                    if written > _MAX_ARCHIVE_BYTES:
+                        raise ValueError("备份归档解压体积超过上限。")
+                    dest.write(chunk)
+            restored.append(rel.as_posix())
+
+        try:
+            manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            raise ValueError("备份 manifest.json 无效。") from None
+        if (
+            not isinstance(manifest, dict)
+            or not isinstance(manifest.get("backup_id"), str)
+            or not manifest["backup_id"].strip()
+        ):
+            raise ValueError("备份 manifest.json 无效。")
+        return restored
+
+    @staticmethod
+    def _replace_file(source: Path, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, raw = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".restore", dir=target.parent
+        )
+        temp = Path(raw)
+        try:
+            os.close(fd)
+            shutil.copyfile(source, temp)
+            os.replace(temp, target)
+        finally:
+            with suppress(OSError):
+                temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _replace_tree(
+        source: Path, target: Path, *, preserve: frozenset[str] = frozenset()
+    ) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(f".{target.name}.restore-{uuid4().hex}")
+        old = target.with_name(f".{target.name}.old-{uuid4().hex}")
+        saved_dir: Path | None = None
+        saved: list[tuple[str, Path]] = []
+        if preserve and target.is_dir():
+            for relative in sorted(preserve):
+                current = target / relative
+                if not current.is_file():
+                    continue
+                if saved_dir is None:
+                    saved_dir = target.with_name(f".{target.name}.preserve-{uuid4().hex}")
+                    saved_dir.mkdir(parents=True)
+                destination = saved_dir / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(current, destination)
+                saved.append((relative, destination))
+        try:
+            shutil.copytree(source, temp)
+            moved = False
+            try:
+                if target.exists():
+                    target.rename(old)
+                    moved = True
+                temp.rename(target)
+                if moved:
+                    shutil.rmtree(old, ignore_errors=True)
+                return
+            except OSError:
+                # Windows cannot rename a directory while another process holds a file inside it.
+                if moved and old.exists() and not target.exists():
+                    old.rename(target)
+                with suppress(OSError):
+                    if temp.exists():
+                        shutil.rmtree(temp, ignore_errors=True)
+                if moved and old.exists():
+                    with suppress(OSError):
+                        shutil.rmtree(old, ignore_errors=True)
+            target.mkdir(parents=True, exist_ok=True)
+            expected = {
+                path.relative_to(source) for path in source.rglob("*") if path.is_file()
+            }
+            for item in source.rglob("*"):
+                if not item.is_file():
+                    continue
+                relative = item.relative_to(source)
+                if relative.suffix == ".db":
+                    continue  # SQLite files are updated through the online backup API below.
+                BackupManager._replace_file(item, target / relative)
+            for existing in list(target.rglob("*")):
+                if existing.is_file() and existing.relative_to(target) not in expected:
+                    with suppress(OSError):
+                        existing.unlink()
+        finally:
+            if saved and target.is_dir():
+                for relative, snapshot in saved:
+                    BackupManager._replace_file(snapshot, target / relative)
+            if saved_dir is not None:
+                with suppress(OSError):
+                    shutil.rmtree(saved_dir, ignore_errors=True)
+
+    @staticmethod
+    def _restore_profiles_tree(
+        source: Path,
+        target: Path,
+        *,
+        preserve_names: frozenset[str] = frozenset(),
+    ) -> list[Path]:
+        target.mkdir(parents=True, exist_ok=True)
+        restored: list[Path] = []
+        for item in sorted(source.rglob("*")):
+            if not item.is_file():
+                continue
+            relative = item.relative_to(source)
+            if "media" in relative.parts or relative.suffix == ".db":
+                continue
+            if item.name.endswith(("-wal", "-shm")):
+                continue
+            if preserve_names and item.name in preserve_names:
+                continue
+            destination = target / relative
+            BackupManager._replace_file(item, destination)
+            restored.append(destination)
+        return restored
+
+    @staticmethod
+    def _restore_sqlite(staged: Path, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        restored = False
+        if target.is_file():
+            try:
+                with contextlib.closing(sqlite3.connect(str(staged), timeout=10)) as source:
+                    with contextlib.closing(sqlite3.connect(str(target), timeout=10)) as dest:
+                        source.backup(dest)
+                        with suppress(sqlite3.Error):
+                            dest.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                restored = True
+            except sqlite3.Error:
+                restored = False
+        if not restored:
+            BackupManager._replace_file(staged, target)
+        for suffix in ("-wal", "-shm"):
+            with suppress(OSError):
+                Path(f"{target}{suffix}").unlink(missing_ok=True)
+
+    def restore_backup(
+        self, backup_id: str, *, create_pre_snapshot: bool = True
+    ) -> dict[str, Any]:
+        path = self.resolve_backup_path(backup_id)
+        pre_backup_id: str | None = None
+        settings = self._settings
+        data_dir = settings.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        restored_targets: set[Path] = set()
+        with tempfile.TemporaryDirectory(prefix=".restore-", dir=self.backups_dir) as temp:
+            staging = Path(temp)
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    self._extract_restore_archive(archive, staging)
+                manifest = json.loads(
+                    (staging / "manifest.json").read_text(encoding="utf-8")
+                )
+            except (zipfile.BadZipFile, EOFError, OSError, ValueError, UnicodeError):
+                raise ValueError("备份归档已损坏或无法读取。") from None
+            redacted = manifest.get("include_secrets") is False
+            preserve_names = (
+                frozenset({"cookies.txt", "profiles.key"})
+                if redacted
+                else frozenset()
+            )
+            if create_pre_snapshot:
+                pre_backup_id = self._create_backup(
+                    note=f"pre-restore:{backup_id}", preserve=backup_id
+                ).backup_id
+            for name in _RESTORE_TREES:
+                source = staging / name
+                if not source.is_dir():
+                    continue
+                target = data_dir / name
+                if name == "profiles":
+                    restored = self._restore_profiles_tree(
+                        source, target, preserve_names=preserve_names
+                    )
+                    for item in restored:
+                        restored_targets.add(item)
+                    continue
+                preserve = (
+                    frozenset({"cookies.txt", "profiles.key"})
+                    if redacted and name == "muse-cli"
+                    else frozenset()
+                )
+                self._replace_tree(source, target, preserve=preserve)
+                for item in source.rglob("*"):
+                    if not item.is_file():
+                        continue
+                    if preserve and item.name in preserve:
+                        continue
+                    restored_targets.add(target / item.relative_to(source))
+            for name in _RESTORE_FILES:
+                source = staging / name
+                if not source.is_file() or (redacted and name == ".env"):
+                    continue
+                target = Path.cwd() / ".env" if name == ".env" else data_dir / name
+                self._replace_file(source, target)
+                restored_targets.add(target)
+            main_db = staging / "muse_connect.db"
+            if main_db.is_file():
+                target = data_dir / "muse_connect.db"
+                self._restore_sqlite(main_db, target)
+                restored_targets.add(target)
+            staged_profiles = staging / "profiles"
+            if staged_profiles.is_dir():
+                for db in sorted(staged_profiles.rglob("*.db")):
+                    target = data_dir / db.relative_to(staging)
+                    self._restore_sqlite(db, target)
+                    restored_targets.add(target)
+
+        if os.name == "posix":
+            for relative in _SENSITIVE_RESTORE_FILES:
+                target = Path.cwd() / ".env" if relative == ".env" else data_dir / relative
+                if target.is_file():
+                    with suppress(OSError):
+                        os.chmod(target, 0o600)
+            for tree in _RESTORE_TREES:
+                root = data_dir / tree
+                if not root.is_dir():
+                    continue
+                for path in root.rglob("*"):
+                    if path.is_file() and path.name in {"cookies.txt", "profiles.key"}:
+                        with suppress(OSError):
+                            os.chmod(path, 0o600)
+        return {
+            "ok": True,
+            "backup_id": backup_id,
+            "pre_backup_id": pre_backup_id,
+            "restored_files": len(restored_targets),
+            "restart_required": True,
+        }
 
 
 class UpdateBusyError(RuntimeError):
@@ -914,21 +1315,46 @@ class OnlineUpdateManager:
     async def _download_bytes(
         self, url: str, *, headers: dict[str, str] | None = None, max_bytes: int = _MAX_ARCHIVE_BYTES
     ) -> bytes:
-        kwargs = self._proxy_manager.httpx_client_kwargs(
-            "update_check", target_url=url, timeout=max(self._timeout, 120.0)
-        )
-        kwargs["follow_redirects"] = True
-        async with httpx.AsyncClient(**kwargs) as client:
-            async with client.stream("GET", url, headers=headers) as response:
-                response.raise_for_status()
-                chunks: list[bytes] = []
-                total = 0
-                async for chunk in response.aiter_bytes(_COPY_CHUNK):
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise ValueError("下载的更新包超出体积上限。")
-                    chunks.append(chunk)
-                return b"".join(chunks)
+        origin_url = url
+        current = url
+        current_headers = dict(headers or {})
+        for _ in range(6):
+            kwargs = self._proxy_manager.httpx_client_kwargs(
+                "update_check", target_url=current, timeout=max(self._timeout, 120.0)
+            )
+            kwargs["follow_redirects"] = False
+            async with httpx.AsyncClient(**kwargs) as client:
+                async with client.stream("GET", current, headers=current_headers) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            raise ValueError("更新包下载重定向缺少目标地址。")
+                        target = urljoin(str(response.url), location)
+                        if not _is_trusted_download_url(target, origin_url):
+                            raise ValueError("更新包下载重定向目标不受信任，已中止。")
+                        try:
+                            target_host = (urlsplit(target).hostname or "").lower()
+                            current_host = (urlsplit(current).hostname or "").lower()
+                        except ValueError:
+                            raise ValueError("更新包下载重定向目标不受信任，已中止。") from None
+                        if target_host != current_host:
+                            current_headers = {
+                                key: value
+                                for key, value in current_headers.items()
+                                if key.lower() != "authorization"
+                            }
+                        current = target
+                        continue
+                    response.raise_for_status()
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes(_COPY_CHUNK):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError("下载的更新包超出体积上限。")
+                        chunks.append(chunk)
+                    return b"".join(chunks)
+        raise ValueError("更新包下载重定向次数过多。")
 
     async def _install_web_static_from_release(
         self, repo: str, tag: str, dest_dir: Path, status: UpdateJobStatus
@@ -948,6 +1374,8 @@ class OnlineUpdateManager:
             expected_sha256 = _parse_sha256_sums(
                 raw_sums.decode("utf-8", errors="replace"), archive_name
             )
+        if not expected_sha256:
+            raise ValueError("Release 缺少有效的 SHA256SUMS 校验条目，已拒绝覆盖前端静态资源。")
         self._step(status, f"正在下载前端静态包 {archive_name}。")
         archive_bytes = await self._download_bytes(archive_asset.download_url, headers=dl_headers)
         self._step(status, "正在校验并更新控制台静态资源。")
@@ -1207,15 +1635,32 @@ class OnlineUpdateManager:
         if task is not None:
             task.cancel()
 
-    async def _check_loop(self, interval: float) -> None:
+    def sync_background_checks(self) -> None:
+        if self._interval_seconds() <= 0:
+            self.stop_background_checks()
+            return
+        self.start_background_checks()
+
+    async def _check_loop(self, interval: float | None = None) -> None:
+        loop = asyncio.get_running_loop()
+        last = loop.time()
         try:
             while True:
-                await asyncio.sleep(interval)
+                interval = self._interval_seconds()
+                if interval <= 0:
+                    await asyncio.sleep(1.0)
+                    last = loop.time()
+                    continue
+                remaining = interval - (loop.time() - last)
+                if remaining > 0:
+                    await asyncio.sleep(min(remaining, 1.0))
+                    continue
                 try:
                     await self._checker.check()  # type: ignore[union-attr]
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - background loop must survive
                     _LOG.warning("后台更新检查失败（%s）。", type(exc).__name__)
+                last = loop.time()
         except asyncio.CancelledError:
             raise

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import io
 import json
 import os
 import sqlite3
+import stat
 import tarfile
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -311,6 +314,8 @@ def test_backup_manager_hot_copies_sqlite_and_skips_media(
     assert "profiles/profile-a/notes.json" in members
     assert not any("media/" in name for name in members)
     assert backup.size_bytes == path.stat().st_size
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
     with sqlite3.connect(":memory:") as conn:
         conn.deserialize(members["muse_connect.db"])
@@ -441,6 +446,33 @@ async def test_online_update_reports_trigger_failure_and_busy_state(
         await manager.start_update()
 
 
+async def test_background_checks_follow_runtime_interval_changes(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[bool] = []
+
+    class Checker:
+        async def check(self, *, force: bool = False, channel: Any = None) -> UpdateCheckResult:
+            calls.append(force)
+            return UpdateCheckResult(current_version="0.9.2")
+
+    settings.update_check_interval_hours = 1
+    manager = OnlineUpdateManager(settings, ProxyManager(settings), checker=Checker())
+    intervals = iter((0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01))
+    monkeypatch.setattr(manager, "_interval_seconds", lambda: next(intervals, 0.01))
+    manager.start_background_checks()
+    try:
+        await asyncio.sleep(0.08)
+    finally:
+        manager.stop_background_checks()
+    assert calls
+
+    settings.update_check_interval_hours = 0
+    paused = OnlineUpdateManager(settings, ProxyManager(settings), checker=Checker())
+    paused.start_background_checks()
+    assert paused._check_task is None
+
+
 async def test_background_checks_honor_interval(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -461,6 +493,200 @@ async def test_background_checks_honor_interval(
     assert manager._check_task is not None
     manager.stop_background_checks()
     assert manager._check_task is None
+
+    settings.update_check_interval_hours = 0
+    manager.sync_background_checks()
+    assert manager._check_task is None
+    settings.update_check_interval_hours = 2
+    manager.sync_background_checks()
+    assert manager._check_task is not None
+    manager.stop_background_checks()
+    assert manager._check_task is None
+
+
+async def test_update_download_rejects_untrusted_redirect(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+
+    def github(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            return httpx.Response(
+                302,
+                headers={"location": "https://evil.example/archive.tar.gz"},
+            )
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, github)
+    with pytest.raises(ValueError, match="重定向目标不受信任"):
+        await manager._download_bytes("https://api.github.com/repos/a/b/tarball/v1")
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["http://169.254.169.254/latest/meta-data/", "http://127.0.0.1/private"],
+)
+async def test_update_download_rejects_redirect_to_private_or_metadata_address(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, location: str
+) -> None:
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+
+    def github(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.github.com":
+            return httpx.Response(302, headers={"location": location})
+        pytest.fail(f"redirect to {location} should be blocked before download")
+
+    _mock_http(monkeypatch, github)
+    with pytest.raises(ValueError, match="重定向目标不受信任"):
+        await manager._download_bytes("https://api.github.com/repos/a/b/tarball/v1")
+
+
+async def test_update_download_strips_authorization_across_hosts_and_re_resolves_proxy(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+    proxy_targets: list[str | None] = []
+    original_kwargs = manager._proxy_manager.httpx_client_kwargs
+
+    def spy(scope: str, *, target_url: str | None = None, **kwargs):
+        proxy_targets.append(target_url)
+        return original_kwargs(scope, target_url=target_url, **kwargs)
+
+    monkeypatch.setattr(manager._proxy_manager, "httpx_client_kwargs", spy)
+    seen: dict[str, httpx.Headers] = {}
+
+    def github(request: httpx.Request) -> httpx.Response:
+        seen[request.url.host] = request.headers
+        if request.url.host == "api.github.com":
+            return httpx.Response(
+                302,
+                headers={"location": "https://objects.githubusercontent.com/release.tar.gz"},
+            )
+        return httpx.Response(200, content=b"payload")
+
+    _mock_http(monkeypatch, github)
+    assert (
+        await manager._download_bytes(
+            "https://api.github.com/repos/a/b/tarball/v1",
+            headers={"Authorization": "Bearer secret-token", "User-Agent": "test"},
+        )
+        == b"payload"
+    )
+    assert seen["api.github.com"]["authorization"] == "Bearer secret-token"
+    assert "authorization" not in seen["objects.githubusercontent.com"]
+    assert seen["objects.githubusercontent.com"]["user-agent"] == "test"
+    assert proxy_targets[0] == "https://api.github.com/repos/a/b/tarball/v1"
+    assert proxy_targets[1] == "https://objects.githubusercontent.com/release.tar.gz"
+
+
+async def test_update_download_allows_github_redirect_hosts(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+    seen: list[str] = []
+
+    def allowed(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "api.github.com":
+            return httpx.Response(
+                302,
+                headers={
+                    "location": "https://objects.githubusercontent.com/release.tar.gz"
+                },
+            )
+        return httpx.Response(200, content=b"payload")
+
+    _mock_http(monkeypatch, allowed)
+    assert (
+        await manager._download_bytes("https://api.github.com/repos/a/b/tarball/v1")
+        == b"payload"
+    )
+    assert any("objects.githubusercontent.com" in url for url in seen)
+
+
+async def test_static_update_requires_valid_checksum_entry(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    venv_dir = tmp_path / "venv"
+    venv_dir.mkdir()
+    static_dir = tmp_path / "static"
+    static_dir.mkdir()
+    (static_dir / "index.html").write_text("old", encoding="utf-8")
+    monkeypatch.setenv("MUSE_CONNECT_DEPLOY_MODE", "docker")
+    monkeypatch.setenv("MUSE_CONNECT_SELF_UPDATE_DIR", str(venv_dir))
+    monkeypatch.setattr(updater, "_static_dir", lambda: static_dir)
+    monkeypatch.setattr(updater.shutil, "which", lambda name: None)
+    static_tar = _make_tar_gz({"index.html": b"unsigned-ui"})
+    source_tar = _make_tar_gz({"MuseConnect/pyproject.toml": b"x"})
+
+    def github(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/tarball/v0.10.2"):
+            return httpx.Response(200, content=source_tar)
+        if url.endswith("/releases/tags/v0.10.2"):
+            return httpx.Response(
+                200,
+                json={
+                    "tag_name": "v0.10.2",
+                    "assets": [
+                        {
+                            "name": "muse-connect-web-static-v0.10.2.tar.gz",
+                            "size": len(static_tar),
+                            "browser_download_url": "https://cdn.example.test/static.tar.gz",
+                        }
+                    ],
+                },
+            )
+        if url.endswith("/static.tar.gz"):
+            return httpx.Response(200, content=static_tar)
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, github)
+    manager = OnlineUpdateManager(settings, ProxyManager(settings))
+    monkeypatch.setattr(manager, "_run_command", AsyncMock(return_value=(0, "")))
+    status = await manager.start_update("0.10.2", create_backup=False)
+    assert status.state == "failed"
+    assert "SHA256SUMS" in (status.error or "")
+    assert (static_dir / "index.html").read_text(encoding="utf-8") == "old"
+
+
+def test_cleanup_expired_media_recurses_into_legacy_subdirectories(tmp_path: Path) -> None:
+    media = tmp_path / "media"
+    nested = media / "line"
+    nested.mkdir(parents=True)
+    old = nested / "old.png"
+    fresh = nested / "fresh.png"
+    pinned = nested / "pinned.png"
+    for path in (old, fresh, pinned):
+        path.write_bytes(b"x")
+    stale = (datetime.now(UTC) - timedelta(hours=100)).timestamp()
+    os.utime(old, (stale, stale))
+    os.utime(pinned, (stale, stale))
+
+    assert cleanup_expired_media(media, retention_hours=24, protected_names={"pinned.png"}) == 1
+    assert not old.exists() and fresh.exists() and pinned.exists()
+    assert nested.is_dir()
+
+
+async def test_media_cleanup_once_covers_account_profiles(tmp_path: Path) -> None:
+    from muse_connect.web.app import _cleanup_media_once
+
+    settings = Settings.model_construct(
+        muse_connect_data_dir=tmp_path / "data",
+        media_retention_hours=24,
+        muse_connect_mock=False,
+    )
+    primary = settings.media_dir
+    profile_media = settings.data_dir / "profiles" / "profile-a" / "media"
+    for directory in (primary, profile_media):
+        directory.mkdir(parents=True, exist_ok=True)
+        old = directory / "old.png"
+        old.write_bytes(b"x")
+        stale = (datetime.now(UTC) - timedelta(hours=100)).timestamp()
+        os.utime(old, (stale, stale))
+    assert await _cleanup_media_once(settings) == 2
+    assert not (primary / "old.png").exists()
+    assert not (profile_media / "old.png").exists()
 
 
 def test_cleanup_expired_media_honors_retention_and_protection(tmp_path: Path) -> None:
@@ -571,6 +797,9 @@ def test_admin_routes_cover_status_apply_backups_and_update_check(
     download = client.get(f"/api/system/backups/{backup['backup_id']}/download")
     assert download.status_code == 200 and download.content[:2] == b"PK"
     assert "attachment" in download.headers["content-disposition"]
+    assert download.headers["cache-control"] == "private, no-store"
+    assert download.headers["referrer-policy"] == "no-referrer"
+    assert download.headers["x-content-type-options"] == "nosniff"
 
     assert client.get("/api/system/backups/missing.zip/download").status_code == 404
     assert client.delete(f"/api/system/backups/{backup['backup_id']}").json() == {

@@ -571,6 +571,15 @@ def test_parse_semver(tag: str, expected: tuple[int, ...]) -> None:
         ("v0.4.0", "v0.5.0", False),
         ("v0.5.0.1", "0.5", True),
         ("invalid", "0.0.0-rc1", False),
+        ("0.12.0-beta.2", "0.12.0-beta.1", True),
+        ("0.12.0-beta.1", "0.12.0-beta.2", False),
+        ("0.12.0-beta.10", "0.12.0-beta.2", True),
+        ("0.12.0-rc.1", "0.12.0-beta.9", True),
+        ("0.12.0", "0.12.0-rc.1", True),
+        ("0.12.0-rc.1", "0.12.0", False),
+        ("0.12.0-alpha", "0.12.0-alpha.1", False),
+        ("0.12.0-alpha.1", "0.12.0-alpha", True),
+        ("0.12.0-1", "0.12.0-alpha", False),
     ],
 )
 def test_is_newer_version(latest: str, current: str, expected: bool) -> None:
@@ -737,6 +746,25 @@ def test_build_about_info(
     assert about.enabled_channels == ["qq", "feishu"] and about.connected_channels == ["qq"]
     assert about.repo_url == "https://github.com/owner-2/Repo_name.v2"
     assert about.releases_url == f"{about.repo_url}/releases"
+
+
+def test_sensitive_settings_are_not_in_repr(settings: Settings) -> None:
+    configured = Settings.model_construct(
+        admin_token="secret-admin-marker",
+        muse_cookie="secret-cookie-marker",
+        api_keys="secret-api-key-marker",
+        wecom_secret="secret-wecom-marker",
+        tts_api_key="secret-tts-marker",
+    )
+    rendered = repr(configured)
+    for marker in (
+        "secret-admin-marker",
+        "secret-cookie-marker",
+        "secret-api-key-marker",
+        "secret-wecom-marker",
+        "secret-tts-marker",
+    ):
+        assert marker not in rendered
 
 
 def test_push_env_routes_and_diagnostics_include_every_im(settings: Settings) -> None:

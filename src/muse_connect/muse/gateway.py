@@ -906,9 +906,18 @@ class MuseGateway(MuseClient):
             gw = await asyncio.to_thread(self._ensure_gateway)
             key = _media_key(gw, event, session_id)
             cached = self._media_cache.get(key)
-            if cached is not None and cached[0] == resources:
+            if (
+                cached is not None
+                and cached[0] == resources
+                and all(
+                    not attachment.local_path or Path(attachment.local_path).is_file()
+                    for attachment in cached[1]
+                )
+            ):
                 self._media_cache.move_to_end(key)
                 return [attachment.model_copy() for attachment in cached[1]]
+            if cached is not None:
+                self._media_cache.pop(key, None)
             def download(ref: str) -> bytes:
                 current = self._ensure_gateway()
                 with _proxy_environment(self._gateway_proxy):
@@ -1763,7 +1772,11 @@ class MuseGateway(MuseClient):
                     continue
                 cached = self._media_cache.get(_media_key(gw, event, session_id))
                 urls = (
-                    {file.source_ref: file.url for file in cached[1]}
+                    {
+                        file.source_ref: file.url
+                        for file in cached[1]
+                        if not file.local_path or Path(file.local_path).is_file()
+                    }
                     if cached is not None and cached[0] == resources
                     else {}
                 )

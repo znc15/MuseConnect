@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from collections.abc import Awaitable, Callable
@@ -43,8 +44,13 @@ class _Workspace:
     engine: CompatEngine
     users: int = 0
     streams: int = 0
+    proxy_manager: ProxyManager | None = None
+    proxy_listener: Any = None
 
     async def close(self):
+        if self.proxy_manager is not None and self.proxy_listener is not None:
+            self.proxy_manager.remove_change_listener(self.proxy_listener)
+            self.proxy_listener = None
         await self.context.watcher.stop()
         await self.engine.close()
         await self.context.muse.close()
@@ -78,6 +84,7 @@ class AccountManager:
         self.routing = Routing(service.settings, service.store)
         self._expired: set[str] = set()
         self.acp_owners: dict[str, str] = {}
+        self._failover_cursors: dict[str, int] = {}
         self._initialized = False
         self.group_account_in_use: Callable[[str], Awaitable[bool]] | None = None
         self.group_inbound: Callable[[InboundMessage], Awaitable[bool]] | None = None
@@ -96,6 +103,7 @@ class AccountManager:
         await self.routing.load()
         self.acp_owners = json.loads(await self.service.store.get_kv("acp:accounts") or "{}")
         records = await self._records()
+        await self.routing.prune(set(records))
         # The initial login can originate from cookies.txt or the environment.
         # Retain its identity across an expired handshake and subsequent renewal.
         status = await self.service.muse.get_status()
@@ -140,7 +148,7 @@ class AccountManager:
 
     async def settings_changed(self, sections: set[str]) -> None:
         async with self._lock:
-            await self.routing.prune()
+            await self.routing.prune(set(await self._records()))
             for key, workspace in self._open.items():
                 ctx = workspace.context
                 updated = self._settings(key)
@@ -256,26 +264,181 @@ class AccountManager:
                 raise MuseAuthError("请重新登录 Muse。")
             yield active
 
-    async def engine(self, key: str) -> CompatEngine:
+    @asynccontextmanager
+    async def _lease(self, key: str, *, stream: bool = False):
         if key == PRIMARY:
-            return self.compat
+            yield None
+            return
         async with self._lock:
-            return (await self._resolve(key)).engine
-
-    async def api_engine(self, owner: str) -> CompatEngine:
-        key = self.routing.current.api(owner)
+            workspace = await self._resolve(key)
+            if stream:
+                workspace.streams += 1
+            else:
+                workspace.users += 1
         try:
-            engine = await self.engine(key)
-            if key in self._expired or getattr(engine.muse, "login_expired", False):
-                raise MuseAuthError("请重新登录 Muse。")
-            return engine
-        except (HTTPException, MuseError):
-            raise CompatError(
-                "API 绑定的账号暂不可用，请联系管理员。", 503, "account_unavailable"
-            ) from None
+            if stream and workspace.streams == 1:
+                await workspace.context.watcher.start()
+            yield workspace
+        finally:
+            if stream:
+                workspace.streams -= 1
+                if not self._watch(key, workspace):
+                    await workspace.context.watcher.stop()
+            else:
+                workspace.users -= 1
 
-    async def admin_engine(self, request: Request) -> CompatEngine:
-        return await self.engine(account_id(request))
+    @asynccontextmanager
+    async def engine(self, key: str):
+        if key == PRIMARY:
+            yield self.compat
+            return
+        async with self._lease(key) as workspace:
+            yield workspace.engine
+
+    def engines(self) -> list[CompatEngine]:
+        return [self.compat, *(workspace.engine for workspace in self._open.values())]
+
+    @staticmethod
+    def _quota_used(records: dict[str, dict], key: str) -> float | None:
+        record = records.get(key)
+        if not isinstance(record, dict):
+            return None
+        quota = record.get("quota")
+        vm_id = record.get("vm_id")
+        if not isinstance(quota, dict) or not vm_id or record.get("quota_vm") != vm_id:
+            return None
+        used = quota.get("used_percent")
+        if isinstance(used, bool) or not isinstance(used, (int, float)):
+            return None
+        value = float(used)
+        return value if math.isfinite(value) else None
+
+    def _candidate_ready(
+        self, key: str, records: dict[str, dict], threshold: float
+    ) -> bool:
+        if key in self._expired:
+            return False
+        if key == PRIMARY:
+            if getattr(self.service.muse, "login_expired", False):
+                return False
+        elif workspace := self._open.get(key):
+            if getattr(workspace.context.muse, "login_expired", False):
+                return False
+        used = self._quota_used(records, key)
+        return used is None or used < threshold
+
+    @staticmethod
+    def _fallback_keys(
+        preferred: str, records: dict[str, dict], policy
+    ) -> list[str]:
+        raw = policy.pool or list(records)
+        base = [key for key in dict.fromkeys(raw) if key in records or key == preferred]
+        return [key for key in base if key != preferred]
+
+    def _failover_order(
+        self,
+        owner: str,
+        preferred: str,
+        records: dict[str, dict],
+        policy,
+    ) -> list[str]:
+        fallback = self._fallback_keys(preferred, records, policy)
+        if policy.strategy == "least_used":
+            fallback = [
+                key
+                for _, key in sorted(
+                    enumerate(fallback),
+                    key=lambda item: (
+                        self._quota_used(records, item[1]) is None,
+                        self._quota_used(records, item[1]) or 0.0,
+                        item[0],
+                    ),
+                )
+            ]
+        elif policy.strategy == "round_robin" and fallback:
+            cursor = self._failover_cursors.get(owner, 0) % len(fallback)
+            fallback = fallback[cursor:] + fallback[:cursor]
+        return [preferred, *fallback]
+
+    def _record_failover_selection(
+        self,
+        owner: str,
+        preferred: str,
+        records: dict[str, dict],
+        policy,
+        selected: str,
+    ) -> None:
+        if policy.strategy != "round_robin" or selected == preferred:
+            return
+        fallback = self._fallback_keys(preferred, records, policy)
+        if selected in fallback:
+            self._failover_cursors[owner] = (fallback.index(selected) + 1) % len(fallback)
+
+    @asynccontextmanager
+    async def api_engine(self, owner: str):
+        preferred = self.routing.current.api(owner)
+        policy = self.routing.current.failover
+        if not policy.enabled:
+            try:
+                async with self.engine(preferred) as engine:
+                    if preferred in self._expired or getattr(
+                        engine.muse, "login_expired", False
+                    ):
+                        raise MuseAuthError("请重新登录 Muse。")
+                    yield engine
+            except (HTTPException, MuseError):
+                raise CompatError(
+                    "API 绑定的账号暂不可用，请联系管理员。", 503, "account_unavailable"
+                ) from None
+            return
+
+        records = await self._records()
+        for key in self._failover_order(owner, preferred, records, policy):
+            if not self._candidate_ready(key, records, policy.quota_threshold_percent):
+                continue
+            lease = self.engine(key)
+            try:
+                engine = await lease.__aenter__()
+            except (HTTPException, MuseError):
+                continue
+            try:
+                if key in self._expired or getattr(engine.muse, "login_expired", False):
+                    continue
+                if key != preferred:
+                    self._record_failover_selection(
+                        owner, preferred, records, policy, key
+                    )
+                    await self.service.store.record_activity(
+                        kind="system",
+                        title="API 账号故障转移",
+                        detail=f"API 请求已从 {preferred} 切换至 {key}。",
+                        channel="web",
+                        metadata={
+                            "from": preferred,
+                            "to": key,
+                            "strategy": policy.strategy,
+                        },
+                    )
+                try:
+                    yield engine
+                    return
+                except (HTTPException, MuseError):
+                    raise CompatError(
+                        "API 绑定的账号暂不可用，请联系管理员。",
+                        503,
+                        "account_unavailable",
+                    ) from None
+            finally:
+                await lease.__aexit__(None, None, None)
+
+        raise CompatError(
+            "API 绑定的账号暂不可用，请联系管理员。", 503, "account_unavailable"
+        )
+
+    @asynccontextmanager
+    async def admin_engine(self, request: Request):
+        async with self.engine(account_id(request)) as engine:
+            yield engine
 
     async def remember_thread(self, sid: str, key: str | None) -> None:
         async with self._lock:
@@ -438,6 +601,15 @@ class AccountManager:
             ),
             engine,
         )
+
+        async def reload_proxy(_config: Any = None) -> None:
+            reload = getattr(workspace.context.muse, "reload_proxy", None)
+            if reload is not None:
+                await reload()
+
+        workspace.proxy_manager = self.proxy
+        workspace.proxy_listener = reload_proxy
+        self.proxy.add_change_listener(reload_proxy)
         try:
             await store.initialize()
         except BaseException:
@@ -462,23 +634,8 @@ class AccountManager:
         if key == PRIMARY:
             yield self.service
             return
-        async with self._lock:
-            workspace = await self._resolve(key)
-            if stream:
-                workspace.streams += 1
-            else:
-                workspace.users += 1
-        try:
-            if stream and workspace.streams == 1:
-                await workspace.context.watcher.start()
+        async with self._lease(key, stream=stream) as workspace:
             yield workspace.context
-        finally:
-            if stream:
-                workspace.streams -= 1
-                if not self._watch(key, workspace):
-                    await workspace.context.watcher.stop()
-            else:
-                workspace.users -= 1
 
     async def history(self, key: str, limit: int) -> tuple[list[ActivityEvent], AppContext | None]:
         # A saved profile's logs must remain available when the upstream login
@@ -717,6 +874,7 @@ class AccountManager:
                 raise HTTPException(409, "此账号正在其他窗口使用，请先在该窗口切换账号或关闭页面。")
             del records[key]
             await self._write(records)
+            await self.routing.prune(set(records))
             self._expired.discard(key)
             old = self._open.pop(key, None)
             if old:

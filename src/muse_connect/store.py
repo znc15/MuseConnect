@@ -135,6 +135,19 @@ CREATE TABLE IF NOT EXISTS activity_events (
 CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_events(id DESC);
 """
 
+SCHEMA_VERSION = 1
+_ACTIVITY_LIMIT = 1000
+_ACTIVITY_PRUNE_BATCH = 64
+_MIGRATION_INDEXES = {
+    1: (
+        "CREATE INDEX IF NOT EXISTS idx_group_members_account ON group_members(account_id)",
+        "CREATE INDEX IF NOT EXISTS idx_session_bindings_muse_session"
+        " ON session_bindings(muse_session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_session_bindings_updated"
+        " ON session_bindings(updated_at DESC)",
+    ),
+}
+
 
 class StateStore:
     """Async SQLite state store with in-process event pub/sub for SSE."""
@@ -144,6 +157,7 @@ class StateStore:
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
         self._until_prune = 1
+        self._activity_pending = 0
         self._subscribers: set[asyncio.Queue[ActivityEvent]] = set()
 
     async def initialize(self, *, read_only: bool = False) -> None:
@@ -161,7 +175,19 @@ class StateStore:
             )
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA_SQL)
+        await self._migrate()
         await self._conn.commit()
+
+    async def _migrate(self) -> None:
+        cursor = await self.conn.execute("PRAGMA user_version")
+        row = await cursor.fetchone()
+        version = int(row[0]) if row is not None else 0
+        while version < SCHEMA_VERSION:
+            target = version + 1
+            for statement in _MIGRATION_INDEXES.get(target, ()):
+                await self.conn.execute(statement)
+            await self.conn.execute(f"PRAGMA user_version = {target}")
+            version = target
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -173,6 +199,13 @@ class StateStore:
         if self._conn is None:
             raise RuntimeError("StateStore is not initialized")
         return self._conn
+
+    async def ping(self) -> None:
+        async with self._lock:
+            cursor = await self.conn.execute("SELECT 1")
+            row = await cursor.fetchone()
+        if row is None or row[0] != 1:
+            raise RuntimeError("database ping failed")
 
     @asynccontextmanager
     async def transaction(self) -> AsyncIterator[aiosqlite.Connection]:
@@ -354,13 +387,10 @@ class StateStore:
                 ),
             )
             event.id = cursor.lastrowid
-            # Keep table bounded to latest 1000 rows
-            await self.conn.execute(
-                """
-                DELETE FROM activity_events
-                WHERE id NOT IN (SELECT id FROM activity_events ORDER BY id DESC LIMIT 1000)
-                """
-            )
+            self._activity_pending += 1
+            # Batch the bounded-table trim instead of deleting on every insert.
+            if self._activity_pending >= _ACTIVITY_PRUNE_BATCH:
+                await self._prune_activity()
             await self.conn.commit()
 
         for q in list(self._subscribers):
@@ -369,6 +399,16 @@ class StateStore:
             except asyncio.QueueFull:
                 pass
         return event
+
+    async def _prune_activity(self) -> None:
+        await self.conn.execute(
+            """
+            DELETE FROM activity_events
+            WHERE id NOT IN (SELECT id FROM activity_events ORDER BY id DESC LIMIT ?)
+            """,
+            (_ACTIVITY_LIMIT,),
+        )
+        self._activity_pending = 0
 
     @staticmethod
     def _activity_from_row(row: aiosqlite.Row) -> ActivityEvent:
@@ -386,6 +426,9 @@ class StateStore:
 
     async def list_activities(self, limit: int = 100) -> list[ActivityEvent]:
         async with self._lock:
+            if self._activity_pending:
+                await self._prune_activity()
+                await self.conn.commit()
             cursor = await self.conn.execute(
                 "SELECT * FROM activity_events ORDER BY id DESC LIMIT ?", (limit,)
             )
@@ -442,6 +485,9 @@ class StateStore:
 
         where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         async with self._lock:
+            if self._activity_pending:
+                await self._prune_activity()
+                await self.conn.commit()
             count_cur = await self.conn.execute(
                 "SELECT COUNT(*), "
                 "COALESCE(SUM(CASE WHEN level = 'error' THEN 1 ELSE 0 END), 0), "

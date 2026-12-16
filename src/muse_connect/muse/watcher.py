@@ -7,7 +7,7 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from muse_connect.core.diagnostics import failure_fields
@@ -92,16 +92,34 @@ class MuseWatcher:
         self._poll_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._lifecycle_lock = asyncio.Lock()
+        self._starting = False
+        self._stopping = False
+        self._bound_tick = 0
+        self._session_active: dict[str, datetime] = {}
 
     async def start(self) -> None:
-        if self._task is None:
+        async with self._lifecycle_lock:
+            if self._task is not None or self._starting:
+                return
+            self._starting = True
+            self._stopping = False
+        completed = False
+        try:
             # Snapshot the cursor before returning so messages created after startup are new.
             await self.poll_once()
-            if self._task is None:
-                self._task = asyncio.create_task(self._run(), name="muse-watcher")
+            completed = True
+        finally:
+            async with self._lifecycle_lock:
+                self._starting = False
+                stopping, self._stopping = self._stopping, False
+                if completed and not stopping and self._task is None:
+                    self._task = asyncio.create_task(self._run(), name="muse-watcher")
 
     async def stop(self) -> None:
-        task, self._task = self._task, None
+        async with self._lifecycle_lock:
+            self._stopping = True
+            task, self._task = self._task, None
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
@@ -162,6 +180,11 @@ class MuseWatcher:
         async with self._poll_lock:
             await self._poll()
 
+    @staticmethod
+    def _delivery_accepted(result: Any) -> bool:
+        # Callbacks returning None are treated as delivered; explicit False/0 asks for retry.
+        return result is not False and result != 0
+
     async def _poll_session(
         self,
         sid: str | None,
@@ -195,13 +218,22 @@ class MuseWatcher:
                     key, origin_channel=msg.origin.partition(":")[0]
                 )
                 continue
+            if await self.store.is_event_handled(key):
+                continue
+            if push_enabled:
+                accepted = True
+                if sid is None:
+                    accepted = self._delivery_accepted(await self.on_proactive_message(msg))
+                elif self._on_bound_session_message:
+                    for binding in bindings or []:
+                        accepted = self._delivery_accepted(
+                            await self._on_bound_session_message(binding, msg)
+                        ) and accepted
+                if not accepted:
+                    safe = min(safe, msg.seq - 1)
+                    continue
             marked = await self.store.mark_event_handled(key, origin_channel="watcher")
             if marked and push_enabled:
-                if sid is None:
-                    await self.on_proactive_message(msg)
-                elif self._on_bound_session_message and bindings:
-                    for binding in bindings:
-                        await self._on_bound_session_message(binding, msg)
                 self.forwarded_count += 1
         return safe
 
@@ -220,6 +252,13 @@ class MuseWatcher:
             self._should_watch_bound_sessions and self._should_watch_bound_sessions()
         )
         direct = self._followup_cursors() if self._followup_cursors else {}
+        self._bound_tick += 1
+        now = utc_now()
+        recent_cutoff = now - timedelta(minutes=10)
+        stale_cutoff = now - timedelta(days=1)
+        self._session_active = {
+            sid: seen for sid, seen in self._session_active.items() if seen >= stale_cutoff
+        }
         if not self._on_bound_session_message:
             watch_bound = False
         if not watch_bound and not direct:
@@ -239,14 +278,31 @@ class MuseWatcher:
         self.watched_sessions_count = 1 + len(by_session)
         self._failed_sessions.intersection_update(by_session)
         for sid, bindings in by_session.items():
+            candidates = [b.updated_at for b in bindings if b.updated_at >= recent_cutoff]
+            if seen := self._session_active.get(sid):
+                candidates.append(seen)
+            active_at = max(candidates) if candidates else None
+            # Idle historical bindings still poll, just at a reduced cadence.
+            if sid not in direct and active_at is None and self._bound_tick % 4:
+                continue
             try:
                 key = f"muse:session_last_seq:{sid}"
                 stored = await self.store.get_kv(key)
-                if stored is None and sid not in direct:
+                cursor = None
+                if stored is not None:
+                    try:
+                        parsed = int(stored)
+                        if parsed < 0:
+                            raise ValueError("negative cursor")
+                        cursor = parsed
+                    except (TypeError, ValueError):
+                        stored = None
+                if cursor is None and sid not in direct:
                     await self._snapshot_cursor(sid, key)
                 else:
                     # For newly created chats, history can already contain the second reply.
-                    cursor = int(stored) if stored is not None else direct[sid]
+                    if cursor is None:
+                        cursor = direct[sid]
                     safe = await self._poll_session(
                         sid,
                         cursor,
@@ -256,6 +312,8 @@ class MuseWatcher:
                     )
                     if stored is None or safe > cursor:
                         await self.store.set_kv(key, str(safe))
+                    if safe > cursor:
+                        self._session_active[sid] = now
             except MuseAuthError:
                 raise
             except Exception as exc:
@@ -267,6 +325,7 @@ class MuseWatcher:
                 if sid in self._failed_sessions:
                     self._failed_sessions.remove(sid)
                     await self._network_event("Muse 子对话轮询已恢复", "WATCH_SIDE_RECOVERED", sid)
+                self._session_active[sid] = now
 
     async def _network_event(
         self, title: str, code: str, sid: str | None = None, error: Exception | None = None

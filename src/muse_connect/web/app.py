@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import os
 import shutil
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
@@ -67,7 +69,7 @@ from muse_connect.proxy import (
 )
 from muse_connect.store import StateStore
 from muse_connect.web.accounts import PRIMARY, AccountManager, account_id
-from muse_connect.web.auth import token_matches, verify_admin_request
+from muse_connect.web.auth import StreamTicketStore, token_matches, verify_admin_request
 from muse_connect.web.browser_login import BrowserLogins
 from muse_connect.web.diagnostics import MAX_EVENTS, support_report
 from muse_connect.web.group_chat import create_group_chat_router
@@ -271,11 +273,114 @@ async def _read_send(request: Request, context: AppContext) -> tuple[_SendReques
     raise HTTPException(415, "请使用 application/json 或 multipart/form-data 提交消息。")
 
 
+_WEBHOOK_MAX_BYTES = 2 * 1024 * 1024
+_VERIFY_WINDOW_SECONDS = 60.0
+_VERIFY_MAX_FAILURES = 10
+_VERIFY_MAX_TRACKED_IPS = 4096
+
+
+class _AuthVerifyLimiter:
+    def __init__(
+        self,
+        *,
+        max_failures: int = _VERIFY_MAX_FAILURES,
+        window_seconds: float = _VERIFY_WINDOW_SECONDS,
+        max_entries: int = _VERIFY_MAX_TRACKED_IPS,
+    ) -> None:
+        self.max_failures = max_failures
+        self.window_seconds = window_seconds
+        self.max_entries = max_entries
+        self._failures: dict[str, deque[float]] = {}
+
+    def _prune(self, now: float, *, reserve: int = 0) -> None:
+        expired = [
+            key
+            for key, entries in self._failures.items()
+            if not entries or now - entries[-1] > self.window_seconds
+        ]
+        for key in expired:
+            self._failures.pop(key, None)
+        limit = max(0, self.max_entries - reserve)
+        while len(self._failures) > limit:
+            self._failures.pop(next(iter(self._failures)))
+
+    def check(self, source: str, now: float) -> None:
+        self._prune(now, reserve=0 if source in self._failures else 1)
+        entries = self._failures.get(source)
+        if not entries:
+            return
+        while entries and now - entries[0] > self.window_seconds:
+            entries.popleft()
+        if not entries:
+            self._failures.pop(source, None)
+            return
+        if len(entries) >= self.max_failures:
+            raise HTTPException(429, "尝试次数过多，请稍后重试。")
+
+    def record_failure(self, source: str, now: float) -> None:
+        if source not in self._failures:
+            self._prune(now, reserve=1)
+        self._failures.setdefault(source, deque()).append(now)
+        self._prune(now)
+
+    def succeed(self, source: str, now: float) -> None:
+        self._failures.pop(source, None)
+        self._prune(now)
+
+
+def _require_json_content_type(request: Request, raw_body: bytes) -> None:
+    if not raw_body.strip():
+        return
+    media_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    if media_type != "application/json":
+        raise HTTPException(415, "请使用 application/json 提交。")
+
+
+def _media_cleanup_directories(settings: Settings) -> list[Path]:
+    directories = [settings.media_dir]
+    for root_name in ("profiles", "mock-profiles"):
+        root = settings.data_dir / root_name
+        if root.is_dir():
+            directories.extend(path for path in root.glob("*/media") if path.is_dir())
+    return directories
+
+
+async def _cleanup_media_once(settings: Settings) -> int:
+    if settings.media_retention_hours <= 0:
+        return 0
+    removed = 0
+    for directory in _media_cleanup_directories(settings):
+        try:
+            removed += await asyncio.to_thread(
+                cleanup_expired_media,
+                directory,
+                retention_hours=settings.media_retention_hours,
+            )
+        except OSError:
+            continue
+    return removed
+
+
+async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > max_bytes:
+        raise HTTPException(413, "请求体过大。")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, "请求体过大。")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 async def _read_proxy_update(
     request: Request, *, optional: bool = False
 ) -> ProxyUpdateRequest | None:
     try:
         body = await request.body()
+        _require_json_content_type(request, body)
         data = json.loads(body) if body.strip() else None
         if optional and (data is None or data == {}):
             return None
@@ -289,6 +394,7 @@ async def _read_settings_payload(request: Request, *, optional: bool = False) ->
     raw_body = await request.body()
     if optional and not raw_body.strip():
         return {}
+    _require_json_content_type(request, raw_body)
     try:
         body = json.loads(raw_body)
     except ValueError:
@@ -326,6 +432,7 @@ def create_app(
     proxy_manager = context.proxy_manager or ProxyManager(context.settings)
     accounts = AccountManager(context, proxy_manager, compat)
     browser_logins = BrowserLogins(accounts)
+    stream_tickets = StreamTicketStore()
     settings = context.settings
     context.proxy_manager = proxy_manager
     push_manager = context.push_manager or context.router.push_manager
@@ -337,6 +444,12 @@ def create_app(
     group_chat = context.group_chat or GroupChatManager(accounts, context)
     context.settings_manager = settings_manager
     settings_manager.add_change_listener(accounts.settings_changed)
+
+    async def update_settings_changed(changed: set[str]) -> None:
+        if "update" in changed:
+            update_manager.sync_background_checks()
+
+    settings_manager.add_change_listener(update_settings_changed)
     context.update_checker = update_checker
     context.update_manager = update_manager
     context.group_chat = group_chat
@@ -344,12 +457,12 @@ def create_app(
     async def _media_cleanup_loop() -> None:
         while True:
             await asyncio.sleep(3600)
-            if settings.media_retention_hours > 0 and not settings.muse_connect_mock:
-                await asyncio.to_thread(
-                    cleanup_expired_media,
-                    settings.media_dir,
-                    retention_hours=settings.media_retention_hours,
-                )
+            if settings.muse_connect_mock:
+                continue
+            try:
+                await _cleanup_media_once(settings)
+            except OSError:
+                continue
 
     @asynccontextmanager
     async def account_lifespan(app: FastAPI):
@@ -379,6 +492,7 @@ def create_app(
     app.state.accounts = accounts
     app.state.group_chat = group_chat
     app.state.update_manager = update_manager
+    app.state.stream_tickets = stream_tickets
     static_override = os.environ.get("MUSE_CONNECT_STATIC_DIR")
     static_dir = (
         Path(static_override) if static_override else Path(__file__).with_name("static")
@@ -388,6 +502,16 @@ def create_app(
         verify_admin_request(request, settings)
 
     def require_stream_admin(request: Request) -> None:
+        ticket = request.query_params.get("ticket", "")
+        if ticket:
+            path = request.url.path
+            required_scope = (
+                "backup_download"
+                if path.startswith("/api/system/backups/") and path.endswith("/download")
+                else "stream"
+            )
+            if stream_tickets.verify(ticket, scope=required_scope):
+                return
         verify_admin_request(request, settings, allow_query_token=True)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
@@ -430,6 +554,22 @@ def create_app(
                     },
                 )
                 raise
+
+    @api.post("/auth/stream-ticket")
+    async def issue_stream_ticket(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request, optional=True)
+        if body.keys() - {"scope", "one_time"}:
+            raise HTTPException(400, "请检查票据参数。")
+        scope = body.get("scope", "stream")
+        if scope not in ("backup_download", "stream"):
+            raise HTTPException(400, "票据用途仅支持 backup_download 或 stream。")
+        one_time = body.get("one_time", False)
+        if type(one_time) is not bool:
+            raise HTTPException(400, "one_time 须为布尔值。")
+        return {
+            "ticket": stream_tickets.issue(scope=scope, one_time=one_time),
+            "expires_in": int(stream_tickets.ttl_seconds),
+        }
 
     @api.get("/accounts")
     async def list_accounts() -> dict[str, Any]:
@@ -507,13 +647,190 @@ def create_app(
             "auth_required": bool(settings.admin_token),
         }
 
+    @app.get("/readyz")
+    async def readyz() -> JSONResponse:
+        try:
+            await context.store.ping()
+        except Exception:
+            return JSONResponse({"ok": False, "db": "error"}, status_code=503)
+        return JSONResponse({"ok": True, "db": "ok", "version": __version__})
+
+    def _metric_label(name: str, value: str) -> str:
+        escaped = value.replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+        return f'{name}="{escaped}"'
+
+    @app.get("/metrics", dependencies=[Depends(require_admin)])
+    async def metrics() -> Response:
+        lines: list[str] = []
+
+        def add(
+            name: str,
+            kind: str,
+            help_text: str,
+            samples: list[tuple[str, str]] | None = None,
+            scalar: str | None = None,
+        ) -> None:
+            lines.append(f"# HELP {name} {help_text}")
+            lines.append(f"# TYPE {name} {kind}")
+            if samples:
+                for labels, value in samples:
+                    lines.append(f"{name}{{{labels}}} {value}")
+            elif scalar is not None:
+                lines.append(f"{name} {scalar}")
+
+        uptime = max(0.0, (utc_now() - context.started_at).total_seconds())
+        add(
+            "muse_connect_uptime_seconds",
+            "gauge",
+            "Process uptime in seconds.",
+            scalar=f"{uptime:.3f}",
+        )
+        try:
+            gateway = await context.muse.get_status()
+        except Exception:
+            gateway = None
+        add(
+            "muse_connect_gateway_connected",
+            "gauge",
+            "Whether the Muse gateway is connected.",
+            scalar="1" if gateway and gateway.connected else "0",
+        )
+        add(
+            "muse_connect_gateway_authenticated",
+            "gauge",
+            "Whether the Muse gateway is authenticated.",
+            scalar="1" if gateway and gateway.authenticated else "0",
+        )
+        channel_rows = channel_statuses()
+        add(
+            "muse_connect_channel_enabled",
+            "gauge",
+            "Whether an IM channel is enabled.",
+            [(_metric_label("channel", row.channel.value), "1" if row.enabled else "0") for row in channel_rows],
+        )
+        add(
+            "muse_connect_channel_connected",
+            "gauge",
+            "Whether an IM channel is connected.",
+            [(_metric_label("channel", row.channel.value), "1" if row.connected else "0") for row in channel_rows],
+        )
+        try:
+            account_rows = await accounts.list()
+        except Exception:
+            account_rows = []
+        add(
+            "muse_connect_accounts_total",
+            "gauge",
+            "Total configured Muse accounts.",
+            scalar=str(len(account_rows)),
+        )
+        add(
+            "muse_connect_accounts_expired",
+            "gauge",
+            "Muse accounts with expired or rejected logins.",
+            scalar=str(sum(1 for row in account_rows if row.get("expired"))),
+        )
+        quota_samples: list[tuple[str, str]] = []
+        for row in account_rows:
+            quota = row.get("quota")
+            used = quota.get("used_percent") if isinstance(quota, dict) else None
+            if (
+                isinstance(used, (int, float))
+                and not isinstance(used, bool)
+                and math.isfinite(float(used))
+            ):
+                quota_samples.append(
+                    (
+                        _metric_label("account", str(row.get("id", ""))),
+                        str(float(used)),
+                    )
+                )
+        add(
+            "muse_connect_account_quota_used_percent",
+            "gauge",
+            "Latest known weekly quota used percent per account.",
+            quota_samples,
+        )
+        watchers = [ctx.watcher for ctx in accounts.im_contexts()]
+        watched = sum(int(getattr(item, "watched_sessions_count", 0) or 0) for item in watchers)
+        forwarded = sum(int(getattr(item, "forwarded_count", 0) or 0) for item in watchers)
+        add(
+            "muse_connect_watcher_watched_sessions",
+            "gauge",
+            "Sessions watched by active Muse watchers.",
+            scalar=str(watched),
+        )
+        add(
+            "muse_connect_watcher_forwarded_total",
+            "counter",
+            "Messages forwarded by Muse watchers.",
+            scalar=str(forwarded),
+        )
+        engines = accounts.engines()
+        add(
+            "muse_connect_compat_requests_total",
+            "counter",
+            "Compatibility API requests.",
+            scalar=str(sum(item.requests_total for item in engines)),
+        )
+        add(
+            "muse_connect_compat_active_requests",
+            "gauge",
+            "Compatibility API requests currently in flight.",
+            scalar=str(sum(item.active_requests for item in engines)),
+        )
+        add(
+            "muse_connect_compat_errors_total",
+            "counter",
+            "Compatibility API requests that failed.",
+            scalar=str(sum(item.errors_total for item in engines)),
+        )
+        add(
+            "muse_connect_compat_rate_limited_total",
+            "counter",
+            "Compatibility API requests rejected by rate limits.",
+            scalar=str(sum(item.rate_limited_total for item in engines)),
+        )
+        monitor = getattr(context.watcher, "approvals", None)
+        pending = monitor.count if monitor is not None else None
+        add(
+            "muse_connect_pending_approvals",
+            "gauge",
+            "Pending Muse approvals known to the watcher.",
+            scalar=str(pending or 0),
+        )
+        try:
+            bindings = len(await context.store.list_bindings())
+        except Exception:
+            bindings = 0
+        add(
+            "muse_connect_active_bindings",
+            "gauge",
+            "Active IM conversation bindings.",
+            scalar=str(bindings),
+        )
+        return Response(
+            content="\n".join(lines) + "\n",
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    verify_limiter = _AuthVerifyLimiter()
+
     @app.post("/api/auth/verify")
     async def verify(request: Request, body: _TokenRequest) -> dict[str, bool]:
-        if settings.admin_token:
-            if not token_matches(body.token, settings.admin_token):
-                raise HTTPException(401, "Invalid admin token")
-        else:
-            verify_admin_request(request, settings)
+        source = request.client.host if request.client is not None else "unknown"
+        now = monotonic()
+        verify_limiter.check(source, now)
+        try:
+            if settings.admin_token:
+                if not token_matches(body.token, settings.admin_token):
+                    raise HTTPException(401, "Invalid admin token")
+            else:
+                verify_admin_request(request, settings)
+        except HTTPException:
+            verify_limiter.record_failure(source, now)
+            raise
+        verify_limiter.succeed(source, now)
         return {"ok": True, "auth_required": bool(settings.admin_token)}
 
     def channel_statuses() -> list[ChannelStatus]:
@@ -629,8 +946,9 @@ def create_app(
         error = None
         auth_failed = False
         status_code = None
+        raw = await request.body()
+        _require_json_content_type(request, raw)
         try:
-            raw = await request.body()
             body = _TTSTestRequest.model_validate_json(raw) if raw.strip() else _TTSTestRequest()
             if body.voice is not None:
                 try:
@@ -698,9 +1016,9 @@ def create_app(
         if not settings.acp_enabled:
             raise HTTPException(400, "ACP 桥接未启用。")
 
-    def refresh_acp_threads() -> None:
+    async def refresh_acp_threads() -> None:
         if bridge_registry is not None:
-            for thread in bridge_registry.list():
+            for thread in await asyncio.to_thread(bridge_registry.list):
                 context.acp_threads.setdefault(thread.session_id, thread)
                 acp_owned.add(thread.session_id)
         # External side chats have a pinned account but no upstream deletion rights.
@@ -719,7 +1037,7 @@ def create_app(
                 except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
                     _LOG.warning("ACP bridge upstream cleanup failed (%s)", type(exc).__name__)
                 if bridge_registry is not None:
-                    bridge_registry.discard(session_id)
+                    await asyncio.to_thread(bridge_registry.discard, session_id)
                 acp_owned.discard(session_id)
             context.acp_threads.pop(session_id, None)
             await accounts.remember_thread(session_id, None)
@@ -729,7 +1047,7 @@ def create_app(
 
     @api.get("/acp/status")
     async def acp_status() -> dict[str, Any]:
-        refresh_acp_threads()
+        await refresh_acp_threads()
         async with accounts.use(accounts.routing.current.service) as active:
             gateway = await active.muse.get_status()
         status = AcpBridgeStatus(
@@ -767,7 +1085,7 @@ def create_app(
         except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
             raise _acp_gateway_error(exc) from None
         if bridge_registry is not None:
-            bridge_registry.put(thread)
+            await asyncio.to_thread(bridge_registry.put, thread)
         context.acp_threads[thread.session_id] = thread
         acp_owned.add(thread.session_id)
         return {"session": thread.model_dump(mode="json")}
@@ -782,7 +1100,7 @@ def create_app(
         if not body.text.strip() and not safe_attachments:
             raise HTTPException(400, "请输入消息。")
         if session_id not in context.acp_threads:
-            refresh_acp_threads()
+            await refresh_acp_threads()
         if session_id in acp_busy:
             raise HTTPException(409, "该 ACP 会话正在处理请求。")
         acp_busy.add(session_id)
@@ -808,7 +1126,7 @@ def create_app(
             thread.last_used_at = utc_now()
             context.acp_threads[session_id] = thread
             if bridge_registry is not None and session_id in acp_owned:
-                bridge_registry.put(thread)
+                await asyncio.to_thread(bridge_registry.put, thread)
         except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
             raise _acp_gateway_error(exc) from None
         finally:
@@ -817,7 +1135,7 @@ def create_app(
 
     @api.delete("/acp/sessions/{session_id}")
     async def delete_acp_session(session_id: str) -> dict[str, Any]:
-        refresh_acp_threads()
+        await refresh_acp_threads()
         if session_id in acp_busy:
             raise HTTPException(409, "该 ACP 会话正在处理请求。")
         await remove_acp_thread(session_id)
@@ -825,7 +1143,7 @@ def create_app(
 
     @api.post("/acp/cleanup")
     async def cleanup_acp_sessions(body: _AcpCleanupRequest | None = None) -> dict[str, Any]:
-        refresh_acp_threads()
+        await refresh_acp_threads()
         cutoff = utc_now() - THREAD_IDLE_AGE
         candidates = [
             thread.session_id
@@ -1179,18 +1497,18 @@ def create_app(
         if current.archived != (action == "unarchive"):
             raise HTTPException(409, "该对话的归档状态已变化，请刷新后再试。")
         if action == "archive":
-            refresh_acp_threads()
+            await refresh_acp_threads()
             if any(b.muse_session_id == sid for b in await context.store.list_bindings()):
                 raise HTTPException(409, "该对话仍绑定 IM 聊天，请先切换绑定。")
             key = account_id(request)
-            engine = await accounts.engine(key)
-            if (
-                sid in app.state.context.acp_threads
-                and accounts.acp_owners.get(sid, PRIMARY) == key
-            ) or any(row["session_id"] == sid for row in await engine.sessions.visible()):
-                raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
-            if context.router.session_busy(sid):
-                raise HTTPException(409, "Muse 正在回复，请稍后归档。")
+            async with accounts.engine(key) as engine:
+                if (
+                    sid in app.state.context.acp_threads
+                    and accounts.acp_owners.get(sid, PRIMARY) == key
+                ) or any(row["session_id"] == sid for row in await engine.sessions.visible()):
+                    raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
+                if context.router.session_busy(sid):
+                    raise HTTPException(409, "Muse 正在回复，请稍后归档。")
 
         await update(sid, action, title)
         # Read the upstream state instead of assuming that the write took effect.
@@ -1221,7 +1539,7 @@ def create_app(
     @api.get("/chats/messages")
     async def messages(
         session_id: str | None = None,
-        limit: int = Query(40, ge=1),
+        limit: int = Query(40, ge=1, le=200),
         before_seq: int | None = Query(None, ge=1),
         context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
@@ -1485,7 +1803,7 @@ def create_app(
         handle_webhook = getattr(adapter, "handle_webhook", None)
         if handle_webhook is None:
             raise HTTPException(404, unavailable)
-        raw_body = await request.body()
+        raw_body = await _read_limited_body(request, _WEBHOOK_MAX_BYTES)
         if pass_query:
             status_code, payload = await handle_webhook(
                 raw_body, dict(request.headers), dict(request.query_params)
@@ -1559,23 +1877,43 @@ def create_app(
     app.include_router(
         create_group_chat_router(group_chat, accounts, settings, require_admin, require_stream_admin)
     )
-    app.include_router(compat_routes.public_router(compat, context.started_at, accounts.api_engine))
+    app.include_router(
+        compat_routes.public_router(
+            compat,
+            context.started_at,
+            accounts.api_engine,
+            stt=context.stt,
+            tts=context.tts,
+        )
+    )
+
+    def static_headers(asset_path: str) -> dict[str, str]:
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "SAMEORIGIN",
+            "Referrer-Policy": "same-origin",
+        }
+        if asset_path.startswith("assets/"):
+            headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            headers["Cache-Control"] = "no-cache"
+        return headers
 
     @app.get("/{path:path}", include_in_schema=False, response_model=None)
     async def spa(path: str) -> FileResponse | HTMLResponse | JSONResponse:
         prefix, _, rest = path.partition("/")
         if prefix == "v1":
             return compat_routes.missing_route(rest)
-        if prefix in {"api", "onebot"}:
+        if prefix in {"api", "onebot", "webhooks"}:
             raise HTTPException(404, "接口不存在。")
         candidate = _path_inside(static_dir, path)
         if candidate.is_file():
-            return FileResponse(candidate)
+            return FileResponse(candidate, headers=static_headers(path))
         index = _path_inside(static_dir, "index.html")
         if index.is_file():
             if path.startswith("assets/"):
                 raise HTTPException(404, "文件不存在。")
-            return FileResponse(index)
+            return FileResponse(index, headers=static_headers("index.html"))
         return HTMLResponse(
             '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>MuseConnect</title>'
             "<h1>Web 控制台尚未构建</h1><p>请构建 web/ 前端，或使用包含前端的 Docker 镜像。</p></html>"
