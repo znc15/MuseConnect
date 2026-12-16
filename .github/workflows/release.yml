@@ -84,11 +84,51 @@ jobs:
           tar -C src/muse_connect/web/static -czf "muse-connect-web-static-${TAG}.tar.gz" .
           sha256sum "muse-connect-web-static-${TAG}.tar.gz" > SHA256SUMS
 
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG"].strip()
+          version = tag[1:] if tag.startswith("v") else tag
+          heading = re.compile(rf"^##\s+\[v?{re.escape(version)}\](?:\s|$)")
+          next_section = re.compile(r"^##\s+")
+
+          lines = []
+          changelog = Path("CHANGELOG.md")
+          if changelog.is_file():
+              collecting = False
+              for line in changelog.read_text(encoding="utf-8").splitlines():
+                  if not collecting:
+                      if heading.match(line):
+                          collecting = True
+                      continue
+                  if next_section.match(line):
+                      break
+                  lines.append(line)
+
+          body = "\n".join(lines).strip()
+          out = Path(os.environ["GITHUB_OUTPUT"])
+          if body:
+              notes_file = Path("release-notes.md")
+              notes_file.write_text(body + "\n", encoding="utf-8")
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write(f"body_path={notes_file}\n")
+              print(f"Extracted release notes for {tag} ({len(body)} chars)")
+          else:
+              with out.open("a", encoding="utf-8") as fh:
+                  fh.write("body_path=\n")
+              print(f"No CHANGELOG.md entry found for {tag}; falling back to generated notes")
+          PY
+
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: ${{ env.TAG }}
           prerelease: ${{ contains(env.TAG, '-') }}
+          body_path: ${{ steps.notes.outputs.body_path }}
           generate_release_notes: true
           files: |
             muse-connect-web-static-${{ env.TAG }}.tar.gz
