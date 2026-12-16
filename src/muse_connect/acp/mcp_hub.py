@@ -8,7 +8,7 @@ import json
 import re
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -19,6 +19,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 from .security import _redact_secrets
 from .tools import ToolExecutionResult
+
+if TYPE_CHECKING:
+    from muse_connect.proxy import ProxyManager
 
 
 @dataclass
@@ -36,12 +39,14 @@ class _Server:
     name: str
     transport: str
     namespace: str
+    config: dict[str, Any] = field(default_factory=dict)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
     session: ClientSession | None = None
     tools: dict[str, McpToolDescriptor] = field(default_factory=dict)
     error: str | None = None
+    reconnect_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def status(self) -> dict[str, Any]:
         return {
@@ -128,9 +133,16 @@ def _format_result(result: types.CallToolResult) -> str:
 
 
 class McpHub:
-    def __init__(self, *, connect_timeout_sec: float = 15.0, call_timeout_sec: float = 120.0):
+    def __init__(
+        self,
+        *,
+        connect_timeout_sec: float = 15.0,
+        call_timeout_sec: float = 120.0,
+        proxy_manager: ProxyManager | None = None,
+    ):
         self._connect_timeout_sec = connect_timeout_sec
         self._call_timeout_sec = call_timeout_sec
+        self._proxy_manager = proxy_manager
         self._servers: dict[str, _Server] = {}
         self._lifecycle = asyncio.Lock()
 
@@ -158,13 +170,19 @@ class McpHub:
                     "An HTTP or SSE MCP server requires an HTTP(S) URL with a hostname."
                 )
             headers = _string_map(config.get("headers"), "headers")
-            trust_env = not _is_loopback(parsed.hostname)
+            extra_client: dict[str, Any] = {}
+            if self._proxy_manager is not None:
+                extra_client["proxy"] = self._proxy_manager.resolve("muse", target_url=url)
+                trust_env = False
+            else:
+                trust_env = not _is_loopback(parsed.hostname)
             if transport == "http":
                 client = await stack.enter_async_context(
                     httpx.AsyncClient(
                         headers=headers,
                         timeout=httpx.Timeout(30.0, read=300.0),
                         trust_env=trust_env,
+                        **extra_client,
                     )
                 )
                 read, write, _ = await stack.enter_async_context(
@@ -174,7 +192,11 @@ class McpHub:
 
                 def client_factory(headers=None, timeout=None, auth=None):
                     return httpx.AsyncClient(
-                        headers=headers, timeout=timeout, auth=auth, trust_env=trust_env
+                        headers=headers,
+                        timeout=timeout,
+                        auth=auth,
+                        trust_env=trust_env,
+                        **extra_client,
                     )
 
                 read, write = await stack.enter_async_context(
@@ -235,10 +257,25 @@ class McpHub:
             seen_cursors.add(result.nextCursor)
             params = types.PaginatedRequestParams(cursor=result.nextCursor)
 
+    async def _wait_ready(self, server: _Server) -> None:
+        if server.task is None:
+            return
+        try:
+            await asyncio.wait_for(server.ready.wait(), timeout=self._connect_timeout_sec)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            server.stop.set()
+            server.task.cancel()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            server.error = (
+                f"MCP connection timed out after {self._connect_timeout_sec:g} seconds."
+            )
+
     async def connect_servers(
         self, server_configs: list[dict[str, Any]]
     ) -> dict[str, dict[str, Any]]:
         requested: list[str] = []
+        pending: list[_Server] = []
         async with self._lifecycle:
             for index, config in enumerate(server_configs, 1):
                 if not isinstance(config, dict):
@@ -253,7 +290,10 @@ class McpHub:
                 taken = {server.namespace for key, server in self._servers.items() if key != name}
                 transport = str(config.get("type", "stdio"))
                 server = self._servers[name] = _Server(
-                    name, transport, _unique(_identifier(name, "server"), taken)
+                    name,
+                    transport,
+                    _unique(_identifier(name, "server"), taken),
+                    dict(config),
                 )
                 if not named:
                     server.error = "An MCP server requires a name."
@@ -261,16 +301,9 @@ class McpHub:
                 server.task = asyncio.create_task(
                     self._run_server(server, config), name=f"acp-mcp-{server.namespace}"
                 )
-                try:
-                    await asyncio.wait_for(server.ready.wait(), timeout=self._connect_timeout_sec)
-                except (TimeoutError, asyncio.CancelledError) as exc:
-                    server.stop.set()
-                    server.task.cancel()
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    server.error = (
-                        f"MCP connection timed out after {self._connect_timeout_sec:g} seconds."
-                    )
+                pending.append(server)
+            if pending:
+                await asyncio.gather(*(self._wait_ready(server) for server in pending))
             return {name: self._servers[name].status() for name in requested}
 
     def list_tools(self) -> list[McpToolDescriptor]:
@@ -290,28 +323,85 @@ class McpHub:
                 return server.session, server.tools[qualified_name]
         return None
 
+    def _lookup_server(self, qualified_name: str) -> tuple[_Server, McpToolDescriptor] | None:
+        for server in self._servers.values():
+            if qualified_name in server.tools:
+                return server, server.tools[qualified_name]
+        return None
+
     def is_read_only(self, qualified_name: str) -> bool:
         tool = self._lookup(qualified_name)
         return tool is not None and tool[1].read_only_hint
 
+    async def _call_once(
+        self, server: _Server, descriptor: McpToolDescriptor, arguments: dict[str, Any]
+    ) -> ToolExecutionResult:
+        session = server.session
+        if session is None:
+            raise ConnectionError("MCP server disconnected.")
+        async with asyncio.timeout(self._call_timeout_sec):
+            result = await session.call_tool(descriptor.tool_name, arguments=arguments)
+        return ToolExecutionResult(not result.isError, _format_result(result))
+
+    async def _reconnect(
+        self, server: _Server, failed_session: ClientSession | None
+    ) -> bool:
+        async with server.reconnect_lock:
+            if server.session is not None and server.session is not failed_session:
+                return True
+            old_task = server.task
+            server.stop.set()
+            if old_task is not None and not old_task.done():
+                old_task.cancel()
+            if old_task is not None:
+                await asyncio.gather(old_task, return_exceptions=True)
+            server.stop = asyncio.Event()
+            server.ready = asyncio.Event()
+            server.session = None
+            server.error = None
+            server.tools.clear()
+            if not server.config:
+                server.error = "MCP server configuration is unavailable."
+                return False
+            server.task = asyncio.create_task(
+                self._run_server(server, server.config),
+                name=f"acp-mcp-{server.namespace}",
+            )
+            await self._wait_ready(server)
+            return server.session is not None
+
     async def call_tool(
         self, qualified_name: str, arguments: dict[str, Any]
     ) -> ToolExecutionResult:
-        match = self._lookup(qualified_name)
+        match = self._lookup_server(qualified_name)
         if match is None:
             return ToolExecutionResult(
                 False, _redact_secrets(f"Unknown or unavailable MCP tool: {qualified_name}")
             )
-        session, descriptor = match
+        server, descriptor = match
+        if server.session is None and not await self._reconnect(server, None):
+            return ToolExecutionResult(
+                False, server.error or "Unknown or unavailable MCP tool: " + qualified_name
+            )
+        session = server.session
         try:
-            async with asyncio.timeout(self._call_timeout_sec):
-                result = await session.call_tool(descriptor.tool_name, arguments=arguments)
-            return ToolExecutionResult(not result.isError, _format_result(result))
+            return await self._call_once(server, descriptor, arguments)
         except TimeoutError:
             return ToolExecutionResult(
                 False, f"MCP tool call timed out after {self._call_timeout_sec:g} seconds."
             )
         except Exception as exc:
+            if await self._reconnect(server, session):
+                retry_descriptor = server.tools.get(qualified_name, descriptor)
+                try:
+                    return await self._call_once(server, retry_descriptor, arguments)
+                except TimeoutError:
+                    return ToolExecutionResult(
+                        False,
+                        f"MCP tool call timed out after {self._call_timeout_sec:g} seconds.",
+                    )
+                except Exception as retry_exc:
+                    return ToolExecutionResult(False, _error_detail(retry_exc))
             return ToolExecutionResult(False, _error_detail(exc))
 
     async def close(self) -> None:

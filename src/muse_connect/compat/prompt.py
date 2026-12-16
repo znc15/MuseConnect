@@ -22,6 +22,7 @@ from muse_connect.compat.schema import (
     digest,
     estimate_tokens,
     json_text,
+    load_json,
 )
 from muse_connect.compat.tool_validation import InvalidToolReply, violations
 from muse_connect.models import Attachment, AttachmentKind
@@ -95,6 +96,7 @@ class ToolPolicy:
     request: CompatRequest
     enabled: bool
     validators: dict[str, Validator] = field(default_factory=dict)
+    output_validator: Validator | None = None
 
     @property
     def names(self) -> set[str]:
@@ -108,9 +110,21 @@ class ToolPolicy:
         """Whether the client sent tools and no tool has run yet in this task."""
         if not self.names:
             return False
+        last_user = -1
+        for index, message in enumerate(self.request.messages):
+            if message.role == "user" and not any(
+                isinstance(part, CompatToolResult) for part in message.parts
+            ):
+                last_user = index
+        if last_user < 0:
+            return not any(
+                isinstance(part, CompatToolResult)
+                for message in self.request.messages
+                for part in message.parts
+            )
         return not any(
             isinstance(part, CompatToolResult)
-            for message in self.request.messages
+            for message in self.request.messages[last_user + 1 :]
             for part in message.parts
         )
 
@@ -122,10 +136,26 @@ class ToolPolicy:
         choice = self.request.tool_choice
         return bool(choice.name) or choice.mode == "required"
 
+    def output_instructions(self) -> str:
+        fmt = self.request.response_format
+        if fmt.kind == "json_object":
+            return (
+                "本轮输出要求：只返回一个合法的 JSON 对象，"
+                "不要包含 Markdown 代码围栏、解释文字或多余内容。"
+            )
+        if fmt.kind == "json_schema":
+            return (
+                f"本轮输出要求：只返回符合以下 JSON Schema（{fmt.name}）的合法 JSON，"
+                "不要包含 Markdown 代码围栏、解释文字或多余内容。\n"
+                f"JSON Schema: {json_text(fmt.schema)}"
+            )
+        return ""
+
     def preamble(self) -> str:
         names = self.names
+        output = self.output_instructions()
         if not names:
-            return ""
+            return output
         lines = [
             "客户端工具（以本轮清单为准）：调用工具时，使用以下格式并提供有效的 JSON 对象：",
             '<muse_tool name="NAME">JSON_OBJECT</muse_tool>',
@@ -152,7 +182,42 @@ class ToolPolicy:
             lines.append(
                 f"- {tool.name}: {tool.description}\n  JSON Schema: {json_text(tool.schema)}"
             )
+        if output:
+            lines.append(output)
         return "\n".join(lines)
+
+    def parse_structured(self, text: str) -> tuple[object, str]:
+        body = text.strip()
+        if fence := re.fullmatch(
+            r"```(?:json)?\s*(.*?)\s*```", body, flags=re.IGNORECASE | re.DOTALL
+        ):
+            body = fence[1].strip()
+        try:
+            value = load_json(body)
+        except (ValueError, RecursionError):
+            return None, "回复不是合法的 JSON。"
+        fmt = self.request.response_format
+        if fmt.kind == "json_object" and not isinstance(value, dict):
+            return None, "回复须为 JSON 对象。"
+        if self.output_validator is not None:
+            failures = violations(self.output_validator, value)
+            if failures:
+                return None, f"JSON 不符合 Schema（{'、'.join(failures[:4])}）。"
+        return value, ""
+
+    def structured_repair_prompt(self, issue: str) -> str:
+        fmt = self.request.response_format
+        if fmt.kind == "json_object":
+            requirement = "只返回一个合法的 JSON 对象"
+        else:
+            requirement = (
+                f"只返回符合以下 JSON Schema（{fmt.name}）的合法 JSON："
+                f"{json_text(fmt.schema)}"
+            )
+        return (
+            f"上轮回复未通过结构化输出校验：{issue}\n"
+            f"请重新回复，{requirement}，不要包含 Markdown 代码围栏或解释文字。"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +237,12 @@ class PromptChunk:
         return None
 
 
+def _is_pure_user_turn(message: CompatMessage) -> bool:
+    return message.role == "user" and not any(
+        isinstance(part, CompatToolResult) for part in message.parts
+    )
+
+
 def _call_streaks(messages: tuple[CompatMessage, ...]) -> dict[str, int]:
     """Map each tool result to how many identical calls ran in a row before it."""
     arguments: dict[str, tuple[str, str]] = {}
@@ -179,6 +250,10 @@ def _call_streaks(messages: tuple[CompatMessage, ...]) -> dict[str, int]:
     previous: tuple[str, str] | None = None
     count = 0
     for message in messages:
+        if _is_pure_user_turn(message):
+            arguments.clear()
+            previous = None
+            count = 0
         for part in message.parts:
             if isinstance(part, CompatCall):
                 arguments[part.id] = (part.name, part.arguments)
@@ -190,6 +265,27 @@ def _call_streaks(messages: tuple[CompatMessage, ...]) -> dict[str, int]:
             previous = key
             streaks[part.call_id] = count
     return streaks
+
+
+def _tail_repeat_streak(messages: tuple[CompatMessage, ...]) -> int:
+    arguments: dict[str, tuple[str, str]] = {}
+    previous: tuple[str, str] | None = None
+    count = 0
+    for message in messages:
+        if _is_pure_user_turn(message):
+            arguments.clear()
+            previous = None
+            count = 0
+        for part in message.parts:
+            if isinstance(part, CompatCall):
+                arguments[part.id] = (part.name, part.arguments)
+                continue
+            if not isinstance(part, CompatToolResult):
+                continue
+            key = arguments.get(part.call_id) or (part.name, "")
+            count = count + 1 if key == previous else 1
+            previous = key
+    return count
 
 
 def _format_result(
@@ -260,11 +356,13 @@ class Transcript:
     system: list[PromptChunk] = field(init=False, default_factory=list)
     messages: list[list[PromptChunk]] = field(init=False, default_factory=list)
     streaks: dict[str, int] = field(init=False, default_factory=dict)
+    max_repeat: int = field(init=False, default=0)
     preamble: str = field(init=False)
 
     def __post_init__(self) -> None:
         self.preamble = self.policy.preamble()
         self.streaks = _call_streaks(self.request.messages)
+        self.max_repeat = _tail_repeat_streak(self.request.messages)
         if self.request.system:
             self.system.append(PromptChunk(f"system:\n{self.request.system}"))
         first = self.request.leading_system_count
@@ -297,11 +395,6 @@ class Transcript:
     def tools_hash(self) -> str:
         return digest(self.preamble)
 
-    @property
-    def max_repeat(self) -> int:
-        """Longest chain of identical failing tool calls present in the history."""
-        return max(self.streaks.values(), default=0)
-
     def _full(self, *, reset_tools: bool = False) -> list[PromptChunk]:
         first = self.request.leading_system_count
         preamble = self.preamble or (_NO_TOOLS if reset_tools else "")
@@ -321,9 +414,7 @@ class Transcript:
 
     def input_tokens(self) -> int:
         chunks = self._full()
-        return estimate_tokens(
-            sum(len(chunk.text) for chunk in chunks) + 2 * max(0, len(chunks) - 1)
-        )
+        return estimate_tokens("\n\n".join(chunk.text for chunk in chunks))
 
     def payload(
         self,
@@ -380,7 +471,7 @@ def _fit(chunks: list[PromptChunk], limit: int) -> list[PromptChunk]:
 
 def parse_reply(text: str, policy: ToolPolicy, input_tokens: int) -> CompatResult:
     allowed = policy.names
-    output_tokens = estimate_tokens(len(text))
+    output_tokens = estimate_tokens(text)
     if not allowed:
         return CompatResult((text,), input_tokens, output_tokens)
     parser = StreamingToolParser()

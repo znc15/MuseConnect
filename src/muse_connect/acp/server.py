@@ -346,7 +346,7 @@ class MuseAcpAgent(acp.Agent):
             allow_outside_cwd=self.settings.acp_allow_outside_cwd,
         )
         background = BackgroundShellManager()
-        mcp = McpHub()
+        mcp = McpHub(proxy_manager=self.proxy_manager)
         proxy = None
         fetch_blocked = ""
         try:

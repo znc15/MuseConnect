@@ -21,6 +21,7 @@ from muse_connect.models import utc_now
 from muse_connect.store import StateStore
 
 FILE_INDEX_KEY = "compat:files"
+_EXPIRED_LIMIT = 2000
 _FILE_ID = re.compile(r"file-[0-9a-f]{24}")
 
 
@@ -178,6 +179,8 @@ class CompatFiles:
                 if record.expires_at <= now:
                     path.unlink(missing_ok=True)
                     index.expired[file_id] = record.owner
+                    while len(index.expired) > _EXPIRED_LIMIT:
+                        index.expired.pop(next(iter(index.expired)))
                 elif path.is_file():
                     continue
                 del index.files[file_id]

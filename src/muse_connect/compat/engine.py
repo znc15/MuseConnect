@@ -37,6 +37,7 @@ from muse_connect.compat.schema import (
     CompatRequest,
     CompatResult,
     Protocol,
+    json_text,
     messages_hash,
 )
 from muse_connect.compat.sessions import (
@@ -440,14 +441,32 @@ class CompatEngine:
     ) -> CompatResult:
         attempts = repairs
         expects_action = policy.action_expected
-        nudges = 1 if self.settings.api_tool_nudge and expects_action else 0
+        nudges = 1 if (policy.requires_call or (self.settings.api_tool_nudge and expects_action)) else 0
         repaired = False
         nudged = False
+        structured = policy.request.response_format.kind in {"json_object", "json_schema"}
         while True:
             try:
                 result = parse_reply(reply.text, policy, input_tokens)
                 if result.calls:
                     return result
+                if structured:
+                    value, issue = policy.parse_structured(result.text)
+                    if not issue:
+                        return CompatResult(
+                            (json_text(value),), result.input_tokens, result.output_tokens
+                        )
+                    if not attempts:
+                        raise CompatError(
+                            "Muse 未返回符合要求的结构化 JSON 输出，请重试。",
+                            502,
+                            "invalid_structured_output",
+                        )
+                    attempts -= 1
+                    reply = await self._reply(
+                        policy.structured_repair_prompt(issue)[:limit], sid
+                    )
+                    continue
                 if repaired:
                     raise InvalidToolReply(["上轮未返回修正后的工具调用。"])
                 stalled = looks_like_plan(result.text) or looks_like_dodge(result.text)
@@ -474,7 +493,7 @@ class CompatEngine:
                     reply = await self._reply(TOOL_NUDGE[:limit], sid)
                     nudged = True
                     continue
-                if policy.requires_call and expects_action:
+                if policy.requires_call:
                     raise CompatError(
                         "Muse 未按要求调用工具，请重试或改用 tool_choice=auto。",
                         502,

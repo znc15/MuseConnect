@@ -11,6 +11,7 @@ _OPEN = "<muse_tool"
 _CLOSE = "</muse_tool>"
 _OPEN_TAG = re.compile(r"""<muse_tool\s+name\s*=\s*(['"])([^\s<>"']+)\1\s*>""")
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.IGNORECASE | re.DOTALL)
+_FENCES = ("```", "~~~")
 
 
 @dataclass
@@ -33,6 +34,19 @@ def _partial_prefix(text: str, tag: str) -> int:
     return 0
 
 
+def _partial_prefix_any(text: str, tags: tuple[str, ...]) -> int:
+    return max((_partial_prefix(text, tag) for tag in tags), default=0)
+
+
+def _fence_start(text: str) -> tuple[int, str] | None:
+    found: tuple[int, str] | None = None
+    for marker in _FENCES:
+        index = text.find(marker)
+        if index >= 0 and (found is None or index < found[0]):
+            found = (index, marker)
+    return found
+
+
 def _tool_arguments(body: str) -> dict[str, Any]:
     payload = body.strip()
     if fence := _FENCE.fullmatch(payload):
@@ -52,6 +66,8 @@ class StreamingToolParser:
         self._opening = ""
         self._name = ""
         self._body: list[str] = []
+        self._fence = ""
+        self._fence_extend = False
 
     def feed(self, delta: str) -> ParseChunk:
         visible: list[str] = []
@@ -72,10 +88,47 @@ class StreamingToolParser:
                 self._opening = self._name = ""
                 self._body.clear()
                 continue
+            if self._fence:
+                if self._fence_extend:
+                    char = self._fence[0]
+                    extra = 0
+                    while extra < len(self._buffer) and self._buffer[extra] == char:
+                        extra += 1
+                    if extra:
+                        visible.append(self._buffer[:extra])
+                        self._fence += char * extra
+                        self._buffer = self._buffer[extra:]
+                    if not self._buffer:
+                        break
+                    self._fence_extend = False
+                end = self._buffer.find(self._fence)
+                if end < 0:
+                    self._hold_suffix(self._fence, visible)
+                    break
+                cut = end + len(self._fence)
+                visible.append(self._buffer[:cut])
+                self._buffer = self._buffer[cut:]
+                self._fence = ""
+                self._fence_extend = False
+                continue
 
             start = self._buffer.find(_OPEN)
+            fence = _fence_start(self._buffer)
+            if fence is not None and (start < 0 or fence[0] < start):
+                index, marker = fence
+                visible.append(self._buffer[:index])
+                self._buffer = self._buffer[index:]
+                char = marker[0]
+                run = 0
+                while run < len(self._buffer) and self._buffer[run] == char:
+                    run += 1
+                visible.append(self._buffer[:run])
+                self._buffer = self._buffer[run:]
+                self._fence = char * run
+                self._fence_extend = not self._buffer
+                continue
             if start < 0:
-                self._hold_suffix(_OPEN, visible)
+                self._hold_any((_OPEN, *_FENCES), visible)
                 break
             visible.append(self._buffer[:start])
             self._buffer = self._buffer[start:]
@@ -109,10 +162,20 @@ class StreamingToolParser:
             output.append(self._buffer[:stop])
         self._buffer = self._buffer[stop:]
 
+    def _hold_any(self, tags: tuple[str, ...], output: list[str]) -> None:
+        stop = len(self._buffer) - _partial_prefix_any(self._buffer, tags)
+        if stop:
+            output.append(self._buffer[:stop])
+        self._buffer = self._buffer[stop:]
+
     def flush(self) -> ParseChunk:
         # A bare prefix (e.g. a trailing '<' in prose) is literal at EOF. An
         # unfinished tool tag/body is dropped and cannot become an executable call.
-        text = "" if self._opening or self._buffer.startswith(_OPEN) else self._buffer
-        self._buffer = self._opening = self._name = ""
+        if self._fence:
+            text = self._buffer
+        else:
+            text = "" if self._opening or self._buffer.startswith(_OPEN) else self._buffer
+        self._buffer = self._opening = self._name = self._fence = ""
+        self._fence_extend = False
         self._body.clear()
         return ParseChunk(text, [])

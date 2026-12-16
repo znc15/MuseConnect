@@ -279,3 +279,62 @@ def test_repair_that_only_yields_text_still_fails_loudly(runtime: Harness) -> No
     assert reply.json()["error"]["code"] == "invalid_tool_arguments"
     assert len(runtime.sent) == 2
     assert "上轮回复不符合客户端工具协议" in runtime.sent[1][0]
+
+
+def _multi_turn_history() -> list[dict[str, Any]]:
+    tool_call = {
+        "id": "old-call",
+        "type": "function",
+        "function": {"name": "weather", "arguments": json.dumps({"city": "旧城"})},
+    }
+    return [
+        _message("旧任务"),
+        {"role": "assistant", "content": None, "tool_calls": [tool_call]},
+        {"role": "tool", "tool_call_id": "old-call", "content": "晴"},
+        _message("新任务"),
+    ]
+
+
+def test_required_tool_choice_is_enforced_after_previous_tool_results(runtime: Harness) -> None:
+    runtime.replies.extend((_PLANS[0], _ANSWER))
+    refused = runtime.client.post(
+        _CHAT,
+        json=_body(_CHAT, tools=_TOOLS, tool_choice="required", messages=_multi_turn_history()),
+    )
+    assert refused.status_code == 502, refused.text
+    assert refused.json()["error"]["code"] == "tool_call_required"
+    assert len(runtime.sent) == 2
+
+
+def test_auto_dodge_nudge_works_for_new_task_after_previous_tool_results(
+    runtime: Harness,
+) -> None:
+    runtime.replies.extend((_DODGES[0], _CALL))
+    reply = runtime.client.post(
+        _CHAT,
+        json=_body(_CHAT, tools=_TOOLS, tool_choice="auto", messages=_multi_turn_history()),
+    )
+    assert reply.is_success, reply.text
+    assert len(runtime.sent) == 2
+    assert runtime.sent[1][0] == TOOL_NUDGE
+
+
+def test_historical_repeat_chain_does_not_lock_new_topic(runtime: Harness) -> None:
+    history = [_message("旧任务")]
+    for index in range(3):
+        call = _tool_call(f"old_{index}")
+        history.append(
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [call | {"type": "function"}],
+            }
+        )
+        history.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": "bash: not found"}
+        )
+    history.append(_message("新话题"))
+    runtime.replies.append(_ANSWER)
+    reply = runtime.client.post(_CHAT, json=_body(_CHAT, tools=_RUNNER, messages=history))
+    assert reply.is_success, reply.text
+    assert len(runtime.sent) == 1

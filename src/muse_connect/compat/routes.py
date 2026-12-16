@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import ExitStack
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any, Literal, cast
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from python_multipart import MultipartParser
+from python_multipart.exceptions import MultipartParseError
+from python_multipart.multipart import parse_options_header
 from starlette.requests import ClientDisconnect
 
 from muse_connect.compat.audit import RequestAudit, redacted_log
@@ -30,14 +37,25 @@ from muse_connect.compat.schema import (
 )
 from muse_connect.compat.schema import parse_request as normalize_request
 from muse_connect.compat.sessions import conversation_id, conversation_key
-from muse_connect.compat.tool_validation import compile_tools
+from muse_connect.compat.tool_validation import compile_schema, compile_tools
 from muse_connect.compat.uploads import FileInputs, Form, files_disabled, is_multipart, read_form
 from muse_connect.config import ApiMode, Settings
 from muse_connect.muse.base import MuseError
 from muse_connect.proxy import ProxyRequiredError, ProxyValidationError
 from muse_connect.web.auth import token_matches, verify_admin_request
 
+if TYPE_CHECKING:
+    from muse_connect.media.stt import STTClient
+    from muse_connect.media.tts import TTSClient
+
 _MAX_BODY_BYTES = 20 * 1024 * 1024
+_AUDIO_MAX_FILE_BYTES = 25 * 1024 * 1024
+_AUDIO_MAX_INPUT_CHARS = 4096
+_AUDIO_FORMATS = {
+    "mp3": ("audio/mpeg", ".mp3"),
+    "ogg": ("audio/ogg", ".ogg"),
+    "wav": ("audio/wav", ".wav"),
+}
 _KEEP_ALIVE_SECONDS = 8.0
 _LOG = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@+-]*")
@@ -65,6 +83,8 @@ _ENDPOINTS = [
     "/v1/files/{id}/content",
     "/v1/conversations",
     "/v1/conversations/{id}",
+    "/v1/audio/transcriptions",
+    "/v1/audio/speech",
 ]
 _PRIVATE_CACHE = {"Cache-Control": "private, no-store"}
 
@@ -238,7 +258,20 @@ async def _prepare(
     body = normalize_request(effective, protocol, files)
     body.model.encode("utf-8")
     validators = compile_tools(body.tools) if tools_enabled and settings.api_tool_validation else {}
-    policy = ToolPolicy(body, tools_enabled, validators)
+    output_validator = None
+    if body.response_format.kind == "json_schema" and body.response_format.schema is not None:
+        param = (
+            "text.format.schema"
+            if body.protocol == "responses"
+            else "response_format.json_schema.schema"
+        )
+        output_validator = compile_schema(
+            body.response_format.schema,
+            param=param,
+            message="response_format 的 JSON Schema 无效；请使用 Draft 2020-12 或 Draft 7 及有效的本地引用。",
+            code="invalid_response_format",
+        )
+    policy = ToolPolicy(body, tools_enabled, validators, output_validator)
     target = _target(request, body, raw, settings, owner, keys)
     audit.key, audit.model, audit.mode = target.key, body.model, target.mode
     return policy, target, headers
@@ -320,6 +353,146 @@ async def _conversations(
     return JSONResponse(record.public(settings.api_side_idle_hours))
 
 
+class _AudioForm:
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+        self.fields: dict[str, str] = {}
+        self.path: Path | None = None
+        self._headers: dict[bytes, bytes] = {}
+        self._name = bytearray()
+        self._value = bytearray()
+        self._part_name = b""
+        self._part_file = False
+        self._stream = None
+        self._extension = ".bin"
+        self._bytes = 0
+        self.ended = False
+
+    def part_begin(self) -> None:
+        self._headers = {}
+        self._name.clear()
+        self._value.clear()
+        self._part_name = b""
+        self._part_file = False
+        self._stream = None
+        self._extension = ".bin"
+        self._bytes = 0
+
+    def header_field(self, data: bytes, start: int, end: int) -> None:
+        if len(self._name) + end - start > 8192:
+            raise CompatError("multipart 表单头过大。", code="invalid_multipart")
+        self._name.extend(data[start:end])
+
+    def header_value(self, data: bytes, start: int, end: int) -> None:
+        if len(self._value) + end - start > 8192:
+            raise CompatError("multipart 表单头过大。", code="invalid_multipart")
+        self._value.extend(data[start:end])
+
+    def header_end(self) -> None:
+        self._headers[bytes(self._name).lower()] = bytes(self._value)
+        self._name.clear()
+        self._value.clear()
+
+    def headers_finished(self) -> None:
+        disposition, options = parse_options_header(
+            self._headers.get(b"content-disposition")
+        )
+        name = options.get(b"name", b"")
+        if disposition != b"form-data" or name not in {b"file", b"model", b"language"}:
+            raise CompatError("请提交 file、model、language 表单字段。", code="invalid_multipart")
+        self._part_name = name
+        filename = options.get(b"filename")
+        if name == b"file":
+            if filename is None or self.path is not None:
+                raise CompatError("请在 file 字段上传一个音频文件。", code="invalid_multipart")
+            raw_name = filename.decode("utf-8", errors="replace")
+            leaf = re.split(r"[/\\]", raw_name)[-1]
+            suffix = Path(leaf).suffix.lower()
+            if re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+                self._extension = suffix
+            self.path = self.directory / f"audio{self._extension}"
+            self._stream = self.path.open("wb")
+            self._part_file = True
+        elif filename is not None:
+            raise CompatError("model 和 language 须为文本字段。", code="invalid_multipart")
+
+    def part_data(self, data: bytes, start: int, end: int) -> None:
+        chunk = data[start:end]
+        if self._part_file:
+            self._bytes += len(chunk)
+            if self._bytes > _AUDIO_MAX_FILE_BYTES:
+                raise CompatError("音频文件超过 25 MiB 上限。", 413, "file_too_large")
+            assert self._stream is not None
+            self._stream.write(chunk)
+        else:
+            if len(self._value) + len(chunk) > 512:
+                raise CompatError("model 或 language 字段过长。", code="invalid_multipart")
+            self._value.extend(chunk)
+
+    def part_end(self) -> None:
+        if self._part_file:
+            if self._stream is not None:
+                self._stream.close()
+                self._stream = None
+            self._part_file = False
+            return
+        try:
+            self.fields[self._part_name.decode("ascii")] = self._value.decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            raise CompatError("表单文本字段须为 UTF-8。", code="invalid_multipart") from None
+
+    def end(self) -> None:
+        self.ended = True
+
+
+async def _read_audio_form(request: Request, directory: Path) -> tuple[Path, str, str]:
+    parser = _AudioForm(directory)
+    try:
+        media, options = parse_options_header(request.headers.get("content-type"))
+        boundary = options.get(b"boundary", b"")
+        if media.lower() != b"multipart/form-data" or not (1 <= len(boundary) <= 70):
+            raise CompatError("请使用 multipart/form-data 上传音频。", code="invalid_multipart")
+        multipart = MultipartParser(
+            boundary,
+            {
+                f"on_{name}": getattr(parser, name)
+                for name in (
+                    "part_begin",
+                    "header_field",
+                    "header_value",
+                    "header_end",
+                    "headers_finished",
+                    "part_data",
+                    "part_end",
+                    "end",
+                )
+            },
+        )
+        multipart.logger = logging.Logger(__name__, level=logging.CRITICAL + 1)
+        received = 0
+        limit = _AUDIO_MAX_FILE_BYTES + 1024 * 1024
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > limit:
+                raise CompatError("上传请求体过大。", 413, "request_too_large")
+            multipart.write(chunk)
+        multipart.finalize()
+        if not parser.ended:
+            raise CompatError("请提交有效的 multipart/form-data 表单。", code="invalid_multipart")
+    except (MultipartParseError, ValueError, ClientDisconnect):
+        raise CompatError("请提交有效的 multipart/form-data 表单。", code="invalid_multipart") from None
+    finally:
+        if parser._stream is not None:
+            parser._stream.close()
+    if parser.path is None:
+        raise CompatError("请在 file 字段上传音频文件。", code="invalid_multipart")
+    return (
+        parser.path,
+        parser.fields.get("model", ""),
+        parser.fields.get("language", ""),
+    )
+
+
 def missing_route(path: str) -> JSONResponse:
     protocol: Protocol = "anthropic" if path.partition("/")[0] == "messages" else "openai"
     return _error(CompatError("接口不存在。", 404), protocol)
@@ -345,7 +518,10 @@ async def _stream(
 def public_router(
     engine: CompatEngine,
     created: datetime,
-    resolve: Callable[[str], Awaitable[CompatEngine]] | None = None,
+    resolve: Callable[[str], Any] | None = None,
+    *,
+    stt: STTClient | None = None,
+    tts: TTSClient | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/v1")
     root = engine
@@ -377,6 +553,7 @@ def public_router(
         delegated = False
         failed = True
         headers: dict[str, str] = {}
+        lease_stack = AsyncExitStack()
         try:
             keys = _api_keys(settings)
             if settings.admin_token:
@@ -384,7 +561,11 @@ def public_router(
             fingerprint = _authorize(request, settings, keys)
             root.admit(fingerprint)
             if resolve and action not in ("models", "model", "count"):
-                engine = await resolve(fingerprint)
+                resolved = resolve(fingerprint)
+                if hasattr(resolved, "__aenter__"):
+                    engine = await lease_stack.enter_async_context(resolved)
+                else:
+                    engine = await resolved
             audit = engine.begin(protocol)
             audit.authorized = True
             if action == "models":
@@ -470,8 +651,11 @@ def public_router(
             redacted_log(_LOG, logging.ERROR, "兼容 API 请求处理失败。", protocol)
             return _error(CompatError("兼容 API 处理失败，请检查服务状态。", 500), protocol, headers)
         finally:
-            if not delegated:
-                await engine.finish(audit or engine.begin(protocol), failed)
+            try:
+                if not delegated:
+                    await engine.finish(audit or engine.begin(protocol), failed)
+            finally:
+                await lease_stack.aclose()
 
     @router.get("/models")
     async def list_models(request: Request) -> Response:
@@ -517,6 +701,116 @@ def public_router(
     async def conversation(request: Request, logical_id: str) -> Response:
         return await serve(request, "openai", "conversations", logical_id)
 
+    def audio_authorize(request: Request) -> str:
+        keys = _api_keys(settings)
+        if settings.admin_token:
+            keys.append(settings.admin_token)
+        fingerprint = _authorize(request, settings, keys)
+        root.admit(fingerprint)
+        return fingerprint
+
+    async def transcribe_audio(
+        audio: STTClient, path: Path, model: str, language: str
+    ) -> str:
+        payload = {"model": model or None, "language": language or None}
+        try:
+            parameters = inspect.signature(audio.transcribe).parameters
+        except (TypeError, ValueError):
+            parameters = {}
+        if any(item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()):
+            kwargs = payload
+        else:
+            kwargs = {key: value for key, value in payload.items() if key in parameters}
+        return await audio.transcribe(path, **kwargs)
+
+    @router.post("/audio/transcriptions")
+    async def transcriptions(request: Request) -> Response:
+        try:
+            audio_authorize(request)
+            if stt is None or not stt.is_configured():
+                raise CompatError("语音转写服务未配置。", 503, "stt_not_configured")
+            if not is_multipart(request):
+                raise CompatError(
+                    "请使用 multipart/form-data 上传音频。", code="invalid_multipart"
+                )
+            with TemporaryDirectory(prefix="muse-stt-") as directory:
+                path, model, language = await _read_audio_form(request, Path(directory))
+                try:
+                    text = await transcribe_audio(stt, path, model, language)
+                except CompatError:
+                    raise
+                except (RuntimeError, OSError, ValueError, httpx.HTTPError):
+                    raise CompatError("语音转写失败，请稍后重试。", 502, "stt_failed") from None
+            return JSONResponse({"text": text}, headers=_PRIVATE_CACHE)
+        except CompatError as exc:
+            return _error(exc, "openai")
+
+    @router.post("/audio/speech")
+    async def speech(request: Request) -> Response:
+        try:
+            audio_authorize(request)
+            if tts is None or not tts.is_configured():
+                raise CompatError("语音合成服务未配置。", 503, "tts_not_configured")
+            body = await _json_body(request)
+            text = body.get("input")
+            if not isinstance(text, str) or not text.strip():
+                raise CompatError("请填写 input。", code="invalid_input", param="input")
+            if len(text) > _AUDIO_MAX_INPUT_CHARS:
+                raise CompatError(
+                    "input 最多 4096 个字符。", code="invalid_input", param="input"
+                )
+            model = body.get("model")
+            if model is not None and (not isinstance(model, str) or len(model) > 200):
+                raise CompatError(
+                    "model 须为 200 个字符以内的字符串。",
+                    code="invalid_model",
+                    param="model",
+                )
+            voice = body.get("voice")
+            if voice is not None and (
+                not isinstance(voice, str) or len(voice) > 200 or "\x00" in voice
+            ):
+                raise CompatError(
+                    "voice 须为 200 个字符以内的字符串。",
+                    code="invalid_voice",
+                    param="voice",
+                )
+            fmt = body.get("response_format", "mp3")
+            if not isinstance(fmt, str) or fmt.lower() not in _AUDIO_FORMATS:
+                raise CompatError(
+                    "response_format 仅支持 mp3、ogg 或 wav。",
+                    code="invalid_response_format",
+                    param="response_format",
+                )
+            fmt = fmt.lower()
+            with TemporaryDirectory(prefix="muse-tts-") as directory:
+                try:
+                    path = await tts.synthesize(
+                        text, Path(directory), voice=voice or None, fmt=fmt
+                    )
+                except CompatError:
+                    raise
+                except ValueError:
+                    raise CompatError(
+                        "input 不包含可合成文本。", code="invalid_input", param="input"
+                    ) from None
+                except (RuntimeError, OSError, httpx.HTTPError):
+                    raise CompatError("语音合成失败，请稍后重试。", 502, "tts_failed") from None
+                data = await asyncio.to_thread(path.read_bytes)
+            media_type = _AUDIO_FORMATS[fmt][0]
+            suffix = path.suffix.lower()
+            for mime, expected in (
+                ("audio/mpeg", ".mp3"),
+                ("audio/ogg", ".ogg"),
+                ("audio/wav", ".wav"),
+            ):
+                if suffix == expected:
+                    media_type = mime
+                    break
+            return Response(data, media_type=media_type, headers=_PRIVATE_CACHE)
+        except CompatError as exc:
+            return _error(exc, "openai")
+
     @router.api_route(
         "/{path:path}",
         methods=["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
@@ -530,11 +824,23 @@ def public_router(
 
 def admin_router(
     engine: CompatEngine,
-    resolve: Callable[[Request], Awaitable[CompatEngine]] | None = None,
+    resolve: Callable[[Request], Any] | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/compat")
     root = engine
     settings = engine.settings
+
+    @asynccontextmanager
+    async def selected(request: Request):
+        if resolve is None:
+            yield root
+            return
+        resolved = resolve(request)
+        if hasattr(resolved, "__aenter__"):
+            async with resolved as selected_engine:
+                yield selected_engine
+        else:
+            yield await resolved
 
     @router.get("/status")
     async def status(
@@ -542,7 +848,16 @@ def admin_router(
         page: int | None = Query(default=None, ge=1),
         page_size: int = Query(default=10, ge=1, le=100),
     ) -> dict[str, Any]:
-        engine = await resolve(request) if resolve else root
+        async with selected(request) as engine:
+            return await _status_payload(engine, root, request, page, page_size)
+
+    async def _status_payload(
+        engine: CompatEngine,
+        root_engine: CompatEngine,
+        _request: Request,
+        page: int | None,
+        page_size: int,
+    ) -> dict[str, Any]:
         files = await engine.files.list()
         all_sessions = await engine.sessions.visible()
         total = len(all_sessions)
@@ -569,7 +884,7 @@ def admin_router(
                 "requests_total": engine.requests_total,
                 "active_requests": engine.active_requests,
                 "errors_total": engine.errors_total,
-                "rate_limited_total": root.rate_limited_total,
+                "rate_limited_total": root_engine.rate_limited_total,
                 "retried_total": engine.retried_total,
             },
         }
@@ -586,29 +901,41 @@ def admin_router(
 
     @router.delete("/sessions/{conversation_key}", response_model=None)
     async def delete(conversation_key: str, request: Request) -> dict[str, Any] | JSONResponse:
-        engine = await resolve(request) if resolve else root
-        try:
-            removed = await engine.sessions.delete(conversation_key, settings.api_lock_timeout_sec)
-        except CompatError as exc:
-            return JSONResponse({"detail": str(exc), "muse_action": exc.action}, status_code=exc.status)
-        except (MuseError, ProxyRequiredError, ProxyValidationError, TimeoutError) as exc:
-            error = gateway_error(exc)
-            return JSONResponse({"detail": str(error), "muse_action": error.action}, status_code=error.status)
-        return {"ok": True, "removed": removed, "conversation_key": conversation_key}
+        async with selected(request) as engine:
+            try:
+                removed = await engine.sessions.delete(
+                    conversation_key, settings.api_lock_timeout_sec
+                )
+            except CompatError as exc:
+                return JSONResponse(
+                    {"detail": str(exc), "muse_action": exc.action}, status_code=exc.status
+                )
+            except (MuseError, ProxyRequiredError, ProxyValidationError, TimeoutError) as exc:
+                error = gateway_error(exc)
+                return JSONResponse(
+                    {"detail": str(error), "muse_action": error.action}, status_code=error.status
+                )
+            return {"ok": True, "removed": removed, "conversation_key": conversation_key}
 
     @router.post("/cleanup", response_model=None)
     async def cleanup(request: Request) -> dict[str, Any] | JSONResponse:
-        engine = await resolve(request) if resolve else root
-        try:
-            body = await _json_body(request, optional=True)
-            all_sessions = body.get("all", False)
-            if not isinstance(all_sessions, bool):
-                raise CompatError("all 须为布尔值。")
-        except CompatError as exc:
-            return JSONResponse({"detail": str(exc), "muse_action": exc.action}, status_code=exc.status)
-        removed = await engine.sessions.cleanup(
-            settings.api_side_idle_hours, all_sessions=all_sessions
-        )
-        return {"ok": True, "removed": removed, "files_removed": await engine.files.cleanup()}
+        async with selected(request) as engine:
+            try:
+                body = await _json_body(request, optional=True)
+                all_sessions = body.get("all", False)
+                if not isinstance(all_sessions, bool):
+                    raise CompatError("all 须为布尔值。")
+            except CompatError as exc:
+                return JSONResponse(
+                    {"detail": str(exc), "muse_action": exc.action}, status_code=exc.status
+                )
+            removed = await engine.sessions.cleanup(
+                settings.api_side_idle_hours, all_sessions=all_sessions
+            )
+            return {
+                "ok": True,
+                "removed": removed,
+                "files_removed": await engine.files.cleanup(),
+            }
 
     return router

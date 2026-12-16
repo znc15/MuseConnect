@@ -110,7 +110,6 @@ def test_policy_resolves_paths_and_blocks_traversal_and_symlink_escapes(workspac
         "where python",
         "whoami",
         "uname -a",
-        "env",
         "stat file",
         "file root",
         "tree .",
@@ -133,8 +132,6 @@ def test_policy_resolves_paths_and_blocks_traversal_and_symlink_escapes(workspac
         "cargo -V",
         "go version",
         "rustc --version",
-        "pytest -q",
-        "uv run pytest -q",
         "ruff check .",
         "mypy src",
         "tsc --noEmit -p tsconfig.json",
@@ -149,6 +146,9 @@ def test_readonly_command_allowlist(workspace, command):
     [
         "",
         "  ",
+        "env",
+        "pytest -q",
+        "uv run pytest -q",
         "ls | cat",
         "ls;echo ok",
         "ls && echo ok",
@@ -316,6 +316,27 @@ def test_secret_redaction(workspace):
     assert cleaned.count("[REDACTED]") == 7
     assert "demo" not in cleaned
     assert "https://proxy-user:[REDACTED]@proxy.example:8888" in cleaned
+
+    env_text = (
+        "ADMIN_TOKEN=admin-demo ADMIN_TOKEN=x "
+        "API_KEYS=key-demo FOO_SECRET=secret-demo BAR_TOKEN=token-demo "
+        "CUSTOM_API_KEY=api-demo DB_PASSWORD=pass-demo HATCH_SESS=sess-demo "
+        'QUOTED_SECRET="quoted-demo value"'
+    )
+    redacted = SecurityPolicy(workspace).redact_secrets(env_text)
+    assert all(
+        marker not in redacted
+        for marker in (
+            "admin-demo",
+            "key-demo",
+            "secret-demo",
+            "token-demo",
+            "api-demo",
+            "pass-demo",
+            "sess-demo",
+            "quoted-demo",
+        )
+    )
 
 
 def test_parser_holds_every_partial_tag_in_character_stream():

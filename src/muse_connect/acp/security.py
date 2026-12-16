@@ -33,7 +33,6 @@ _READ_COMMANDS = frozenset(
         "where",
         "whoami",
         "uname",
-        "env",
         "stat",
         "file",
         "tree",
@@ -50,7 +49,22 @@ _GIT_REF_QUERIES = ("--contains", "--no-contains", "--merged", "--no-merged", "-
 _SYSTEM_MANAGERS = frozenset({"brew", "apt", "apt-get", "yum", "dnf", "choco", "winget", "scoop"})
 _FAKE_IP = ipaddress.IPv4Network("198.18.0.0/15")
 _SECRET_PATTERNS = (
-    (re.compile(r"(\bhatch_sess=[ \t]*[\"']?)[^\s;\"',&]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"(\bhatch_sess[ \t]*=[ \t]*)"
+            r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s;\"',&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r"(\b[A-Za-z0-9_]*(?:SECRET|TOKEN|API_KEYS?|PASSWORD|COOKIE)\b[\"']?[ \t]*[=:][ \t]*)"
+            r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s;\"',&]+)",
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
     (
         re.compile(
             r"(\bAuthorization[\"']?[ \t]*:[ \t]*[\"']?Bearer[ \t]+)[^\s\"',;]+", re.IGNORECASE
@@ -268,10 +282,6 @@ class SecurityPolicy:
             return True
         if name == "git":
             return _readonly_git(args)
-        if name == "pytest" or (name == "uv" and args[:2] == ["run", "pytest"]):
-            return not _has_options(
-                args, "--basetemp", "--cache-clear", "--junitxml", "--junit-xml", "--log-file"
-            )
         if name in _VERSION_COMMANDS:
             return args in (["--version"], ["-V"]) or (
                 name in {"npm", "uv", "go"} and args == ["version"]

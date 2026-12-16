@@ -169,10 +169,13 @@ def test_auth_missing_or_wrong_has_protocol_error(runtime: Harness, path: str) -
 def test_no_configured_keys_requires_loopback(tmp_path: Path, host: str, status: int) -> None:
     app = build_runtime(isolated_settings(tmp_path, ADMIN_TOKEN="", API_KEYS=" \n, , "))
     with TestClient(app, client=(host, 50500)) as client:
-        response = client.get("/v1/models", headers={"X-Forwarded-For": "127.0.0.1"})
-    assert response.status_code == status
+        proxied = client.get("/v1/models", headers={"X-Forwarded-For": "127.0.0.1"})
+        direct = client.get("/v1/models")
+    assert proxied.status_code == 403
+    assert "API_KEYS" in proxied.json()["error"]["message"]
+    assert direct.status_code == status
     if status == 403:
-        assert "API_KEYS" in response.json()["error"]["message"]
+        assert "API_KEYS" in direct.json()["error"]["message"]
 
 
 def test_models_list_is_a_superset_and_missing_v1_is_json(runtime: Harness) -> None:
@@ -552,6 +555,8 @@ def test_tool_call_round_trip_sends_tool_result_without_repeating_history(
         assert "web_search" not in runtime.sent[0][0]
     assert "JSON Schema:" in runtime.sent[0][0] and "等待客户端返回实际结果" in runtime.sent[0][0]
 
+    # tool_choice=required applies to every turn; the model must call a tool again.
+    runtime.replies.append(_CALL)
     two = runtime.client.post(path, json=body)
     assert two.status_code == 200, two.text
     assert one.headers["x-muse-session-id"] == two.headers["x-muse-session-id"]

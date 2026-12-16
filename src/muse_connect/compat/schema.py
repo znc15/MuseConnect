@@ -6,7 +6,7 @@ import base64
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any, Literal
 
@@ -80,8 +80,20 @@ def digest(value: Any) -> str:
     return sha256(json_text(value).encode("utf-8")).hexdigest()
 
 
-def estimate_tokens(characters: int) -> int:
-    return max(1, (characters + 3) // 4)
+def estimate_tokens(value: int | str) -> int:
+    if isinstance(value, str):
+        ascii_count = sum(1 for char in value if ord(char) < 128)
+        other = len(value) - ascii_count
+        return max(1, math.ceil(ascii_count / 4 + other / 1.5))
+    return max(1, (value + 3) // 4)
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseFormat:
+    kind: Literal["text", "json_object", "json_schema"] = "text"
+    name: str = ""
+    schema: dict[str, Any] | bool | None = None
+    strict: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +178,7 @@ class CompatRequest:
     include_usage: bool
     parallel_tool_calls: bool = True
     context: tuple[str, ...] = ()
+    response_format: ResponseFormat = field(default_factory=ResponseFormat)
 
     @property
     def leading_system_count(self) -> int:
@@ -421,6 +434,55 @@ def _parse_tools(value: Any, protocol: Protocol) -> tuple[CompatTool, ...]:
     return tuple(tools)
 
 
+def _response_format(value: Any, field_name: str) -> ResponseFormat:
+    if value is None:
+        return ResponseFormat()
+    data = _object(value, field_name)
+    kind = data.get("type", "text")
+    if kind == "text":
+        return ResponseFormat()
+    if kind == "json_object":
+        return ResponseFormat("json_object")
+    if kind != "json_schema":
+        raise CompatError(
+            f"{field_name} 类型仅支持 text、json_object 或 json_schema。",
+            code="invalid_response_format",
+            param=field_name,
+        )
+    spec = data.get("json_schema")
+    if isinstance(spec, dict):
+        source, prefix = spec, f"{field_name}.json_schema"
+    elif "schema" in data or "name" in data:
+        source, prefix = data, field_name
+    else:
+        raise CompatError(
+            f"{field_name}.json_schema 须为对象。",
+            code="invalid_response_format",
+            param=f"{field_name}.json_schema",
+        )
+    name = source.get("name")
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or len(name.strip()) > 64
+        or not name.strip().isprintable()
+    ):
+        raise CompatError(
+            f"{prefix}.name 须为 1 至 64 个字符的名称。",
+            code="invalid_response_format",
+            param=f"{prefix}.name",
+        )
+    schema = source.get("schema")
+    if not isinstance(schema, (dict, bool)):
+        raise CompatError(
+            f"{prefix}.schema 须为 JSON Schema 对象或布尔值。",
+            code="invalid_response_format",
+            param=f"{prefix}.schema",
+        )
+    strict = _flag(source.get("strict", False), "strict")
+    return ResponseFormat("json_schema", name.strip(), schema, strict)
+
+
 def _tool_choice(value: Any, tools: tuple[CompatTool, ...]) -> ToolChoice:
     if isinstance(value, dict):
         kind = value.get("type")
@@ -484,8 +546,18 @@ def parse_request(
             isinstance(choice, dict)
             and _flag(choice.get("disable_parallel_tool_use", False), "disable_parallel_tool_use")
         )
+        response_format = ResponseFormat()
     else:
         parallel = _flag(body.get("parallel_tool_calls", True), "parallel_tool_calls")
+        if protocol == "responses":
+            text = body.get("text")
+            if text is not None and not isinstance(text, dict):
+                raise CompatError("text 须为对象。", param="text")
+            response_format = _response_format(
+                text.get("format") if isinstance(text, dict) else None, "text.format"
+            )
+        else:
+            response_format = _response_format(body.get("response_format"), "response_format")
     return CompatRequest(
         protocol,
         model,
@@ -498,4 +570,5 @@ def parse_request(
         isinstance(options, dict) and options.get("include_usage") is True,
         parallel,
         files.context,
+        response_format,
     )

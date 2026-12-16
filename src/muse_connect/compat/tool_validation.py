@@ -21,69 +21,73 @@ _DRAFTS = {
 _REFS = ("$ref", "$dynamicRef", "$recursiveRef")
 
 
-def compile_tools(tools: tuple[CompatTool, ...]) -> dict[str, Validator]:
-    result: dict[str, Validator] = {}
-    for tool in tools:
-        try:
-            schema = tool.schema
-            uri = schema.get("$schema") if isinstance(schema, dict) else None
-            if uri is None and not (isinstance(schema, dict) and "$schema" in schema):
-                validator, specification = Draft202012Validator, DRAFT202012
-            else:
-                validator, specification = _DRAFTS[uri.rstrip("#")]
-            validator.check_schema(schema)
-            root = specification.create_resource(schema)
-            registry: Registry[Any] = Registry()  # The default retriever denies external lookups.
-            resolver = registry.resolver_with_root(root)
-            pending = [(root, resolver)]
-            checked: set[int] = set()
-            while pending:
-                resource, scope = pending.pop()
-                contents = resource.contents
-                if id(contents) in checked:
-                    continue
-                checked.add(id(contents))
-                if isinstance(contents, dict):
-                    for key in _REFS:
-                        if key not in contents:
-                            continue
-                        ref = contents[key]
-                        if not isinstance(ref, str) or not ref.startswith("#"):
-                            raise ValueError
-                        target = scope.lookup(ref)
-                        # Pointers can also name schemas outside standard $defs/definitions.
-                        if not isinstance(target.contents, (dict, bool)):
-                            raise ValueError
-                        if id(target.contents) not in checked:
-                            validator.check_schema(target.contents)
-                        pending.append(
-                            (
-                                Resource.from_contents(
-                                    target.contents, default_specification=specification
-                                ),
-                                target.resolver,
-                            )
+def compile_schema(
+    schema: dict[str, Any] | bool,
+    *,
+    param: str,
+    message: str = "工具 JSON Schema 无效；请使用 Draft 2020-12 或 Draft 7 及有效的本地引用。",
+    code: str = "invalid_tool_schema",
+) -> Validator:
+    try:
+        uri = schema.get("$schema") if isinstance(schema, dict) else None
+        if uri is None and not (isinstance(schema, dict) and "$schema" in schema):
+            validator, specification = Draft202012Validator, DRAFT202012
+        else:
+            validator, specification = _DRAFTS[uri.rstrip("#")]
+        validator.check_schema(schema)
+        root = specification.create_resource(schema)
+        registry: Registry[Any] = Registry()  # The default retriever denies external lookups.
+        resolver = registry.resolver_with_root(root)
+        pending = [(root, resolver)]
+        checked: set[int] = set()
+        while pending:
+            resource, scope = pending.pop()
+            contents = resource.contents
+            if id(contents) in checked:
+                continue
+            checked.add(id(contents))
+            if isinstance(contents, dict):
+                for key in _REFS:
+                    if key not in contents:
+                        continue
+                    ref = contents[key]
+                    if not isinstance(ref, str) or not ref.startswith("#"):
+                        raise ValueError
+                    target = scope.lookup(ref)
+                    # Pointers can also name schemas outside standard $defs/definitions.
+                    if not isinstance(target.contents, (dict, bool)):
+                        raise ValueError
+                    if id(target.contents) not in checked:
+                        validator.check_schema(target.contents)
+                    pending.append(
+                        (
+                            Resource.from_contents(
+                                target.contents, default_specification=specification
+                            ),
+                            target.resolver,
                         )
-                pending.extend(
-                    (child, scope.in_subresource(child)) for child in resource.subresources()
-                )
-            result[tool.name] = validator(schema, registry=registry)
-        except (
-            AttributeError,
-            TypeError,
-            KeyError,
-            ValueError,
-            RecursionError,
-            SchemaError,
-            CannotDetermineSpecification,
-            Unresolvable,
-        ):
-            raise CompatError(
-                "工具 JSON Schema 无效；请使用 Draft 2020-12 或 Draft 7 及有效的本地引用。",
-                code="invalid_tool_schema",
-                param=tool.param,
-            ) from None
-    return result
+                    )
+            pending.extend(
+                (child, scope.in_subresource(child)) for child in resource.subresources()
+            )
+        return validator(schema, registry=registry)
+    except (
+        AttributeError,
+        TypeError,
+        KeyError,
+        ValueError,
+        RecursionError,
+        SchemaError,
+        CannotDetermineSpecification,
+        Unresolvable,
+    ):
+        raise CompatError(message, code=code, param=param) from None
+
+
+def compile_tools(tools: tuple[CompatTool, ...]) -> dict[str, Validator]:
+    return {
+        tool.name: compile_schema(tool.schema, param=tool.param) for tool in tools
+    }
 
 
 class InvalidToolReply(Exception):
@@ -98,7 +102,7 @@ class InvalidToolReply(Exception):
         )
 
 
-def violations(validator: Validator, arguments: dict[str, Any]) -> list[str]:
+def violations(validator: Validator, arguments: Any) -> list[str]:
     try:
         return list(
             dict.fromkeys(
