@@ -60,6 +60,13 @@ def _safe_filename(name: str, fallback: str = "attachment") -> str:
     return cleaned or fallback
 
 
+def _split_text(text: str, limit: int) -> list[str]:
+    try:
+        return split_message(text, limit)
+    except ValueError:
+        return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
 class LineAdapter(ChannelAdapter):
     """LINE Messaging API adapter (HMAC-SHA256 webhook + Reply/Push API)."""
 
@@ -179,10 +186,10 @@ class LineAdapter(ChannelAdapter):
         mime = resp.headers.get("content-type", "application/octet-stream").split(";")[0].strip()
         ext = mimetypes.guess_extension(mime) or ""
         clean_name = _safe_filename(filename or f"{uuid4().hex}{ext}")
-        dest_dir = self._settings.media_dir / "line"
+        dest_dir = self._settings.media_dir
         dest_dir.mkdir(parents=True, exist_ok=True)
-        target = dest_dir / f"{uuid4().hex}_{clean_name}"
-        target.write_bytes(resp.content)
+        target = dest_dir / f"line_{uuid4().hex}_{clean_name}"
+        await asyncio.to_thread(target.write_bytes, resp.content)
         return Attachment(
             kind=kind,
             filename=clean_name,
@@ -343,9 +350,11 @@ class LineAdapter(ChannelAdapter):
 
     async def send(self, message: OutboundMessage) -> str | None:
         items: list[dict[str, Any]] = []
-        if message.text.strip():
-            for chunk in split_message(message.text, _TEXT_LIMIT):
+        has_text = bool(message.text.strip())
+        if has_text:
+            for chunk in _split_text(message.text, _TEXT_LIMIT):
                 items.append({"type": "text", "text": chunk})
+        unsupported: list[str] = []
         for att in message.attachments:
             if att.url and att.url.startswith("https://"):
                 if att.kind == AttachmentKind.IMAGE:
@@ -358,6 +367,22 @@ class LineAdapter(ChannelAdapter):
                     )
                 else:
                     items.append({"type": "text", "text": f"[{att.filename}] {att.url}"})
+            else:
+                unsupported.append(att.filename or "未命名附件")
+                logger.warning(
+                    "LINE attachment %s cannot be sent directly without a public https:// URL",
+                    att.filename or "(unnamed)",
+                )
+        if not has_text and unsupported:
+            items.append(
+                {
+                    "type": "text",
+                    "text": (
+                        f"无法直接发送本地附件：{'、'.join(unsupported)}。"
+                        "LINE 需要可公网访问的 https:// 链接。"
+                    ),
+                }
+            )
 
         # LINE allows up to 5 message objects per API request
         for start in range(0, len(items), 5):

@@ -114,6 +114,8 @@ def _message_payload(text: str, reply_to: str | None = None) -> dict[str, Any]:
 
 class DiscordAdapter(ChannelAdapter):
     channel_type = ChannelType.DISCORD
+    supports_reactions = True
+    supports_typing_heartbeat = True
 
     def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         super().__init__()

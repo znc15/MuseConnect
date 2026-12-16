@@ -287,25 +287,28 @@ async def test_onebot_cq_and_array_messages_download_and_resolve_media(tmp_path,
     ]
 
 
-async def test_onebot_remote_tokenless_peer_does_not_read_local_files(tmp_path):
+async def test_onebot_remote_tokenless_peer_is_rejected_and_authorized_peer_keeps_constraints(
+    tmp_path,
+):
     settings = _settings(tmp_path)
     adapter = OneBotV11Adapter(settings)
+    rejected = _Socket(peer="192.0.2.10")
+    await adapter.handle_reverse_ws(rejected)
+    assert rejected.closed == [1008] and not adapter.status().connected
+
+    secured = _settings(tmp_path, ONEBOT_ACCESS_TOKEN="relay-token")
+    adapter = OneBotV11Adapter(secured)
     messages = asyncio.Queue()
     adapter.set_inbound_handler(messages.put)
-    private_file = tmp_path / "private.txt"
-    private_file.write_text("private data", encoding="utf-8")
-    async with _reverse(adapter, _Socket(peer="192.0.2.10")) as socket:
-        socket.feed(
-            _qq_inbound(
-                [
-                    {"type": "file", "data": {"url": private_file.as_uri()}},
-                    {"type": "text", "data": {"text": "keep this message"}},
-                ]
-            )
-        )
+    socket = _Socket(
+        peer="192.0.2.10",
+        headers={"Authorization": "Bearer relay-token", "X-Self-ID": "99"},
+    )
+    async with _reverse(adapter, socket):
+        socket.feed(_qq_inbound([{"type": "text", "data": {"text": "keep this message"}}]))
         message = await asyncio.wait_for(messages.get(), 2)
         assert message.text == "keep this message" and message.attachments == []
-    assert not settings.media_dir.exists()
+    assert not secured.media_dir.exists()
 
 
 async def test_onebot_correlates_private_and_group_echoes_out_of_order(tmp_path):

@@ -59,6 +59,13 @@ def _safe_filename(name: str, fallback: str = "attachment") -> str:
     return cleaned or fallback
 
 
+def _split_text(text: str, limit: int) -> list[str]:
+    try:
+        return split_message(text, limit)
+    except ValueError:
+        return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
 class WhatsAppAdapter(ChannelAdapter):
     """Meta WhatsApp Cloud API adapter (webhook + Graph API)."""
 
@@ -201,10 +208,10 @@ class WhatsAppAdapter(ChannelAdapter):
         mime = mime_hint or resp.headers.get("content-type", "application/octet-stream").split(";")[0]
         ext = mimetypes.guess_extension(mime) or ""
         clean_name = _safe_filename(filename or f"{uuid4().hex}{ext}")
-        dest_dir = self._settings.media_dir / "whatsapp"
+        dest_dir = self._settings.media_dir
         dest_dir.mkdir(parents=True, exist_ok=True)
-        target = dest_dir / f"{uuid4().hex}_{clean_name}"
-        target.write_bytes(resp.content)
+        target = dest_dir / f"whatsapp_{uuid4().hex}_{clean_name}"
+        await asyncio.to_thread(target.write_bytes, resp.content)
         return Attachment(
             kind=kind,
             filename=clean_name,
@@ -224,11 +231,12 @@ class WhatsAppAdapter(ChannelAdapter):
             return 404, {"detail": "WhatsApp 渠道未启用。"}
 
         app_secret = self._settings.whatsapp_app_secret.strip()
-        if app_secret:
-            lowered = {k.lower(): v for k, v in headers.items()}
-            sig = lowered.get("x-hub-signature-256", "")
-            if not verify_whatsapp_signature(app_secret, raw_body, sig):
-                return 403, {"detail": "WhatsApp Webhook 签名校验失败。"}
+        if not app_secret:
+            return 403, {"detail": "WhatsApp Webhook 未配置 App Secret，已拒绝请求。"}
+        lowered = {k.lower(): v for k, v in headers.items()}
+        sig = lowered.get("x-hub-signature-256", "")
+        if not verify_whatsapp_signature(app_secret, raw_body, sig):
+            return 403, {"detail": "WhatsApp Webhook 签名校验失败。"}
 
         try:
             body = json.loads(raw_body)
@@ -331,7 +339,7 @@ class WhatsAppAdapter(ChannelAdapter):
         path = Path(att.local_path)
         if not path.is_file():
             return None
-        raw = path.read_bytes()
+        raw = await asyncio.to_thread(path.read_bytes)
         if len(raw) > _MAX_MEDIA_BYTES:
             return None
         filename = _safe_filename(att.filename or path.name)
@@ -377,7 +385,7 @@ class WhatsAppAdapter(ChannelAdapter):
     async def send(self, message: OutboundMessage) -> str | None:
         sent_id: str | None = None
         if message.text.strip():
-            for chunk in split_message(message.text, _TEXT_LIMIT):
+            for chunk in _split_text(message.text, _TEXT_LIMIT):
                 payload: dict[str, Any] = {
                     "messaging_product": "whatsapp",
                     "recipient_type": "individual",

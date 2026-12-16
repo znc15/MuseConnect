@@ -585,7 +585,7 @@ class ProxyManager:
         ) -> ProxyProbeResult:
             try:
                 proxy_url = resolve_proxy_for_config(config, scope, target_url=url)
-                if proxy_url is None and self.proxy_only:
+                if proxy_url is None and config.proxy_only:
                     raise ProxyRequiredError("当前已开启「仅走代理」模式，已拦截直连探测。")
             except ProxyRequiredError as exc:
                 return ProxyProbeResult(

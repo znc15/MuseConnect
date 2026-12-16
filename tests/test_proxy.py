@@ -718,13 +718,19 @@ def test_proxy_api_state_masking_validation_and_connectivity(tmp_path, monkeypat
             assert all(
                 r["via_proxy"] and r["proxy_masked"] == _GLOBAL_MASKED for r in report["results"]
             )
-        assert client.post("/api/proxy/test", content="null").json()["ok"]
+        assert (
+            client.post(
+                "/api/proxy/test",
+                content="null",
+                headers={"Content-Type": "application/json"},
+            ).json()["ok"]
+        )
         assert len(probe_hits) == 9 and all(proxy == _GLOBAL for _, proxy in probe_hits)
         assert all(call.kwargs["trust_env"] is False for call in factory.call_args_list)
         direct_candidate = client.post("/api/proxy/test", json={"enabled": False})
-        assert direct_candidate.status_code == 200 and direct_candidate.json()["ok"] is False
-        assert all("拦截直连探测" in r["detail"] for r in direct_candidate.json()["results"])
-        assert len(probe_hits) == 9
+        assert direct_candidate.status_code == 200 and direct_candidate.json()["ok"] is True
+        assert all(not r["via_proxy"] for r in direct_candidate.json()["results"])
+        assert len(probe_hits) == 12
 
         other = client.post("/api/proxy/test", json={"enabled": True, "default_proxy": _CUSTOM})
         assert other.json()["ok"] and other.json()["results"][0]["proxy_masked"] == _CUSTOM_MASKED
@@ -734,7 +740,11 @@ def test_proxy_api_state_masking_validation_and_connectivity(tmp_path, monkeypat
             client.put("/api/proxy", json=bad_url),
             client.post("/api/proxy/test", json=bad_url),
             client.put("/api/proxy", json={"default_proxy": _GLOBAL}),
-            client.post("/api/proxy/test", content='{"unparseable":'),
+            client.post(
+                "/api/proxy/test",
+                content='{"unparseable":',
+                headers={"Content-Type": "application/json"},
+            ),
         ]
         assert all(
             response.status_code == 400 and "detail" in response.json() for response in validation

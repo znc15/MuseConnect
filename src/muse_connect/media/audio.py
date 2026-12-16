@@ -11,7 +11,9 @@ _AUDIO_ARGS = {
     "ogg": ("-c:a", "libopus", "-b:a", "32k"),
     "wav": ("-ar", "16000", "-ac", "1"),
     "mp3": ("-c:a", "libmp3lame", "-q:a", "4"),
+    "amr": ("-ar", "8000", "-ac", "1", "-c:a", "libopencore_amrnb", "-b:a", "12.2k"),
 }
+_CONVERT_TIMEOUT_SEC = 30.0
 
 
 def ffmpeg_available() -> bool:
@@ -46,12 +48,20 @@ async def convert_audio(src: Path, dst_ext: str, *, output_dir: Path | None = No
         raise RuntimeError(f"Could not start ffmpeg: {exc}") from exc
 
     try:
-        _, stderr = await process.communicate()
+        _, stderr = await asyncio.wait_for(process.communicate(), timeout=_CONVERT_TIMEOUT_SEC)
     except asyncio.CancelledError:
         with suppress(ProcessLookupError):
             process.kill()
         await process.communicate()
         raise
+    except TimeoutError as exc:
+        with suppress(ProcessLookupError):
+            process.kill()
+        with suppress(Exception):
+            await process.communicate()
+        raise RuntimeError(
+            f"ffmpeg timed out converting {src.name} to {extension}."
+        ) from exc
     if process.returncode != 0:
         detail = stderr.decode(errors="replace").strip()[-1000:]
         raise RuntimeError(

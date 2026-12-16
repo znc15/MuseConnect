@@ -168,12 +168,49 @@ def split_message(text: str, max_len: int) -> list[str]:
     return chunks
 
 
+_SLACK_FENCE = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\r\n]*\n.*?(?:^ {0,3}\1[^\r\n]*$|\Z)")
+_SLACK_CODE = re.compile(r"`+[^`\n]+?`+")
+_SLACK_LINK = re.compile(r"\[([^\]\r\n]+)\]\((https?://[^()\s]+)\)")
+_SLACK_BOLD = re.compile(r"\*\*([^*\r\n]+?)\*\*")
+
+
+def _slack_mrkdwn_prose(text: str) -> str:
+    spans: list[str] = []
+
+    def stash(match: re.Match[str]) -> str:
+        spans.append(match.group(0))
+        return f"\x00{len(spans) - 1}\x00"
+
+    protected = _SLACK_CODE.sub(stash, text)
+    protected = _SLACK_LINK.sub(lambda m: f"<{m.group(2)}|{m.group(1)}>", protected)
+    protected = _SLACK_BOLD.sub(lambda m: f"*{m.group(1)}*", protected)
+    for index, code in enumerate(spans):
+        protected = protected.replace(f"\x00{index}\x00", code)
+    return protected
+
+
+def markdown_to_slack_mrkdwn(text: str) -> str:
+    """Convert basic Markdown to Slack mrkdwn while leaving code blocks untouched."""
+    parts: list[str] = []
+    position = 0
+    for match in _SLACK_FENCE.finditer(text):
+        if match.start() > position:
+            parts.append(_slack_mrkdwn_prose(text[position : match.start()]))
+        parts.append(match.group(0))
+        position = match.end()
+    if position < len(text):
+        parts.append(_slack_mrkdwn_prose(text[position:]))
+    return "".join(parts)
+
+
 def format_for_channel(text: str, channel: ChannelType) -> list[str]:
     cleaned = strip_muse_placeholders(text)
     if not cleaned.strip():
         return []
     if channel == ChannelType.TELEGRAM:
         return split_telegram_markdown(cleaned, limit=_LIMITS[channel])
+    if channel == ChannelType.SLACK:
+        return [markdown_to_slack_mrkdwn(cleaned)]
     if channel in PLAIN_TEXT_CHANNELS:
         plain = markdown_to_plain_text(cleaned)
         if not plain.strip():

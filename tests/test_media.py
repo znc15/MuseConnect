@@ -72,6 +72,7 @@ async def _multipart(request: httpx.Request) -> dict:
         ("ogg", ("-c:a", "libopus", "-b:a", "32k")),
         ("wav", ("-ar", "16000", "-ac", "1")),
         ("mp3", ("-c:a", "libmp3lame", "-q:a", "4")),
+        ("amr", ("-ar", "8000", "-ac", "1", "-c:a", "libopencore_amrnb", "-b:a", "12.2k")),
     ],
 )
 async def test_convert_audio_uses_platform_codec(tmp_path, monkeypatch, ext, codec_args):
@@ -81,7 +82,7 @@ async def test_convert_audio_uses_platform_codec(tmp_path, monkeypatch, ext, cod
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", spawn)
 
-    src = tmp_path / "voice.amr"
+    src = tmp_path / ("voice.ogg" if ext == "amr" else "voice.amr")
     directory = tmp_path / "converted"
     result = await audio.convert_audio(src, ext, output_dir=directory)
 
@@ -125,6 +126,19 @@ async def test_convert_audio_surfaces_ffmpeg_stderr(tmp_path, monkeypatch):
         await audio.convert_audio(tmp_path / "voice.slk", "wav")
 
 
+async def test_convert_audio_times_out_and_kills_ffmpeg(tmp_path, monkeypatch):
+    async def communicate():
+        await asyncio.sleep(5)
+
+    process = Mock(returncode=0, communicate=AsyncMock(side_effect=communicate))
+    monkeypatch.setattr(audio, "ffmpeg_available", lambda: True)
+    monkeypatch.setattr(audio, "_CONVERT_TIMEOUT_SEC", 0.01)
+    monkeypatch.setattr(audio.asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    with pytest.raises(RuntimeError, match="timed out"):
+        await audio.convert_audio(tmp_path / "voice.ogg", "amr", output_dir=tmp_path)
+    process.kill.assert_called_once()
+
+
 async def test_convert_audio_cancellation_reaps_ffmpeg(tmp_path, monkeypatch):
     entered = asyncio.Event()
 
@@ -146,15 +160,41 @@ async def test_convert_audio_cancellation_reaps_ffmpeg(tmp_path, monkeypatch):
     assert process.communicate.await_count == 2
 
 
-@pytest.mark.parametrize("missing", ["STT_API_BASE_URL", "STT_API_KEY"])
-async def test_unconfigured_stt_fails_before_opening_audio_or_http(tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"STT_API_BASE_URL": "  "},
+        {"STT_API_BASE_URL": "https://api.openai.com/v1", "STT_API_KEY": "  "},
+    ],
+)
+async def test_unconfigured_stt_fails_before_opening_audio_or_http(
+    tmp_path, monkeypatch, overrides
+):
     client_factory = Mock()
     monkeypatch.setattr(stt.httpx, "AsyncClient", client_factory)
-    client = stt.STTClient(_settings(tmp_path, **{missing: "  "}))
+    client = stt.STTClient(_settings(tmp_path, **overrides))
     assert client.is_configured() is False
     with pytest.raises(RuntimeError, match="STT is not configured"):
         await client.transcribe(tmp_path / "missing.wav")
     client_factory.assert_not_called()
+
+
+async def test_custom_stt_can_run_keyless_without_authorization_header(tmp_path, monkeypatch):
+    src = tmp_path / "voice.wav"
+    src.write_bytes(b"wave-data")
+
+    async def respond(request):
+        assert "authorization" not in request.headers
+        fields = await _multipart(request)
+        assert fields["file"].get_payload(decode=True) == b"wave-data"
+        return httpx.Response(200, json={"text": "local whisper"})
+
+    _mock_http(monkeypatch, respond)
+    client = stt.STTClient(
+        _settings(tmp_path, STT_API_BASE_URL="http://127.0.0.1:8000/v1", STT_API_KEY="")
+    )
+    assert client.is_configured() is True
+    assert await client.transcribe(src) == "local whisper"
 
 
 async def test_stt_sends_authenticated_multipart_and_proxy(tmp_path, monkeypatch):
@@ -357,7 +397,8 @@ async def test_tts_registry_resolves_current_settings(tmp_path, monkeypatch):
         label = "Test"
         default_model = "test-model"
 
-        async def write_audio(self, text, output, *, voice):
+        async def write_audio(self, text, output, *, voice, fmt="mp3"):
+            assert fmt == "mp3"
             output.write_bytes(f"{voice}: {text}".encode())
             return output
 

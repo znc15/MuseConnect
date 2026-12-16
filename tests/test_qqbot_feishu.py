@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import logging
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from email import policy
@@ -150,7 +151,7 @@ def _qq_key() -> Ed25519PrivateKey:
 
 
 def _qq_signed(body: bytes) -> dict[str, str]:
-    timestamp = "1725442341"
+    timestamp = str(int(time.time()))
     return {
         "x-Signature-eD25519": _qq_key().sign(timestamp.encode() + body).hex(),
         "X-Signature-TimeStamp": timestamp,
@@ -258,6 +259,29 @@ async def test_token_cache_refresh_is_lock_protected(
     assert all(client.is_closed for client in http.clients)
 
 
+async def test_qq_webhook_rejects_signature_oracle_and_stale_timestamp(
+    tmp_path: Path,
+) -> None:
+    adapter = QQBotAdapter(_settings(tmp_path))
+    forged = _json({"op": 0, "t": "C2C_MESSAGE_CREATE", "d": {"id": "forged"}})
+    for token in (forged.decode(), '{"op":0}', "a b", "x" * 129, ""):
+        code, _ = await adapter.handle_webhook(
+            _json({"op": 13, "d": {"plain_token": token, "event_ts": "1725442341"}}), {}
+        )
+        assert code == 400
+    for ts in ("abc", "-1", "1" * 21, ""):
+        code, _ = await adapter.handle_webhook(
+            _json({"op": 13, "d": {"plain_token": "safe-token", "event_ts": ts}}), {}
+        )
+        assert code == 400
+    stale = str(int(time.time()) - 600)
+    headers = {
+        "X-Signature-Ed25519": _qq_key().sign(stale.encode() + forged).hex(),
+        "X-Signature-Timestamp": stale,
+    }
+    assert await adapter.handle_webhook(forged, headers) == (401, {"error": "invalid signature"})
+
+
 async def test_qq_signed_webhook_challenge_dispatch_and_dedup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -271,12 +295,12 @@ async def test_qq_signed_webhook_challenge_dispatch_and_dedup(
         assert adapter.status().connected
         assert adapter.status().detail == "Webhook 模式已就绪 (/webhooks/qq-bot)"
         assert adapter._ws_task is None
-        challenge = {"plain_token": "确认-abc", "event_ts": "1725442341"}
+        challenge = {"plain_token": "challenge-abc", "event_ts": str(int(time.time()))}
         code, result = await adapter.handle_webhook(_json({"op": 13, "d": challenge}), {})
         assert code == 200 and result["plain_token"] == challenge["plain_token"]
         _qq_key().public_key().verify(
             bytes.fromhex(result["signature"]),
-            "1725442341确认-abc".encode(),
+            (challenge["event_ts"] + challenge["plain_token"]).encode(),
         )
         assert (await adapter.handle_webhook(b'{"op":13,"d":[]}', {}))[0] == 400
         private = _json(_qq_event("p1"))
@@ -758,15 +782,13 @@ async def test_feishu_webhook_challenge_verification_and_encrypted_event(
             {"error": "invalid signature"},
         )
         assert await adapter.handle_webhook(encrypted, signature) == (200, {"ok": True})
-        assert await adapter.handle_webhook(
-            _encrypt(_feishu_event("token-auth", private=True)), {}
-        ) == (
-            200,
-            {"ok": True},
+        assert await adapter.handle_webhook(_encrypt(_feishu_event("token-auth", private=True)), {}) == (
+            401,
+            {"error": "invalid signature"},
         )
         first = await _take(events)
         assert first.message_id == "encrypted" and "token" not in first.raw["header"]
-        assert (await _take(events)).message_id == "token-auth"
+        assert events.empty()
     finally:
         await adapter.stop()
 

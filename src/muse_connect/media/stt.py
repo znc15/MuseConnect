@@ -6,6 +6,7 @@ import logging
 import mimetypes
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -24,9 +25,21 @@ class STTClient:
         self._proxy_manager = proxy_manager or ProxyManager(settings)
 
     def is_configured(self) -> bool:
-        return bool(self._settings.stt_api_base_url.strip() and self._settings.stt_api_key.strip())
+        base_url = self._settings.stt_api_base_url.strip()
+        if not base_url:
+            return False
+        if self._settings.stt_api_key.strip():
+            return True
+        # Hosted OpenAI requires a key; custom/local Whisper endpoints may run keyless.
+        return urlsplit(base_url).hostname != "api.openai.com"
 
-    async def transcribe(self, audio_path: Path) -> str:
+    async def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        model: str | None = None,
+        language: str | None = None,
+    ) -> str:
         if not self.is_configured():
             raise RuntimeError("STT is not configured; set STT_API_BASE_URL and STT_API_KEY")
 
@@ -40,24 +53,36 @@ class STTClient:
                         "FFmpeg could not decode %s audio; submitting the original",
                         audio_path.suffix,
                     )
-                return await self._post_transcription(audio_path)
+                return await self._post_transcription(
+                    audio_path, model=model, language=language
+                )
 
-        return await self._post_transcription(audio_path)
+        return await self._post_transcription(audio_path, model=model, language=language)
 
-    async def _post_transcription(self, audio_path: Path) -> str:
+    async def _post_transcription(
+        self,
+        audio_path: Path,
+        *,
+        model: str | None = None,
+        language: str | None = None,
+    ) -> str:
         settings = self._settings
         endpoint = f"{settings.stt_api_base_url.strip().rstrip('/')}/audio/transcriptions"
-        data = {"model": settings.stt_model}
-        if settings.stt_language.strip():
-            data["language"] = settings.stt_language.strip()
+        data = {"model": model or settings.stt_model}
+        chosen_language = settings.stt_language if language is None else language
+        if chosen_language.strip():
+            data["language"] = chosen_language.strip()
         mime_type = mimetypes.guess_type(audio_path.name)[0] or "application/octet-stream"
 
         kwargs = self._proxy_manager.httpx_client_kwargs("stt", target_url=endpoint, timeout=60.0)
+        headers: dict[str, str] = {}
+        if api_key := settings.stt_api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key}"
         async with httpx.AsyncClient(**kwargs) as client:
             with audio_path.open("rb") as audio:
                 response = await client.post(
                     endpoint,
-                    headers={"Authorization": f"Bearer {settings.stt_api_key.strip()}"},
+                    headers=headers,
                     data=data,
                     files={"file": (audio_path.name, audio, mime_type)},
                 )

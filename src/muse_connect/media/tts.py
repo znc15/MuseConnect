@@ -197,7 +197,9 @@ class TTSProvider(ABC):
         return True
 
     @abstractmethod
-    async def write_audio(self, text: str, output: Path, *, voice: str) -> Path:
+    async def write_audio(
+        self, text: str, output: Path, *, voice: str, fmt: str = "mp3"
+    ) -> Path:
         """Write to output (with the actual suffix) and return its path.
 
         A provider that changes the suffix owns cleanup until it returns the path.
@@ -237,7 +239,9 @@ class EdgeTTSProvider(TTSProvider):
     def effective_voice(self, voice: str | None = None) -> str:
         return voice or self._settings.tts_voice
 
-    async def write_audio(self, text: str, output: Path, *, voice: str) -> Path:
+    async def write_audio(
+        self, text: str, output: Path, *, voice: str, fmt: str = "mp3"
+    ) -> Path:
         proxy = self._proxy_manager.resolve("tts", target_url="https://speech.platform.bing.com")
         try:
             communicator = edge_tts.Communicate(
@@ -303,7 +307,9 @@ class _HTTPTTSProvider(TTSProvider):
         return response
 
     @abstractmethod
-    async def _request_audio(self, text: str, voice: str) -> httpx.Response:
+    async def _request_audio(
+        self, text: str, voice: str, fmt: str = "mp3"
+    ) -> httpx.Response:
         pass
 
     def _response_audio(self, response: httpx.Response) -> tuple[bytes, str]:
@@ -319,8 +325,10 @@ class _HTTPTTSProvider(TTSProvider):
             status_code=response.status_code,
         )
 
-    async def write_audio(self, text: str, output: Path, *, voice: str) -> Path:
-        response = await self._request_audio(text, voice)
+    async def write_audio(
+        self, text: str, output: Path, *, voice: str, fmt: str = "mp3"
+    ) -> Path:
+        response = await self._request_audio(text, voice, fmt)
         data, media_type = self._response_audio(response)
         if not data:
             raise TTSError(
@@ -347,7 +355,9 @@ class CartesiaTTSProvider(_HTTPTTSProvider):
     def is_configured(self) -> bool:
         return bool(self._settings.tts_api_key.strip())
 
-    async def _request_audio(self, text: str, voice: str) -> httpx.Response:
+    async def _request_audio(
+        self, text: str, voice: str, fmt: str = "mp3"
+    ) -> httpx.Response:
         settings = self._settings
         api_key = settings.tts_api_key.strip()
         if not api_key:
@@ -383,7 +393,9 @@ class OpenAITTSProvider(_HTTPTTSProvider):
     def effective_voice(self, voice: str | None = None) -> str:
         return super().effective_voice(voice) or "alloy"
 
-    async def _request_audio(self, text: str, voice: str) -> httpx.Response:
+    async def _request_audio(
+        self, text: str, voice: str, fmt: str = "mp3"
+    ) -> httpx.Response:
         base = self._base_url()
         api_key = self._settings.tts_api_key.strip()
         if base.hostname == "api.openai.com" and not api_key:
@@ -395,7 +407,7 @@ class OpenAITTSProvider(_HTTPTTSProvider):
             "model": self.effective_model(),
             "input": text,
             "voice": voice,
-            "response_format": "mp3",
+            "response_format": "opus" if fmt.lower() == "ogg" else "mp3",
             "speed": _rate_to_speed(self._settings.tts_rate),
         }
         return await self._post(_endpoint(base, "/audio/speech"), headers, body)
@@ -411,7 +423,9 @@ class ElevenLabsTTSProvider(_HTTPTTSProvider):
     def is_configured(self) -> bool:
         return bool(self._settings.tts_api_key.strip())
 
-    async def _request_audio(self, text: str, voice: str) -> httpx.Response:
+    async def _request_audio(
+        self, text: str, voice: str, fmt: str = "mp3"
+    ) -> httpx.Response:
         api_key = self._settings.tts_api_key.strip()
         if not api_key:
             raise TTSConfigError("请先配置 ElevenLabs API Key。", provider=self.name)
@@ -446,7 +460,9 @@ class CustomHTTPTTSProvider(_HTTPTTSProvider):
     def is_configured(self) -> bool:
         return bool(self._settings.tts_api_base_url.strip())
 
-    async def _request_audio(self, text: str, voice: str) -> httpx.Response:
+    async def _request_audio(
+        self, text: str, voice: str, fmt: str = "mp3"
+    ) -> httpx.Response:
         endpoint = self._base_url(custom=True).geturl()
         settings = self._settings
         model, language, api_key = (
@@ -566,10 +582,10 @@ class TTSClient:
         converted = result = None
         try:
             source = await provider.write_audio(
-                clean_text, source, voice=provider.effective_voice(voice)
+                clean_text, source, voice=provider.effective_voice(voice), fmt=fmt.lower()
             )
             fmt = fmt.lower()
-            if fmt in {"ogg", "mp3"} and source.suffix != f".{fmt}" and ffmpeg_available():
+            if fmt in {"ogg", "mp3", "wav"} and source.suffix != f".{fmt}" and ffmpeg_available():
                 converted = source.with_suffix(f".{fmt}")
                 try:
                     result = await convert_audio(source, fmt)

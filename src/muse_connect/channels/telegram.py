@@ -178,6 +178,8 @@ def _callback_command(data: str) -> str | None:
 
 class TelegramAdapter(ChannelAdapter):
     channel_type = ChannelType.TELEGRAM
+    supports_reactions = True
+    supports_typing_heartbeat = True
 
     def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         super().__init__()

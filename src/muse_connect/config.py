@@ -37,9 +37,10 @@ class Settings(BaseSettings):
     muse_connect_data_dir: Path = Field(default=Path("./data"), alias="MUSE_CONNECT_DATA_DIR")
     muse_connect_mock: bool = Field(default=False, alias="MUSE_CONNECT_MOCK")
     muse_connect_log_level: str = Field(default="INFO", alias="MUSE_CONNECT_LOG_LEVEL")
+    muse_log_format: Literal["text", "json"] = Field(default="text", alias="MUSE_LOG_FORMAT")
 
     # Web Admin security
-    admin_token: str = Field(default="", alias="ADMIN_TOKEN")
+    admin_token: str = Field(default="", alias="ADMIN_TOKEN", repr=False)
 
     # OpenAI / Anthropic compatibility API
     api_enabled: bool = Field(default=True, alias="API_ENABLED")
@@ -67,13 +68,13 @@ class Settings(BaseSettings):
     # Proxy settings
     proxy_enabled: bool | None = Field(default=None, alias="PROXY_ENABLED")
     proxy_only: bool = Field(default=False, alias="PROXY_ONLY")
-    http_proxy: str = Field(default="", alias="HTTP_PROXY")
-    https_proxy: str = Field(default="", alias="HTTPS_PROXY")
-    muse_proxy: str = Field(default="", alias="MUSE_PROXY")
-    telegram_proxy: str = Field(default="", alias="TELEGRAM_PROXY")
-    stt_proxy: str = Field(default="", alias="STT_PROXY")
-    tts_proxy: str = Field(default="", alias="TTS_PROXY")
-    onebot_media_proxy: str = Field(default="", alias="ONEBOT_MEDIA_PROXY")
+    http_proxy: str = Field(default="", alias="HTTP_PROXY", repr=False)
+    https_proxy: str = Field(default="", alias="HTTPS_PROXY", repr=False)
+    muse_proxy: str = Field(default="", alias="MUSE_PROXY", repr=False)
+    telegram_proxy: str = Field(default="", alias="TELEGRAM_PROXY", repr=False)
+    stt_proxy: str = Field(default="", alias="STT_PROXY", repr=False)
+    tts_proxy: str = Field(default="", alias="TTS_PROXY", repr=False)
+    onebot_media_proxy: str = Field(default="", alias="ONEBOT_MEDIA_PROXY", repr=False)
     no_proxy: str = Field(
         default="localhost,127.0.0.1,::1,host.docker.internal", alias="NO_PROXY"
     )
@@ -84,7 +85,7 @@ class Settings(BaseSettings):
         return None if isinstance(value, str) and not value.strip() else value
 
     # Muse upstream
-    muse_cookie: str = Field(default="", alias="MUSE_COOKIE")
+    muse_cookie: str = Field(default="", alias="MUSE_COOKIE", repr=False)
     muse_watch_interval_sec: float = Field(default=2.5, alias="MUSE_WATCH_INTERVAL_SEC")
     muse_reply_timeout_sec: float = Field(default=240.0, alias="MUSE_REPLY_TIMEOUT_SEC")
     muse_reply_quiet_sec: float = Field(default=1.5, alias="MUSE_REPLY_QUIET_SEC")
@@ -113,14 +114,14 @@ class Settings(BaseSettings):
     onebot_forward_ws_url: str = Field(
         default="ws://127.0.0.1:3001", alias="ONEBOT_FORWARD_WS_URL"
     )
-    onebot_access_token: str = Field(default="", alias="ONEBOT_ACCESS_TOKEN")
+    onebot_access_token: str = Field(default="", alias="ONEBOT_ACCESS_TOKEN", repr=False)
     qq_admin_users: str = Field(default="", alias="QQ_ADMIN_USERS")
     qq_allowed_users: str = Field(default="", alias="QQ_ALLOWED_USERS")
     qq_allowed_groups: str = Field(default="", alias="QQ_ALLOWED_GROUPS")
 
     # Telegram Bot API
     telegram_enabled: bool = Field(default=False, alias="TELEGRAM_ENABLED")
-    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
+    telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN", repr=False)
     telegram_admin_users: str = Field(default="", alias="TELEGRAM_ADMIN_USERS")
     telegram_allowed_users: str = Field(default="", alias="TELEGRAM_ALLOWED_USERS")
     telegram_allowed_groups: str = Field(default="", alias="TELEGRAM_ALLOWED_GROUPS")
@@ -132,7 +133,7 @@ class Settings(BaseSettings):
     # Official QQ Bot (OpenAPI v2: WebSocket + Webhook Ed25519)
     qq_bot_enabled: bool = Field(default=False, alias="QQ_BOT_ENABLED")
     qq_bot_app_id: str = Field(default="", alias="QQ_BOT_APP_ID")
-    qq_bot_client_secret: str = Field(default="", alias="QQ_BOT_CLIENT_SECRET")
+    qq_bot_client_secret: str = Field(default="", alias="QQ_BOT_CLIENT_SECRET", repr=False)
     qq_bot_mode: str = Field(default="websocket", alias="QQ_BOT_MODE")  # websocket | webhook
     qq_bot_sandbox: bool = Field(default=False, alias="QQ_BOT_SANDBOX")
     qq_bot_admin_users: str = Field(default="", alias="QQ_BOT_ADMIN_USERS")
@@ -142,13 +143,13 @@ class Settings(BaseSettings):
     # Feishu / Lark (Long Connection WebSocket + Webhook)
     feishu_enabled: bool = Field(default=False, alias="FEISHU_ENABLED")
     feishu_app_id: str = Field(default="", alias="FEISHU_APP_ID")
-    feishu_app_secret: str = Field(default="", alias="FEISHU_APP_SECRET")
+    feishu_app_secret: str = Field(default="", alias="FEISHU_APP_SECRET", repr=False)
     feishu_mode: str = Field(
         default="long_connection", alias="FEISHU_MODE"
     )  # long_connection | webhook
     feishu_domain: str = Field(default="feishu", alias="FEISHU_DOMAIN")  # feishu | lark
-    feishu_verification_token: str = Field(default="", alias="FEISHU_VERIFICATION_TOKEN")
-    feishu_encrypt_key: str = Field(default="", alias="FEISHU_ENCRYPT_KEY")
+    feishu_verification_token: str = Field(default="", alias="FEISHU_VERIFICATION_TOKEN", repr=False)
+    feishu_encrypt_key: str = Field(default="", alias="FEISHU_ENCRYPT_KEY", repr=False)
     feishu_admin_users: str = Field(default="", alias="FEISHU_ADMIN_USERS")
     feishu_allowed_users: str = Field(default="", alias="FEISHU_ALLOWED_USERS")
     feishu_allowed_groups: str = Field(default="", alias="FEISHU_ALLOWED_GROUPS")
@@ -156,7 +157,7 @@ class Settings(BaseSettings):
     # DingTalk (Stream Mode)
     dingtalk_enabled: bool = Field(default=False, alias="DINGTALK_ENABLED")
     dingtalk_client_id: str = Field(default="", alias="DINGTALK_CLIENT_ID")
-    dingtalk_client_secret: str = Field(default="", alias="DINGTALK_CLIENT_SECRET")
+    dingtalk_client_secret: str = Field(default="", alias="DINGTALK_CLIENT_SECRET", repr=False)
     dingtalk_robot_code: str = Field(default="", alias="DINGTALK_ROBOT_CODE")
     dingtalk_admin_users: str = Field(default="", alias="DINGTALK_ADMIN_USERS")
     dingtalk_allowed_users: str = Field(default="", alias="DINGTALK_ALLOWED_USERS")
@@ -164,7 +165,7 @@ class Settings(BaseSettings):
 
     # Discord (Gateway v10 + REST v10)
     discord_enabled: bool = Field(default=False, alias="DISCORD_ENABLED")
-    discord_bot_token: str = Field(default="", alias="DISCORD_BOT_TOKEN")
+    discord_bot_token: str = Field(default="", alias="DISCORD_BOT_TOKEN", repr=False)
     discord_admin_users: str = Field(default="", alias="DISCORD_ADMIN_USERS")
     discord_allowed_users: str = Field(default="", alias="DISCORD_ALLOWED_USERS")
     discord_allowed_groups: str = Field(default="", alias="DISCORD_ALLOWED_GROUPS")
@@ -173,17 +174,17 @@ class Settings(BaseSettings):
     wecom_enabled: bool = Field(default=False, alias="WECOM_ENABLED")
     wecom_corp_id: str = Field(default="", alias="WECOM_CORP_ID")
     wecom_agent_id: str = Field(default="", alias="WECOM_AGENT_ID")
-    wecom_secret: str = Field(default="", alias="WECOM_SECRET")
-    wecom_token: str = Field(default="", alias="WECOM_TOKEN")
-    wecom_encoding_aes_key: str = Field(default="", alias="WECOM_ENCODING_AES_KEY")
+    wecom_secret: str = Field(default="", alias="WECOM_SECRET", repr=False)
+    wecom_token: str = Field(default="", alias="WECOM_TOKEN", repr=False)
+    wecom_encoding_aes_key: str = Field(default="", alias="WECOM_ENCODING_AES_KEY", repr=False)
     wecom_admin_users: str = Field(default="", alias="WECOM_ADMIN_USERS")
     wecom_allowed_users: str = Field(default="", alias="WECOM_ALLOWED_USERS")
     wecom_allowed_groups: str = Field(default="", alias="WECOM_ALLOWED_GROUPS")
 
     # Slack (Socket Mode + Web API)
     slack_enabled: bool = Field(default=False, alias="SLACK_ENABLED")
-    slack_bot_token: str = Field(default="", alias="SLACK_BOT_TOKEN")
-    slack_app_token: str = Field(default="", alias="SLACK_APP_TOKEN")
+    slack_bot_token: str = Field(default="", alias="SLACK_BOT_TOKEN", repr=False)
+    slack_app_token: str = Field(default="", alias="SLACK_APP_TOKEN", repr=False)
     slack_admin_users: str = Field(default="", alias="SLACK_ADMIN_USERS")
     slack_allowed_users: str = Field(default="", alias="SLACK_ALLOWED_USERS")
     slack_allowed_groups: str = Field(default="", alias="SLACK_ALLOWED_GROUPS")
@@ -192,7 +193,7 @@ class Settings(BaseSettings):
     matrix_enabled: bool = Field(default=False, alias="MATRIX_ENABLED")
     matrix_homeserver: str = Field(default="https://matrix.org", alias="MATRIX_HOMESERVER")
     matrix_user_id: str = Field(default="", alias="MATRIX_USER_ID")
-    matrix_access_token: str = Field(default="", alias="MATRIX_ACCESS_TOKEN")
+    matrix_access_token: str = Field(default="", alias="MATRIX_ACCESS_TOKEN", repr=False)
     matrix_auto_join: bool = Field(default=True, alias="MATRIX_AUTO_JOIN")
     matrix_admin_users: str = Field(default="", alias="MATRIX_ADMIN_USERS")
     matrix_allowed_users: str = Field(default="", alias="MATRIX_ALLOWED_USERS")
@@ -201,9 +202,9 @@ class Settings(BaseSettings):
     # WhatsApp Cloud API (Meta Graph API + Webhook)
     whatsapp_enabled: bool = Field(default=False, alias="WHATSAPP_ENABLED")
     whatsapp_phone_number_id: str = Field(default="", alias="WHATSAPP_PHONE_NUMBER_ID")
-    whatsapp_access_token: str = Field(default="", alias="WHATSAPP_ACCESS_TOKEN")
-    whatsapp_verify_token: str = Field(default="", alias="WHATSAPP_VERIFY_TOKEN")
-    whatsapp_app_secret: str = Field(default="", alias="WHATSAPP_APP_SECRET")
+    whatsapp_access_token: str = Field(default="", alias="WHATSAPP_ACCESS_TOKEN", repr=False)
+    whatsapp_verify_token: str = Field(default="", alias="WHATSAPP_VERIFY_TOKEN", repr=False)
+    whatsapp_app_secret: str = Field(default="", alias="WHATSAPP_APP_SECRET", repr=False)
     whatsapp_api_version: str = Field(default="v21.0", alias="WHATSAPP_API_VERSION")
     whatsapp_admin_users: str = Field(default="", alias="WHATSAPP_ADMIN_USERS")
     whatsapp_allowed_users: str = Field(default="", alias="WHATSAPP_ALLOWED_USERS")
@@ -211,8 +212,8 @@ class Settings(BaseSettings):
 
     # LINE Messaging API (Webhook + Reply/Push API)
     line_enabled: bool = Field(default=False, alias="LINE_ENABLED")
-    line_channel_access_token: str = Field(default="", alias="LINE_CHANNEL_ACCESS_TOKEN")
-    line_channel_secret: str = Field(default="", alias="LINE_CHANNEL_SECRET")
+    line_channel_access_token: str = Field(default="", alias="LINE_CHANNEL_ACCESS_TOKEN", repr=False)
+    line_channel_secret: str = Field(default="", alias="LINE_CHANNEL_SECRET", repr=False)
     line_admin_users: str = Field(default="", alias="LINE_ADMIN_USERS")
     line_allowed_users: str = Field(default="", alias="LINE_ALLOWED_USERS")
     line_allowed_groups: str = Field(default="", alias="LINE_ALLOWED_GROUPS")
@@ -250,26 +251,26 @@ class Settings(BaseSettings):
     acp_compact_threshold_chars: int = Field(default=240000, alias="ACP_COMPACT_THRESHOLD_CHARS")
     acp_warm_pool_size: int = Field(default=1, alias="ACP_WARM_POOL_SIZE")
     acp_remote_url: str = Field(default="", alias="ACP_REMOTE_URL")
-    acp_remote_token: str = Field(default="", alias="ACP_REMOTE_TOKEN")
+    acp_remote_token: str = Field(default="", alias="ACP_REMOTE_TOKEN", repr=False)
 
     # Speech-to-Text (OpenAI compatible)
     stt_api_base_url: str = Field(default="", alias="STT_API_BASE_URL")
-    stt_api_key: str = Field(default="", alias="STT_API_KEY")
+    stt_api_key: str = Field(default="", alias="STT_API_KEY", repr=False)
     stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
     stt_language: str = Field(default="zh", alias="STT_LANGUAGE")
 
     # Text-to-Speech
     tts_provider: str = Field(default="edge", alias="TTS_PROVIDER")
     tts_api_base_url: str = Field(default="", alias="TTS_API_BASE_URL")
-    tts_api_key: str = Field(default="", alias="TTS_API_KEY")
+    tts_api_key: str = Field(default="", alias="TTS_API_KEY", repr=False)
     tts_model: str = Field(default="", alias="TTS_MODEL")
     tts_language: str = Field(default="", alias="TTS_LANGUAGE")
     tts_voice: str = Field(default=DEFAULT_TTS_VOICE, alias="TTS_VOICE")
     tts_rate: str = Field(default="+0%", alias="TTS_RATE")
     tts_default_mode: VoiceMode = Field(default=VoiceMode.AUTO, alias="TTS_DEFAULT_MODE")
     tts_cartesia_version: str = Field(default=DEFAULT_CARTESIA_VERSION, alias="TTS_CARTESIA_VERSION")
-    tts_custom_headers: str = Field(default="", alias="TTS_CUSTOM_HEADERS")
-    tts_custom_body: str = Field(default="", alias="TTS_CUSTOM_BODY")
+    tts_custom_headers: str = Field(default="", alias="TTS_CUSTOM_HEADERS", repr=False)
+    tts_custom_body: str = Field(default="", alias="TTS_CUSTOM_BODY", repr=False)
 
     @property
     def data_dir(self) -> Path:

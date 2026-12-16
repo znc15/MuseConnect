@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mimetypes
+import os
 import re
 import time
 from collections.abc import Sequence
@@ -30,16 +31,25 @@ def cleanup_expired_media(
     cutoff = time.time() - retention_hours * 3600
     protected = protected_names or set()
     removed = 0
-    for path in media_dir.iterdir():
-        if path.name in protected or not path.is_file():
-            continue
-        try:
-            if path.stat().st_mtime >= cutoff:
+    for root, dirnames, filenames in os.walk(media_dir, topdown=False):
+        base = Path(root)
+        for filename in filenames:
+            path = base / filename
+            if filename in protected or path.relative_to(media_dir).as_posix() in protected:
                 continue
-            path.unlink()
-        except OSError:
-            continue
-        removed += 1
+            try:
+                if not path.is_file() or path.stat().st_mtime >= cutoff:
+                    continue
+                path.unlink()
+            except OSError:
+                continue
+            removed += 1
+        for dirname in dirnames:
+            subdir = base / dirname
+            try:
+                subdir.rmdir()
+            except OSError:
+                continue
     return removed
 
 

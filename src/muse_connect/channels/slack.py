@@ -12,6 +12,7 @@ from contextlib import suppress
 from inspect import signature
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -50,6 +51,21 @@ def _safe_filename(name: str, fallback: str = "attachment") -> str:
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = re.sub(r'[\x00-\x1f\x7f:<>"|?*]', "_", base).strip(" .")
     return cleaned or fallback
+
+
+def _split_text(text: str, limit: int) -> list[str]:
+    try:
+        return split_message(text, limit)
+    except ValueError:
+        return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
+def _is_slack_host(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "slack.com" or host.endswith(".slack.com")
 
 
 def _attachment_kind(mime: str) -> AttachmentKind:
@@ -191,9 +207,11 @@ class SlackAdapter(ChannelAdapter):
                     raise _SlackError("Slack Socket Mode 未返回有效的 WebSocket 地址。")
 
                 ws_kwargs: dict[str, Any] = {"logger": _WS_LOG, "ping_interval": 25, "ping_timeout": 20}
+                proxy = self._proxy_manager.resolve("slack", target_url=wss_url)
                 if _WS_SUPPORTS_PROXY:
-                    proxy = self._proxy_manager.resolve_proxy("slack", target_url=wss_url)
                     ws_kwargs["proxy"] = proxy
+                elif proxy or self._proxy_manager.proxy_only:
+                    raise _SlackError("当前 websockets 版本不支持 WebSocket 代理，已阻止绕过代理连接。")
 
                 async with websockets.connect(wss_url, **ws_kwargs) as ws:
                     self._connected = True
@@ -237,28 +255,52 @@ class SlackAdapter(ChannelAdapter):
         if not url.startswith("https://"):
             return None
         token = self._settings.slack_bot_token.strip()
+        current = url
         try:
-            resp = await self._client_for(url).get(
-                url, headers={"Authorization": f"Bearer {token}"}, timeout=30
-            )
+            for _ in range(5):
+                headers = {"Authorization": f"Bearer {token}"} if _is_slack_host(current) else {}
+                async with self._client_for(current).stream(
+                    "GET", current, headers=headers, timeout=30, follow_redirects=False
+                ) as response:
+                    if response.is_redirect:
+                        location = response.headers.get("location")
+                        if not location:
+                            return None
+                        target_url = urljoin(str(response.url), location)
+                        if not target_url.startswith("https://"):
+                            return None
+                        current = target_url
+                        continue
+                    if not response.is_success:
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes(64 * 1024):
+                        total += len(chunk)
+                        if total > _MAX_DOWNLOAD_BYTES:
+                            return None
+                        chunks.append(chunk)
+                    content = b"".join(chunks)
+                    mime = str(
+                        item.get("mimetype")
+                        or response.headers.get("content-type", "application/octet-stream")
+                    ).split(";")[0]
+                    name = _safe_filename(str(item.get("name") or f"{uuid4().hex}"))
+                    dest_dir = self._settings.media_dir
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    target = dest_dir / f"slack_{uuid4().hex}_{name}"
+                    await asyncio.to_thread(target.write_bytes, content)
+                    return Attachment(
+                        kind=_attachment_kind(mime),
+                        filename=name,
+                        mime_type=mime,
+                        local_path=str(target),
+                        size_bytes=len(content),
+                        source_ref=str(item.get("id") or ""),
+                    )
+            return None
         except httpx.RequestError:
             return None
-        if not resp.is_success or len(resp.content) > _MAX_DOWNLOAD_BYTES:
-            return None
-        mime = str(item.get("mimetype") or resp.headers.get("content-type", "application/octet-stream")).split(";")[0]
-        name = _safe_filename(str(item.get("name") or f"{uuid4().hex}"))
-        dest_dir = self._settings.media_dir / "slack"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        target = dest_dir / f"{uuid4().hex}_{name}"
-        target.write_bytes(resp.content)
-        return Attachment(
-            kind=_attachment_kind(mime),
-            filename=name,
-            mime_type=mime,
-            local_path=str(target),
-            size_bytes=len(resp.content),
-            source_ref=str(item.get("id") or ""),
-        )
 
     async def _handle_event_payload(self, payload: dict[str, Any]) -> None:
         event = payload.get("event")
@@ -335,7 +377,7 @@ class SlackAdapter(ChannelAdapter):
         path = Path(att.local_path)
         if not path.is_file():
             return
-        content = path.read_bytes()
+        content = await asyncio.to_thread(path.read_bytes)
         filename = _safe_filename(att.filename or path.name)
         mime = att.mime_type or mimetypes.guess_type(filename)[0] or "application/octet-stream"
 
@@ -348,11 +390,14 @@ class SlackAdapter(ChannelAdapter):
         file_id = str(upload_info.get("file_id") or "")
         if not upload_url or not file_id:
             return
-        await self._client_for(upload_url).post(
+        resp = await self._client_for(upload_url).post(
             upload_url,
             files={"file": (filename, content, mime)},
             timeout=30,
         )
+        if not resp.is_success:
+            logger.warning("Slack file upload failed (HTTP %s)", resp.status_code)
+            return
         complete_body: dict[str, Any] = {
             "files": [{"id": file_id, "title": filename}],
             "channel_id": channel_id,
@@ -367,7 +412,7 @@ class SlackAdapter(ChannelAdapter):
         sent_ts: str | None = None
 
         if message.text.strip():
-            for chunk in split_message(message.text, _TEXT_LIMIT):
+            for chunk in _split_text(message.text, _TEXT_LIMIT):
                 body: dict[str, Any] = {"channel": channel_id, "text": chunk}
                 if thread_ts:
                     body["thread_ts"] = thread_ts

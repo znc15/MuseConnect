@@ -154,7 +154,8 @@ class OneBotV11Adapter(ChannelAdapter):
     def _authorized(self, websocket: Any) -> bool:
         token = self._settings.onebot_access_token.encode()
         if not token:
-            return True
+            host = getattr(getattr(websocket, "client", None), "host", None)
+            return host in {"127.0.0.1", "::1", "localhost", "testclient"}
         scheme, _, bearer = websocket.headers.get("authorization", "").partition(" ")
         query_token = websocket.query_params.get("access_token", "")
         return (

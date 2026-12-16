@@ -13,7 +13,7 @@ import re
 from collections import OrderedDict
 from inspect import signature
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit
 from uuid import uuid4
@@ -53,6 +53,9 @@ _CDN_DOMAINS = ("qq.com", "qq.com.cn", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg
 _DOWNLOAD_LIMIT = 20 * 1024 * 1024
 _UPLOAD_LIMIT = 5 * 1024 * 1024
 _REPLY_WINDOW = 3600.0  # QQ accepts passive replies for up to 60 minutes.
+_CHALLENGE_TOKEN = re.compile(r"^[A-Za-z0-9+/=_.:-]{1,128}$")
+_TIMESTAMP = re.compile(r"^[0-9]{1,20}$")
+_SIGNATURE_WINDOW_SEC = 300.0
 
 
 class _QQBotError(RuntimeError):
@@ -395,23 +398,24 @@ class QQBotAdapter(ChannelAdapter):
             challenge = _object(payload.get("d"))
             plain_token = _string(challenge.get("plain_token"))
             event_ts = _string(challenge.get("event_ts"))
-            if not plain_token or not event_ts:
+            if (
+                not _CHALLENGE_TOKEN.fullmatch(plain_token)
+                or not _TIMESTAMP.fullmatch(event_ts)
+            ):
                 return 400, {"error": "invalid challenge"}
-            try:
-                challenge_bytes = (event_ts + plain_token).encode("utf-8")
-            except UnicodeError:
-                return 400, {"error": "invalid challenge"}
-            signature_hex = key.sign(challenge_bytes).hex()
+            signature_hex = key.sign((event_ts + plain_token).encode("utf-8")).hex()
             return 200, {"plain_token": plain_token, "signature": signature_hex}
         if payload.get("op") != 0:
             return 400, {"error": "unsupported opcode"}
 
         normalized = {name.lower(): value for name, value in headers.items()}
         timestamp = normalized.get("x-signature-timestamp", "")
+        if not _TIMESTAMP.fullmatch(timestamp):
+            return 401, {"error": "invalid signature"}
+        if abs(time() - int(timestamp)) > _SIGNATURE_WINDOW_SEC:
+            return 401, {"error": "invalid signature"}
         try:
             sig = bytes.fromhex(normalized.get("x-signature-ed25519", ""))
-            if not timestamp:
-                return 401, {"error": "invalid signature"}
             key.public_key().verify(sig, timestamp.encode("utf-8") + raw_body)
         except (InvalidSignature, ValueError):
             return 401, {"error": "invalid signature"}

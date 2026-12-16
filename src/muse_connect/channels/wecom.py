@@ -10,6 +10,7 @@ import logging
 import mimetypes
 import re
 import struct
+import tempfile
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from pathlib import Path
@@ -24,6 +25,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from muse_connect.channels.base import ChannelAdapter
 from muse_connect.config import Settings
 from muse_connect.core.formatter import split_message
+from muse_connect.media.audio import convert_audio, ffmpeg_available
 from muse_connect.models import (
     Attachment,
     AttachmentKind,
@@ -38,6 +40,32 @@ from muse_connect.proxy import ProxyManager, ProxyRequiredError
 logger = logging.getLogger(__name__)
 
 _API_ROOT = "https://qyapi.weixin.qq.com/cgi-bin"
+_SENSITIVE_QUERY = re.compile(r"((?:corpsecret|access_token)=)[^&\s\"']+", re.IGNORECASE)
+
+
+class _SensitiveQueryFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        redacted = _SENSITIVE_QUERY.sub(r"\1[REDACTED]", message)
+        if redacted != message:
+            record.msg, record.args = redacted, ()
+        return True
+
+
+def _install_log_filter() -> None:
+    httpx_logger = logging.getLogger("httpx")
+    if not any(isinstance(item, _SensitiveQueryFilter) for item in httpx_logger.filters):
+        httpx_logger.addFilter(_SensitiveQueryFilter())
+
+
+_install_log_filter()
+
+
+def _split_text(text: str, limit: int) -> list[str]:
+    try:
+        return split_message(text, limit)
+    except ValueError:
+        return [text[i : i + limit] for i in range(0, len(text), limit)]
 _TEXT_LIMIT = 2000
 _MAX_MEDIA_BYTES = 20 * 1024 * 1024
 _TOKEN_EXPIRED_CODES = {40001, 40014, 42001}
@@ -206,9 +234,6 @@ class WeComAdapter(ChannelAdapter):
         path = Path(attachment.local_path)
         if not path.is_file():
             return None
-        data_bytes = path.read_bytes()
-        if len(data_bytes) > _MAX_MEDIA_BYTES:
-            return None
         kind_map = {
             AttachmentKind.IMAGE: "image",
             AttachmentKind.VOICE: "voice",
@@ -217,8 +242,24 @@ class WeComAdapter(ChannelAdapter):
             AttachmentKind.FILE: "file",
         }
         wecom_type = kind_map.get(attachment.kind, "file")
+        data_bytes = await asyncio.to_thread(path.read_bytes)
         mime = attachment.mime_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         filename = _safe_filename(attachment.filename or path.name)
+        if wecom_type == "voice" and path.suffix.lower() != ".amr":
+            if ffmpeg_available():
+                try:
+                    with tempfile.TemporaryDirectory(prefix="wecom-voice-") as tmp:
+                        converted = await convert_audio(path, "amr", output_dir=Path(tmp))
+                        data_bytes = await asyncio.to_thread(converted.read_bytes)
+                    filename = f"{Path(filename).stem}.amr"
+                    mime = "audio/amr"
+                except Exception as exc:
+                    logger.warning("WeCom voice conversion failed, sending as file: %s", type(exc).__name__)
+                    wecom_type = "file"
+            else:
+                wecom_type = "file"
+        if len(data_bytes) > _MAX_MEDIA_BYTES:
+            return None
         for attempt in range(2):
             token = await self._get_access_token(force_refresh=attempt > 0)
             url = f"{_API_ROOT}/media/upload?access_token={quote(token)}&type={wecom_type}"
@@ -262,11 +303,11 @@ class WeComAdapter(ChannelAdapter):
                 return None
             mime = content_type.split(";")[0].strip() or "application/octet-stream"
             ext = mimetypes.guess_extension(mime) or default_ext
-            dest_dir = self._settings.media_dir / "wecom"
+            dest_dir = self._settings.media_dir
             dest_dir.mkdir(parents=True, exist_ok=True)
-            filename = _safe_filename(f"{uuid4().hex}{ext}")
+            filename = _safe_filename(f"wecom_{uuid4().hex}{ext}")
             target = dest_dir / filename
-            target.write_bytes(resp.content)
+            await asyncio.to_thread(target.write_bytes, resp.content)
             return Attachment(
                 kind=kind,
                 filename=filename,
@@ -421,6 +462,7 @@ class WeComAdapter(ChannelAdapter):
                 att = await self._download_media(media_id, media_kind, default_ext)
                 if att is not None:
                     attachments.append(att)
+            is_group_callback = bool(_xml_text(msg, "ChatId"))
             inbound = InboundMessage(
                 channel=ChannelType.WECOM,
                 chat_id=chat_id,
@@ -430,7 +472,9 @@ class WeComAdapter(ChannelAdapter):
                 message_id=msg_id,
                 text=text,
                 attachments=attachments,
-                mentioned_bot=(scope == ChatScope.PRIVATE),
+                mentioned_bot=(
+                    scope == ChatScope.PRIVATE or is_group_callback or "@" in text
+                ),
                 is_voice_input=is_voice,
             )
             await self.emit_inbound(inbound)
@@ -452,7 +496,7 @@ class WeComAdapter(ChannelAdapter):
 
         sent_id: str | None = None
         if message.text.strip():
-            for chunk in split_message(message.text, _TEXT_LIMIT):
+            for chunk in _split_text(message.text, _TEXT_LIMIT):
                 res = await self._post_json(
                     endpoint,
                     {**target_field, "msgtype": "text", "text": {"content": chunk}},

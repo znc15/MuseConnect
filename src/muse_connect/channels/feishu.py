@@ -317,6 +317,7 @@ def _event_bytes(
 
 class FeishuAdapter(ChannelAdapter):
     channel_type = ChannelType.FEISHU
+    supports_reactions = True
 
     def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
         super().__init__()
@@ -638,6 +639,8 @@ class FeishuAdapter(ChannelAdapter):
             token = _string(payload.get("token") or header.get("token"))
             if not hmac.compare_digest(token.encode(errors="surrogatepass"), verification.encode()):
                 return 401, {"error": "invalid token"}
+        if encrypt_key and not signed and payload.get("type") != "url_verification":
+            return 401, {"error": "invalid signature"}
         if payload.get("type") == "url_verification":
             if not (challenge := _string(payload.get("challenge"))):
                 return 400, {"error": "invalid challenge"}

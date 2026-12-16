@@ -25,6 +25,8 @@ class ChannelAdapter(ABC):
 
     channel_type: ChannelType
     split_assistant_messages: bool = False
+    supports_reactions: bool = False
+    supports_typing_heartbeat: bool = False
 
     def __init__(self) -> None:
         self._handler: InboundHandler | None = None

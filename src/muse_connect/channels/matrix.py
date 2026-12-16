@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import mimetypes
+import os
 import re
 from collections import OrderedDict
 from contextlib import suppress
+from html import escape
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -54,6 +56,62 @@ def _safe_filename(name: str, fallback: str = "attachment") -> str:
     return cleaned or fallback
 
 
+def _split_text(text: str, limit: int) -> list[str]:
+    try:
+        return split_message(text, limit)
+    except ValueError:
+        return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
+_FENCE_RE = re.compile(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\r\n]*\n.*?(?:^ {0,3}\1[^\r\n]*$|\Z)")
+_CODE_RE = re.compile(r"`+[^`\r\n]+?`+")
+_LINK_RE = re.compile(r"\[([^\]\r\n]+)\]\((https?://[^()\s]+)\)")
+_BOLD_RE = re.compile(r"\*\*([^*\r\n]+?)\*\*")
+_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\s][^*\r\n]*?)\*(?!\*)")
+
+
+def _matrix_markdown_prose(text: str) -> str:
+    spans: list[str] = []
+
+    def stash_code(match: re.Match[str]) -> str:
+        spans.append(f"<code>{escape(match.group(0).strip('`'))}</code>")
+        return f"\x00{len(spans) - 1}\x00"
+
+    protected = escape(_CODE_RE.sub(stash_code, text))
+    protected = _LINK_RE.sub(lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', protected)
+    protected = _BOLD_RE.sub(lambda m: f"<strong>{m.group(1)}</strong>", protected)
+    protected = _ITALIC_RE.sub(lambda m: f"<em>{m.group(1)}</em>", protected)
+    for index, code in enumerate(spans):
+        protected = protected.replace(f"\x00{index}\x00", code)
+    return protected.replace("\n", "<br>")
+
+
+def _matrix_markdown_to_html(text: str) -> str:
+    """Render a small Markdown subset to escaped Matrix HTML."""
+    parts: list[str] = []
+    position = 0
+    for match in _FENCE_RE.finditer(text):
+        if match.start() > position:
+            parts.append(_matrix_markdown_prose(text[position : match.start()]))
+        block = match.group(0)
+        lines = block.splitlines()
+        opening = lines[0]
+        fence = opening.lstrip().split()[0] if opening.lstrip() else "```"
+        has_closing = (
+            len(lines) > 1
+            and lines[-1].lstrip().startswith(fence[0] * 3)
+        )
+        body_lines = lines[1:-1] if has_closing else lines[1:]
+        body = "\n".join(body_lines).rstrip("\r\n")
+        language = opening.strip().lstrip("`~").strip().split()[0] if opening.strip().lstrip("`~").strip() else ""
+        cls = f' class="language-{escape(language)}"' if re.fullmatch(r"[A-Za-z0-9_+-]+", language) else ""
+        parts.append(f"<pre><code{cls}>{escape(body)}</code></pre>")
+        position = match.end()
+    if position < len(text):
+        parts.append(_matrix_markdown_prose(text[position:]))
+    return "".join(parts)
+
+
 class MatrixAdapter(ChannelAdapter):
     """Matrix Client-Server API v3 adapter (/sync long polling, no public domain)."""
 
@@ -70,6 +128,7 @@ class MatrixAdapter(ChannelAdapter):
         self._connected = False
         self._last_error: str | None = None
         self._next_batch: str = ""
+        self._sync_token_loaded = False
         self._resolved_user_id: str = ""
         self._dm_rooms: set[str] = set()
         self._user_dm_room: dict[str, str] = {}
@@ -146,7 +205,36 @@ class MatrixAdapter(ChannelAdapter):
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
+            if not self._sync_token_loaded:
+                self._sync_token_loaded = True
+                self._next_batch = await self._load_sync_token()
             self._start_sync()
+
+    def _sync_token_path(self) -> Path:
+        return self._settings.data_dir / "matrix_sync_token.txt"
+
+    async def _load_sync_token(self) -> str:
+        path = self._sync_token_path()
+        try:
+            if path.is_file():
+                return (await asyncio.to_thread(path.read_text, encoding="utf-8")).strip()
+        except OSError:
+            logger.warning("Matrix sync token could not be read")
+        return ""
+
+    async def _save_sync_token(self, token: str) -> None:
+        path = self._sync_token_path()
+
+        def write() -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+            temporary.write_text(token, encoding="utf-8")
+            os.replace(temporary, path)
+
+        try:
+            await asyncio.to_thread(write)
+        except OSError:
+            logger.warning("Matrix sync token could not be persisted")
 
     def _start_sync(self) -> None:
         if not self._settings.matrix_enabled or (self._sync_task and not self._sync_task.done()):
@@ -224,8 +312,9 @@ class MatrixAdapter(ChannelAdapter):
                 self._update_direct_rooms(sync_data)
                 was_initial = not self._next_batch
                 next_batch = sync_data.get("next_batch")
-                if isinstance(next_batch, str) and next_batch:
+                if isinstance(next_batch, str) and next_batch and next_batch != self._next_batch:
                     self._next_batch = next_batch
+                    await self._save_sync_token(next_batch)
 
                 rooms = sync_data.get("rooms", {})
                 if not isinstance(rooms, dict):
@@ -324,10 +413,10 @@ class MatrixAdapter(ChannelAdapter):
                 continue
             actual_mime = mime or resp.headers.get("content-type", "application/octet-stream").split(";")[0]
             clean_name = _safe_filename(filename or f"{uuid4().hex}")
-            dest_dir = self._settings.media_dir / "matrix"
+            dest_dir = self._settings.media_dir
             dest_dir.mkdir(parents=True, exist_ok=True)
-            target = dest_dir / f"{uuid4().hex}_{clean_name}"
-            target.write_bytes(resp.content)
+            target = dest_dir / f"matrix_{uuid4().hex}_{clean_name}"
+            await asyncio.to_thread(target.write_bytes, resp.content)
             return Attachment(
                 kind=kind,
                 filename=clean_name,
@@ -434,7 +523,7 @@ class MatrixAdapter(ChannelAdapter):
         path = Path(att.local_path)
         if not path.is_file():
             return None
-        raw = path.read_bytes()
+        raw = await asyncio.to_thread(path.read_bytes)
         if len(raw) > _MAX_MEDIA_BYTES:
             return None
         filename = _safe_filename(att.filename or path.name)
@@ -458,12 +547,17 @@ class MatrixAdapter(ChannelAdapter):
         sent_id: str | None = None
 
         if message.text.strip():
-            for chunk in split_message(message.text, _TEXT_LIMIT):
+            for chunk in _split_text(message.text, _TEXT_LIMIT):
                 txn = uuid4().hex
                 res = await self._api(
                     "PUT",
                     f"/_matrix/client/v3/rooms/{encoded_room}/send/m.room.message/{txn}",
-                    json_body={"msgtype": "m.text", "body": chunk},
+                    json_body={
+                        "msgtype": "m.text",
+                        "body": chunk,
+                        "format": "org.matrix.custom.html",
+                        "formatted_body": _matrix_markdown_to_html(chunk),
+                    },
                 )
                 if res.get("event_id"):
                     sent_id = str(res["event_id"])
