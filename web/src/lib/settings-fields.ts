@@ -164,17 +164,46 @@ export function ttsFieldsFor(provider: TtsProvider): readonly SettingField[] {
   return ttsFields.map((field) => ({ ...field, ...ttsFieldOverrides[provider][field.key] }));
 }
 
+const qqGroupTriggerFields = [
+  {
+    key: "group_trigger_mode",
+    label: "群消息触发方式",
+    kind: "select",
+    options: [
+      ["mention_or_keyword", "仅 @ 或关键词触发（其余保留上下文）"],
+      ["all", "群内全部消息均触发"],
+    ],
+  },
+  {
+    key: "group_trigger_keywords",
+    label: "群触发关键词",
+    kind: "text",
+    placeholder: "muse,助手",
+    when: { field: "group_trigger_mode", values: ["mention_or_keyword"] },
+  },
+  {
+    key: "group_context_messages",
+    label: "群聊上下文条数",
+    kind: "number",
+    min: 0,
+    max: 50,
+    integer: true,
+  },
+] as const;
+
 export const settingsFields = {
   qq: [
     { key: "mode", label: "连接方式", kind: "select", options: [["reverse", "反向 WebSocket"], ["forward", "正向 WebSocket"]] },
     { key: "forward_ws_url", label: "正向 WebSocket 地址", kind: "text", when: "forward", placeholder: "ws://127.0.0.1:3001" },
     { key: "access_token", label: "Access Token", kind: "secret" },
+    ...qqGroupTriggerFields,
   ],
   qq_bot: [
     { key: "mode", label: "连接方式", kind: "select", options: [["websocket", "WebSocket"], ["webhook", "Webhook"]] },
     { key: "app_id", label: "App ID", kind: "text" },
     { key: "client_secret", label: "Client Secret", kind: "secret" },
     { key: "sandbox", label: "沙箱模式", kind: "switch" },
+    ...qqGroupTriggerFields,
   ],
   telegram: [
     { key: "bot_token", label: "Bot Token", kind: "secret" },
@@ -307,6 +336,16 @@ export function settingsSectionLabel(section: string) {
 }
 
 const sectionDefaults: Partial<Record<SettingsSection, SettingValues>> = {
+  qq: {
+    group_trigger_mode: "mention_or_keyword",
+    group_trigger_keywords: "",
+    group_context_messages: 12,
+  },
+  qq_bot: {
+    group_trigger_mode: "mention_or_keyword",
+    group_trigger_keywords: "",
+    group_context_messages: 12,
+  },
   browser: {
     login_mode: "auto", allow_remote_http: false, driver_url: "", vnc_address: "",
     vnc_password: "", has_vnc_password: false,

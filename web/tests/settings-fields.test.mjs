@@ -7,8 +7,20 @@ import {
 
 const view = {
   channels: {
-    qq: { mode: "reverse", forward_ws_url: "", access_token: "", has_access_token: true },
-    qq_bot: {}, telegram: {}, feishu: {}, dingtalk: {}, discord: {},
+    qq: {
+      mode: "reverse",
+      forward_ws_url: "",
+      access_token: "",
+      has_access_token: true,
+      group_trigger_mode: "mention_or_keyword",
+      group_trigger_keywords: "",
+      group_context_messages: 12,
+    },
+    qq_bot: {
+      group_trigger_mode: "mention_or_keyword",
+      group_trigger_keywords: "",
+      group_context_messages: 12,
+    }, telegram: {}, feishu: {}, dingtalk: {}, discord: {},
     wecom: {}, slack: {}, matrix: {}, whatsapp: {}, line: {},
   },
   voice: {
@@ -117,4 +129,38 @@ test("builds patches, ignores hidden fields, clears secrets and validates number
     api: { tool_nudge: false },
   });
   assert.equal(valid.issue, undefined);
+});
+
+test("evaluates QQ OneBot and Official QQ Bot group trigger fields and bounds", () => {
+  for (const section of ["qq", "qq_bot"]) {
+    const keywords = settingField(section, "group_trigger_keywords");
+    assert.equal(
+      isSettingFieldVisible(keywords, { group_trigger_mode: "mention_or_keyword" }),
+      true,
+      section,
+    );
+    assert.equal(
+      isSettingFieldVisible(keywords, { group_trigger_mode: "all" }),
+      false,
+      section,
+    );
+
+    const ignored = settingsPatch(view, {
+      [section]: { group_trigger_mode: "all", group_trigger_keywords: "muse" },
+    });
+    assert.deepEqual(ignored.patch, { channels: { [section]: { group_trigger_mode: "all" } } });
+    assert.equal(ignored.issue, undefined);
+
+    const tooMany = settingsPatch(view, { [section]: { group_context_messages: "51" } });
+    assert.equal(tooMany.issue?.key, "group_context_messages");
+    assert.deepEqual(tooMany.patch, {});
+
+    const ok = settingsPatch(view, {
+      [section]: { group_trigger_keywords: "muse,助手", group_context_messages: "20" },
+    });
+    assert.deepEqual(ok.patch, {
+      channels: { [section]: { group_trigger_keywords: "muse,助手", group_context_messages: 20 } },
+    });
+    assert.equal(ok.issue, undefined);
+  }
 });

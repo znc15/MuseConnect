@@ -130,6 +130,9 @@ export interface SettingsView {
       forward_ws_url: string;
       access_token: string;
       has_access_token: boolean;
+      group_trigger_mode: "mention_or_keyword" | "all";
+      group_trigger_keywords: string;
+      group_context_messages: number;
     };
     qq_bot: ImAccessSettings & {
       mode: "websocket" | "webhook";
@@ -137,6 +140,9 @@ export interface SettingsView {
       app_id: string;
       client_secret: string;
       has_client_secret: boolean;
+      group_trigger_mode: "mention_or_keyword" | "all";
+      group_trigger_keywords: string;
+      group_context_messages: number;
       webhook_path: string;
     };
     telegram: ImAccessSettings & {
