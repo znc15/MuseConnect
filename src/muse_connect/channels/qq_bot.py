@@ -10,7 +10,7 @@ import logging
 import math
 import mimetypes
 import re
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from inspect import signature
 from pathlib import Path
 from time import monotonic, time
@@ -47,7 +47,13 @@ _TOKEN_URL = "https://bots.qq.com/app/getAppAccessToken"
 _API_ROOT = "https://api.sgroup.qq.com"
 _SANDBOX_ROOT = "https://sandbox.api.sgroup.qq.com"
 _INTENTS = (1 << 25) | (1 << 30)
-_MESSAGE_EVENTS = ("C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE")
+_MESSAGE_EVENTS = ("C2C_MESSAGE_CREATE", "GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE")
+_LIFECYCLE_EVENTS = (
+    "GROUP_ADD_ROBOT",
+    "GROUP_DEL_ROBOT",
+    "GROUP_MSG_RECEIVE",
+    "GROUP_MSG_REJECT",
+)
 _LEADING_MENTION = re.compile(r"^(?:<@!?[^<>\s]+>|@bot(?=\W|$))\s*", re.IGNORECASE)
 _CDN_DOMAINS = ("qq.com", "qq.com.cn", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg.com")
 _DOWNLOAD_LIMIT = 20 * 1024 * 1024
@@ -55,11 +61,58 @@ _UPLOAD_LIMIT = 5 * 1024 * 1024
 _REPLY_WINDOW = 3600.0  # QQ accepts passive replies for up to 60 minutes.
 _CHALLENGE_TOKEN = re.compile(r"^[A-Za-z0-9+/=_.:-]{1,128}$")
 _TIMESTAMP = re.compile(r"^[0-9]{1,20}$")
+_SAFE_TRACE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 _SIGNATURE_WINDOW_SEC = 300.0
+_MAX_TRACKED_GROUPS = 200
+_MAX_GROUP_HISTORY = 50
+_MAX_PASSIVE_HANDLES = 5
+_MAX_BATCH_REMOVE = 20
+_ASYNC_AUDIT_CODES = frozenset({304023, 304024})
+_KNOWN_ERROR_HINTS: dict[int, str] = {
+    11253: "应用未开通该接口权限（需在 QQ 开放平台申请或开启对应接口白名单）",
+    11254: "应用接口权限或调用频次受限（请在 QQ 开放平台检查权限配置）",
+    11255: "接口权限或请求参数校验未通过",
+    22009: "触发 QQ 频控或主动消息配额上限",
+    304022: "消息被 QQ 平台风控拦截",
+    40054002: "机器人在当前群已被禁言",
+    40054005: "消息被 QQ 平台去重拦截（msg_id/msg_seq 重复）",
+    40103011: "机器人未开启该群管理权限（请在群管理设置中开启对应操作开关）",
+}
 
 
 class _QQBotError(RuntimeError):
     """An error safe to report without including the remote body or URL."""
+
+
+class QQBotAPIError(_QQBotError):
+    """Structured OpenAPI error preserving safe numeric codes and diagnostic hints."""
+
+    def __init__(
+        self,
+        operation: str,
+        *,
+        status_code: int,
+        code: int | None = None,
+        err_code: int | None = None,
+        trace_id: str = "",
+    ) -> None:
+        self.operation = operation
+        self.status_code = status_code
+        self.code = code
+        self.err_code = err_code
+        self.trace_id = trace_id if _SAFE_TRACE_ID.fullmatch(trace_id) else ""
+        self.hint = _KNOWN_ERROR_HINTS.get(code or -1) or _KNOWN_ERROR_HINTS.get(err_code or -1, "")
+        parts = [f"QQ Bot {operation}: HTTP {status_code}"]
+        if code is not None:
+            parts.append(f"code {code}")
+        elif err_code is not None:
+            parts.append(f"err_code {err_code}")
+        summary = ", ".join(parts)
+        if self.hint:
+            summary = f"{summary}（{self.hint}）"
+        if self.trace_id:
+            summary = f"{summary} [trace_id={self.trace_id}]"
+        super().__init__(summary)
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -133,8 +186,13 @@ class QQBotAdapter(ChannelAdapter):
         self._inbound_tasks: set[asyncio.Task[None]] = set()
         self._session_id = ""
         self._sequence: int | None = None
+        self._bot_user_id = ""
+        self._bot_username = ""
         self._seen: OrderedDict[tuple[str, str], None] = OrderedDict()
         self._reply_sequences: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        self._group_history: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self._group_passive_msgs: OrderedDict[str, deque[tuple[float, str]]] = OrderedDict()
+        self._group_event_ids: OrderedDict[str, tuple[float, str]] = OrderedDict()
 
     @property
     def _api_base(self) -> str:
@@ -148,20 +206,59 @@ class QQBotAdapter(ChannelAdapter):
             client = self._clients[proxy] = httpx.AsyncClient(**kwargs)
         return client
 
+    @staticmethod
+    def _parse_error_meta(response: httpx.Response, payload: dict[str, Any] | None) -> tuple[int | None, int | None, str]:
+        data = payload or {}
+        raw_code = data.get("code")
+        code = raw_code if type(raw_code) is int else None
+        raw_err = data.get("err_code")
+        err_code = raw_err if type(raw_err) is int else None
+        trace = (
+            _string(response.headers.get("x-tps-trace-id"))
+            or _string(data.get("trace_id"))
+            or _string(_object(data.get("data")).get("trace_id"))
+        )
+        return code, err_code, trace
+
     async def _request_json(
-        self, method: str, url: str, operation: str, **kwargs: Any
+        self,
+        method: str,
+        url: str,
+        operation: str,
+        *,
+        allow_empty: bool = False,
+        **kwargs: Any,
     ) -> dict[str, Any]:
         try:
             response = await self._http(url).request(method, url, **kwargs)
         except (httpx.HTTPError, httpx.InvalidURL, ImportError, ValueError) as exc:
             raise _QQBotError(f"QQ Bot {operation} failed ({type(exc).__name__})") from None
-        if not response.is_success:
-            raise _QQBotError(f"QQ Bot {operation}: HTTP {response.status_code}")
         payload = _json_object(response.content)
+        if not response.is_success:
+            code, err_code, trace_id = self._parse_error_meta(response, payload)
+            raise QQBotAPIError(
+                operation,
+                status_code=response.status_code,
+                code=code,
+                err_code=err_code,
+                trace_id=trace_id,
+            )
         if payload is None:
+            if allow_empty and not response.content.strip():
+                return {}
             raise _QQBotError(f"QQ Bot {operation}: invalid response")
-        if type(code := payload.get("code")) is int and code != 0:
-            raise _QQBotError(f"QQ Bot {operation}: code {code}")
+        code, err_code, trace_id = self._parse_error_meta(response, payload)
+        if code is not None and code != 0:
+            if code in _ASYNC_AUDIT_CODES or err_code in _ASYNC_AUDIT_CODES:
+                logger.info("QQ Bot %s accepted for async audit (code %d)", operation, code)
+                return payload
+            raise QQBotAPIError(
+                operation,
+                status_code=response.status_code,
+                code=code,
+                err_code=err_code,
+                trace_id=trace_id,
+            )
         return payload
 
     async def _get_access_token(self, *, force: bool = False) -> str:
@@ -225,6 +322,11 @@ class QQBotAdapter(ChannelAdapter):
             await self._close_clients()
             self._access_token = ""
             self._session_id, self._sequence = "", None
+            self._bot_user_id = ""
+            self._bot_username = ""
+            self._group_history.clear()
+            self._group_passive_msgs.clear()
+            self._group_event_ids.clear()
 
     async def reload_proxy(self, _config: Any = None) -> None:
         async with self._lifecycle_lock:
@@ -363,8 +465,14 @@ class QQBotAdapter(ChannelAdapter):
                         self._sequence = seq
                     event = frame.get("t")
                     if event == "READY":
-                        self._session_id = _string(_object(frame.get("d")).get("session_id"))
-                    if event in ("READY", "RESUMED") or event in _MESSAGE_EVENTS:
+                        ready = _object(frame.get("d"))
+                        self._session_id = _string(ready.get("session_id"))
+                        bot_user = _object(ready.get("user"))
+                        if bot_id := _string(bot_user.get("id")):
+                            self._bot_user_id = bot_id
+                        if bot_name := _string(bot_user.get("username")):
+                            self._bot_username = bot_name
+                    if event in ("READY", "RESUMED") or event in _MESSAGE_EVENTS or event in _LIFECYCLE_EVENTS:
                         self._connected = True
                         self._last_error = None
                     self._queue_dispatch(frame)
@@ -423,10 +531,174 @@ class QQBotAdapter(ChannelAdapter):
         return 200, {"op": 12, "d": 0}
 
     def _queue_dispatch(self, payload: dict[str, Any]) -> None:
-        if payload.get("t") in _MESSAGE_EVENTS:
+        event = payload.get("t")
+        if event in _MESSAGE_EVENTS:
             task = asyncio.create_task(self._handle_dispatch(payload))
             self._inbound_tasks.add(task)
             task.add_done_callback(self._inbound_tasks.discard)
+        elif event in _LIFECYCLE_EVENTS:
+            self._handle_lifecycle(payload)
+
+    def _handle_lifecycle(self, payload: dict[str, Any]) -> None:
+        event = _string(payload.get("t"))
+        data = _object(payload.get("d"))
+        group_openid = _string(
+            data.get("group_openid") or _object(data.get("group_info")).get("group_openid")
+        )
+        if not group_openid:
+            return
+        event_id = _string(payload.get("id") or payload.get("event_id"))
+        if event in ("GROUP_ADD_ROBOT", "GROUP_MSG_RECEIVE") and event_id:
+            self._group_event_ids[group_openid] = (monotonic() + _REPLY_WINDOW, event_id)
+            self._group_event_ids.move_to_end(group_openid)
+            while len(self._group_event_ids) > _MAX_TRACKED_GROUPS:
+                self._group_event_ids.popitem(last=False)
+            logger.info("QQ Bot recorded %s passive event window for group", event)
+        elif event in ("GROUP_DEL_ROBOT", "GROUP_MSG_REJECT"):
+            self._group_event_ids.pop(group_openid, None)
+            self._group_passive_msgs.pop(group_openid, None)
+            logger.info("QQ Bot cleared passive handles after %s", event)
+
+    @staticmethod
+    def _scene_ext(data: dict[str, Any]) -> dict[str, str]:
+        scene = _object(data.get("message_scene"))
+        ext = scene.get("ext")
+        if not isinstance(ext, list):
+            return {}
+        parsed: dict[str, str] = {}
+        for item in ext:
+            if isinstance(item, str) and "=" in item:
+                key, _, value = item.partition("=")
+                key, value = key.strip(), value.strip()
+                if key and value:
+                    parsed[key] = value
+        return parsed
+
+    def _record_group_message(
+        self,
+        group_openid: str,
+        *,
+        message_id: str,
+        msg_idx: str,
+        user_id: str,
+        user_name: str,
+        text: str,
+        timestamp: str,
+        is_bot: bool = False,
+    ) -> None:
+        if message_id and not is_bot:
+            handles = self._group_passive_msgs.get(group_openid)
+            if handles is None:
+                handles = deque(maxlen=_MAX_PASSIVE_HANDLES)
+                self._group_passive_msgs[group_openid] = handles
+            else:
+                self._group_passive_msgs.move_to_end(group_openid)
+            handles.append((monotonic() + _REPLY_WINDOW, message_id))
+            while len(self._group_passive_msgs) > _MAX_TRACKED_GROUPS:
+                self._group_passive_msgs.popitem(last=False)
+
+        history = self._group_history.get(group_openid)
+        if history is None:
+            history = deque(maxlen=_MAX_GROUP_HISTORY)
+            self._group_history[group_openid] = history
+        else:
+            self._group_history.move_to_end(group_openid)
+        history.append(
+            {
+                "message_id": message_id,
+                "msg_idx": msg_idx,
+                "user_id": user_id,
+                "user_name": user_name,
+                "text": text,
+                "timestamp": timestamp,
+                "is_bot": is_bot,
+            }
+        )
+        while len(self._group_history) > _MAX_TRACKED_GROUPS:
+            self._group_history.popitem(last=False)
+
+    def _lookup_group_by_idx(self, group_openid: str, msg_idx: str) -> dict[str, Any] | None:
+        if not msg_idx:
+            return None
+        history = self._group_history.get(group_openid)
+        if not history:
+            return None
+        for entry in reversed(history):
+            if entry["msg_idx"] == msg_idx:
+                return dict(entry)
+        return None
+
+    def recent_group_messages(self, chat_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        history = self._group_history.get(chat_id)
+        if not history or limit <= 0:
+            return []
+        return [dict(entry) for entry in list(history)[-limit:]]
+
+    def lookup_group_message(
+        self, chat_id: str, message_id: str | None = None
+    ) -> dict[str, Any] | None:
+        history = self._group_history.get(chat_id)
+        if not history:
+            return None
+        if message_id:
+            for entry in reversed(history):
+                if entry["message_id"] == message_id:
+                    return dict(entry)
+            return None
+        return dict(history[-1])
+
+    def _resolve_group_mention(
+        self, content: str, raw_mentions: Any
+    ) -> tuple[bool, str]:
+        bot_ids = {v for v in (self._bot_user_id, self._settings.qq_bot_app_id) if v}
+        mentioned = False
+        strip_ids: set[str] = set()
+        strip_names: set[str] = set()
+        if self._bot_username:
+            strip_names.add(self._bot_username)
+
+        if isinstance(raw_mentions, list):
+            for entry in raw_mentions:
+                item = _object(entry)
+                ids = [
+                    value
+                    for key in ("id", "member_openid", "user_openid")
+                    if (value := _string(item.get(key)))
+                ]
+                is_self = (
+                    item.get("is_you") is True
+                    or any(mid in bot_ids for mid in ids)
+                    or (
+                        item.get("bot") is True
+                        and "is_you" not in item
+                        and not self._bot_user_id
+                        and (
+                            not self._bot_username
+                            or _string(item.get("username")) == self._bot_username
+                        )
+                    )
+                )
+                if is_self:
+                    mentioned = True
+                    strip_ids.update(ids)
+                    if username := _string(item.get("username")):
+                        strip_names.add(username)
+
+        for bid in bot_ids:
+            if re.search(rf"<@!?{re.escape(bid)}>", content):
+                mentioned = True
+                strip_ids.add(bid)
+
+        cleaned = content.strip()
+        if mentioned:
+            for sid in strip_ids:
+                cleaned = re.sub(rf"<@!?{re.escape(sid)}>\s*", "", cleaned)
+            for name in strip_names:
+                cleaned = re.sub(
+                    rf"^@{re.escape(name)}(?=\s|$)\s*", "", cleaned, count=1
+                )
+            cleaned = cleaned.strip()
+        return mentioned, cleaned
 
     def _duplicate(self, event_id: str, message_id: str) -> bool:
         keys = [
@@ -441,19 +713,50 @@ class QQBotAdapter(ChannelAdapter):
         return duplicate
 
     async def _handle_dispatch(self, payload: dict[str, Any]) -> None:
+        event = _string(payload.get("t"))
         data = _object(payload.get("d"))
         author = _object(data.get("author"))
-        group = payload.get("t") == "GROUP_AT_MESSAGE_CREATE"
-        user_id = _string(author.get("member_openid" if group else "user_openid"))
+        group = event in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE")
+        user_id = _string(
+            author.get("member_openid") or author.get("id")
+            if group
+            else author.get("user_openid")
+        )
         chat_id = _string(data.get("group_openid")) if group else user_id
         message_id = _string(data.get("id") or data.get("msg_id"))
         if not user_id or not chat_id or author.get("bot") is True:
             return
         if self._duplicate(_string(payload.get("id") or payload.get("event_id")), message_id):
             return
-        text = _string(data.get("content")).strip()
+        raw_content = _string(data.get("content")).strip()
+        user_name = _string(author.get("member_nickname") or author.get("username"))
+        reply_to_id: str | None = None
+        reply_to_text = ""
+        reply_to_sender = ""
+        if event == "GROUP_AT_MESSAGE_CREATE":
+            mentioned_bot = True
+            text = _LEADING_MENTION.sub("", raw_content, count=1).strip()
+        elif event == "GROUP_MESSAGE_CREATE":
+            mentioned_bot, text = self._resolve_group_mention(raw_content, data.get("mentions"))
+        else:
+            mentioned_bot = True
+            text = raw_content
+
         if group:
-            text = _LEADING_MENTION.sub("", text, count=1).strip()
+            ext = self._scene_ext(data)
+            if referenced := self._lookup_group_by_idx(chat_id, ext.get("ref_msg_idx", "")):
+                reply_to_id = referenced["message_id"] or None
+                reply_to_text = referenced["text"]
+                reply_to_sender = referenced["user_name"] or referenced["user_id"]
+            self._record_group_message(
+                chat_id,
+                message_id=message_id,
+                msg_idx=ext.get("msg_idx", ""),
+                user_id=user_id,
+                user_name=user_name,
+                text=text,
+                timestamp=_string(data.get("timestamp")),
+            )
 
         attachments = []
         if isinstance(items := data.get("attachments"), list):
@@ -478,12 +781,15 @@ class QQBotAdapter(ChannelAdapter):
                     channel=self.channel_type,
                     chat_id=chat_id,
                     user_id=user_id,
-                    user_name=_string(author.get("member_nickname") or author.get("username")),
+                    user_name=user_name,
                     scope=ChatScope.GROUP if group else ChatScope.PRIVATE,
                     message_id=message_id,
                     text=text,
+                    reply_to_message_id=reply_to_id,
+                    reply_to_text=reply_to_text,
+                    reply_to_sender=reply_to_sender,
                     attachments=attachments,
-                    mentioned_bot=True,
+                    mentioned_bot=mentioned_bot,
                     raw=payload,
                 )
             )
@@ -562,27 +868,120 @@ class QQBotAdapter(ChannelAdapter):
         self._reply_sequences[message_id] = (now + _REPLY_WINDOW, sequence)
         return sequence
 
-    async def _post(self, path: str, operation: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self,
+        path: str,
+        operation: str,
+        body: dict[str, Any],
+        *,
+        allow_empty: bool = False,
+    ) -> dict[str, Any]:
         token = await self._get_access_token()
         return await self._request_json(
             "POST",
             f"{self._api_base}{path}",
             operation,
+            allow_empty=allow_empty,
             headers={"Authorization": f"QQBot {token}"},
             json=body,
         )
+
+    async def _delete(self, path: str, operation: str) -> dict[str, Any]:
+        token = await self._get_access_token()
+        return await self._request_json(
+            "DELETE",
+            f"{self._api_base}{path}",
+            operation,
+            allow_empty=True,
+            headers={"Authorization": f"QQBot {token}"},
+        )
+
+    def _passive_group_fallbacks(self, group_openid: str) -> list[tuple[str, str]]:
+        now = monotonic()
+        candidates: list[tuple[str, str]] = []
+        if handles := self._group_passive_msgs.get(group_openid):
+            fresh = deque(
+                ((exp, mid) for exp, mid in handles if exp > now),
+                maxlen=_MAX_PASSIVE_HANDLES,
+            )
+            if fresh:
+                self._group_passive_msgs[group_openid] = fresh
+                for _, mid in reversed(fresh):
+                    candidates.append(("msg_id", mid))
+            else:
+                self._group_passive_msgs.pop(group_openid, None)
+        if entry := self._group_event_ids.get(group_openid):
+            exp, event_id = entry
+            if exp > now:
+                candidates.append(("event_id", event_id))
+            else:
+                self._group_event_ids.pop(group_openid, None)
+        return candidates
 
     async def send(self, message: OutboundMessage) -> str | None:
         target = "groups" if message.scope == ChatScope.GROUP else "users"
         path = f"/v2/{target}/{quote(message.chat_id, safe='')}"
         first_id = None
+        sticky_fallback: tuple[str, str] | None = None
+
+        async def post_with_handle(
+            base: dict[str, Any], handle: tuple[str, str]
+        ) -> dict[str, Any]:
+            field_name, handle_id = handle
+            seq_key = handle_id if field_name == "msg_id" else f"event:{handle_id}"
+            payload = {
+                **base,
+                field_name: handle_id,
+                "msg_seq": self._next_reply_sequence(seq_key),
+            }
+            return await self._post(f"{path}/messages", "send message", payload)
 
         async def post_message(body: dict[str, Any]) -> None:
-            nonlocal first_id
+            nonlocal first_id, sticky_fallback
             if reply_id := message.reply_to_message_id:
-                body.update(msg_id=reply_id, msg_seq=self._next_reply_sequence(reply_id))
-            result = await self._post(f"{path}/messages", "send message", body)
-            first_id = first_id or _string(result.get("id")) or None
+                result = await post_with_handle(body, ("msg_id", reply_id))
+            elif sticky_fallback is not None:
+                result = await post_with_handle(body, sticky_fallback)
+            else:
+                try:
+                    result = await self._post(f"{path}/messages", "send message", dict(body))
+                except QQBotAPIError as exc:
+                    if message.scope != ChatScope.GROUP or exc.code in {40054002, 304022}:
+                        raise
+                    fallbacks = self._passive_group_fallbacks(message.chat_id)
+                    if not fallbacks:
+                        raise
+                    last_exc: QQBotAPIError = exc
+                    result = {}
+                    for handle in fallbacks:
+                        try:
+                            result = await post_with_handle(body, handle)
+                        except QQBotAPIError as retry_exc:
+                            last_exc = retry_exc
+                            continue
+                        sticky_fallback = handle
+                        logger.info(
+                            "QQ Bot proactive group send fell back to passive %s window",
+                            handle[0],
+                        )
+                        break
+                    else:
+                        if last_exc.code is not None or exc.code is None:
+                            raise last_exc from None
+                        raise exc from None
+            sent_id = _string(result.get("id"))
+            if sent_id and message.scope == ChatScope.GROUP:
+                self._record_group_message(
+                    message.chat_id,
+                    message_id=sent_id,
+                    msg_idx="",
+                    user_id=self._bot_user_id,
+                    user_name=self._bot_username or "机器人",
+                    text=_string(body.get("content")).strip() or "[媒体消息]",
+                    timestamp=_string(result.get("timestamp")),
+                    is_bot=True,
+                )
+            first_id = first_id or sent_id or None
 
         caption = message.metadata.get("caption") if message.attachments else None
         text = "\n\n".join(part for part in (message.text, _string(caption)) if part.strip())
@@ -605,6 +1004,94 @@ class QQBotAdapter(ChannelAdapter):
                     continue
             await post_message({"content": note, "msg_type": 0})
         return first_id
+
+    async def recall_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        scope: ChatScope = ChatScope.GROUP,
+    ) -> dict[str, Any]:
+        target_chat = chat_id.strip()
+        target_msg = message_id.strip()
+        if not target_chat or not target_msg:
+            return {"ok": False, "supported": True, "detail": "请提供群聊 ID 与消息 ID。"}
+        target = "groups" if scope == ChatScope.GROUP else "users"
+        path = f"/v2/{target}/{quote(target_chat, safe='')}/messages/{quote(target_msg, safe='')}"
+        try:
+            await self._delete(path, "recall message")
+        except QQBotAPIError as exc:
+            logger.warning("%s", exc)
+            return {
+                "ok": False,
+                "supported": True,
+                "code": exc.code,
+                "err_code": exc.err_code,
+                "http_status": exc.status_code,
+                "trace_id": exc.trace_id,
+                "detail": str(exc),
+            }
+        except (_QQBotError, ProxyRequiredError) as exc:
+            logger.warning("%s", exc)
+            return {"ok": False, "supported": True, "detail": str(exc)}
+        return {"ok": True, "supported": True, "detail": "已撤回目标消息。"}
+
+    async def delete_message(
+        self, chat_id: str, message_id: str, *, scope: ChatScope = ChatScope.GROUP
+    ) -> bool:
+        result = await self.recall_message(chat_id, message_id, scope=scope)
+        return bool(result.get("ok"))
+
+    async def remove_group_members(
+        self,
+        chat_id: str,
+        member_ids: list[str],
+    ) -> dict[str, Any]:
+        group_openid = chat_id.strip()
+        cleaned = list(dict.fromkeys(mid.strip() for mid in member_ids if mid and mid.strip()))
+        if not group_openid or not cleaned:
+            return {"ok": False, "supported": True, "detail": "请提供群聊 ID 与至少一位成员 OpenID。"}
+        path = f"/v2/groups/{quote(group_openid, safe='')}/batch_remove_members"
+        removed: list[str] = []
+        for offset in range(0, len(cleaned), _MAX_BATCH_REMOVE):
+            batch = cleaned[offset : offset + _MAX_BATCH_REMOVE]
+            try:
+                await self._post(
+                    path,
+                    "remove group members",
+                    {"member_openids": batch},
+                    allow_empty=True,
+                )
+            except QQBotAPIError as exc:
+                logger.warning("%s", exc)
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "removed": removed,
+                    "failed": cleaned[offset:],
+                    "code": exc.code,
+                    "err_code": exc.err_code,
+                    "http_status": exc.status_code,
+                    "trace_id": exc.trace_id,
+                    "detail": str(exc),
+                }
+            except (_QQBotError, ProxyRequiredError) as exc:
+                logger.warning("%s", exc)
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "removed": removed,
+                    "failed": cleaned[offset:],
+                    "detail": str(exc),
+                }
+            removed.extend(batch)
+        return {
+            "ok": True,
+            "supported": True,
+            "removed": removed,
+            "failed": [],
+            "detail": f"已移出 {len(removed)} 名群成员。",
+        }
 
     async def _upload_image(self, path: str, attachment: Attachment) -> str:
         body: dict[str, Any] = {"file_type": 1, "srv_send_msg": False}

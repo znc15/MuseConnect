@@ -123,6 +123,34 @@ class ChannelAdapter(ABC):
         """Optional message deletion/recall."""
         return False
 
+    async def recall_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        scope: ChatScope = ChatScope.GROUP,
+    ) -> dict[str, Any]:
+        """Optional group/private message recall with structured diagnostic feedback."""
+        return {"ok": False, "supported": False, "detail": "当前渠道暂不支持撤回消息。"}
+
+    async def remove_group_members(
+        self,
+        chat_id: str,
+        member_ids: list[str],
+    ) -> dict[str, Any]:
+        """Optional group member removal with structured diagnostic feedback."""
+        return {"ok": False, "supported": False, "detail": "当前渠道暂不支持移出群成员。"}
+
+    def recent_group_messages(self, chat_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Optional recent group message metadata cached by the adapter."""
+        return []
+
+    def lookup_group_message(
+        self, chat_id: str, message_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Optional lookup for a cached group message (or the latest message when omitted)."""
+        return None
+
     async def send_approval(
         self,
         chat_id: str,

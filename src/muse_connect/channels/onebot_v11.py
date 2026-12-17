@@ -9,7 +9,7 @@ import json
 import logging
 import mimetypes
 import re
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from datetime import datetime
@@ -48,6 +48,10 @@ from muse_connect.proxy import (
 logger = logging.getLogger(__name__)
 
 _ACTION_TIMEOUT = 15.0
+_GET_MSG_TIMEOUT = 3.0
+_MAX_TRACKED_GROUPS = 200
+_MAX_GROUP_HISTORY = 50
+_MAX_QUOTED_CACHE = 200
 _WS_SUPPORTS_PROXY = "proxy" in signature(websockets.connect).parameters
 _CQ_SEGMENT = re.compile(r"\[CQ:([\w-]+)(,[^\]]*)?\]")
 _ATTACHMENT_KINDS = {
@@ -59,10 +63,19 @@ _ATTACHMENT_KINDS = {
 _RECENT_FILE_TTL_SEC = 10.0
 
 
-class _OneBotActionError(RuntimeError):
+class OneBotActionError(RuntimeError):
     def __init__(self, action: str, retcode: int | str, wording: str) -> None:
-        super().__init__(f"OneBot action {action} failed (retcode {retcode})")
-        self.wording = wording
+        self.action = action
+        self.retcode = retcode
+        cleaned = " ".join(wording.split())[:160]
+        self.wording = cleaned
+        summary = f"OneBot action {action} failed (retcode {retcode})"
+        if cleaned:
+            summary = f"{summary}: {cleaned}"
+        super().__init__(summary)
+
+
+_OneBotActionError = OneBotActionError
 
 
 def _unescape_cq(value: str, *, parameter: bool = False) -> str:
@@ -101,6 +114,19 @@ def _text_segment(text: str) -> dict[str, Any]:
     return {"type": "text", "data": {"text": text}}
 
 
+def extract_at_targets(raw: dict[str, Any]) -> list[str]:
+    """Extract non-bot, non-all QQ user IDs from OneBot v11 `at` segments."""
+    self_id = str(raw["self_id"]) if raw.get("self_id") is not None else ""
+    ids: list[str] = []
+    for segment, data in _segments(raw.get("message", raw.get("raw_message", ""))):
+        if segment != "at":
+            continue
+        target = str(data.get("qq") or "").strip()
+        if target and target.lower() != "all" and target != self_id:
+            ids.append(target)
+    return list(dict.fromkeys(ids))
+
+
 async def _base64_file(path: Path) -> str:
     content = await asyncio.to_thread(path.read_bytes)
     return f"base64://{base64.b64encode(content).decode('ascii')}"
@@ -123,6 +149,8 @@ class OneBotV11Adapter(ChannelAdapter):
         self._reverse_handshake = asyncio.Lock()
         self._last_error: str | None = None
         self._recent_files: OrderedDict[tuple[str, str, int | None], float] = OrderedDict()
+        self._group_history: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
+        self._quoted_messages: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 
     async def start(self) -> None:
         if (
@@ -150,6 +178,8 @@ class OneBotV11Adapter(ChannelAdapter):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        self._group_history.clear()
+        self._quoted_messages.clear()
 
     def _authorized(self, websocket: Any) -> bool:
         token = self._settings.onebot_access_token.encode()
@@ -325,7 +355,9 @@ class OneBotV11Adapter(ChannelAdapter):
                 self._inbound_tasks.add(task)
                 task.add_done_callback(self._inbound_tasks.discard)
 
-    async def _call_action(self, action: str, params: dict[str, Any]) -> Any:
+    async def _call_action(
+        self, action: str, params: dict[str, Any], *, timeout: float = _ACTION_TIMEOUT
+    ) -> Any:
         send_frame = self._send_frame
         if send_frame is None:
             raise ConnectionError("OneBot WebSocket is not connected")
@@ -334,7 +366,7 @@ class OneBotV11Adapter(ChannelAdapter):
         future: asyncio.Future[dict[str, Any] | None] = asyncio.get_running_loop().create_future()
         self._pending[echo] = future
         try:
-            async with asyncio.timeout(_ACTION_TIMEOUT):
+            async with asyncio.timeout(timeout):
                 await send_frame({"action": action, "params": params, "echo": echo})
                 response = await future
         except TimeoutError:
@@ -349,8 +381,114 @@ class OneBotV11Adapter(ChannelAdapter):
         code = response.get("retcode", 0)
         if code not in (0, "0") or response.get("status", "ok") != "ok":
             wording = response.get("wording") or response.get("message") or ""
-            raise _OneBotActionError(action, code, str(wording))
+            raise OneBotActionError(action, code, str(wording))
         return response.get("data")
+
+    def _record_group_message(
+        self,
+        group_id: str,
+        *,
+        message_id: str,
+        user_id: str,
+        user_name: str,
+        text: str,
+        timestamp: str = "",
+        is_bot: bool = False,
+    ) -> None:
+        if not group_id:
+            return
+        history = self._group_history.get(group_id)
+        if history is None:
+            history = deque(maxlen=_MAX_GROUP_HISTORY)
+            self._group_history[group_id] = history
+        else:
+            self._group_history.move_to_end(group_id)
+        history.append(
+            {
+                "message_id": message_id,
+                "user_id": user_id,
+                "user_name": user_name,
+                "text": text,
+                "timestamp": timestamp,
+                "is_bot": is_bot,
+            }
+        )
+        while len(self._group_history) > _MAX_TRACKED_GROUPS:
+            self._group_history.popitem(last=False)
+
+    def _remember_quoted(self, chat_id: str, message_id: str, entry: dict[str, Any]) -> None:
+        key = (chat_id, message_id)
+        self._quoted_messages[key] = entry
+        self._quoted_messages.move_to_end(key)
+        while len(self._quoted_messages) > _MAX_QUOTED_CACHE:
+            self._quoted_messages.popitem(last=False)
+
+    def recent_group_messages(self, chat_id: str, limit: int = 10) -> list[dict[str, Any]]:
+        history = self._group_history.get(chat_id)
+        if not history or limit <= 0:
+            return []
+        return [dict(entry) for entry in list(history)[-limit:]]
+
+    def lookup_group_message(
+        self, chat_id: str, message_id: str | None = None
+    ) -> dict[str, Any] | None:
+        history = self._group_history.get(chat_id)
+        if message_id:
+            if history:
+                for entry in reversed(history):
+                    if entry["message_id"] == message_id:
+                        return dict(entry)
+            if cached := self._quoted_messages.get((chat_id, message_id)):
+                return dict(cached)
+            return None
+        if not history:
+            return None
+        return dict(history[-1])
+
+    async def _resolve_reply(
+        self, chat_id: str, reply_id: str, *, scope: str
+    ) -> tuple[str, str]:
+        if scope == "group":
+            if referenced := self.lookup_group_message(chat_id, reply_id):
+                return (
+                    str(referenced.get("text") or ""),
+                    str(referenced.get("user_name") or referenced.get("user_id") or ""),
+                )
+        if not reply_id.lstrip("-").isdigit() or self._send_frame is None:
+            return "", ""
+        with suppress(OneBotActionError, ConnectionError, TimeoutError, ValueError):
+            resolved = await self._call_action(
+                "get_msg", {"message_id": int(reply_id)}, timeout=_GET_MSG_TIMEOUT
+            )
+            if not isinstance(resolved, dict):
+                return "", ""
+            parts: list[str] = []
+            for seg, seg_data in _segments(
+                resolved.get("message", resolved.get("raw_message", ""))
+            ):
+                if seg == "text":
+                    parts.append(str(seg_data.get("text") or ""))
+                elif seg in _ATTACHMENT_KINDS:
+                    parts.append(f"[{seg}]")
+            ref_text = "".join(parts).strip()
+            ref_sender = resolved.get("sender") if isinstance(resolved.get("sender"), dict) else {}
+            ref_uid = str(ref_sender.get("user_id") or resolved.get("user_id") or "")
+            ref_name = str(ref_sender.get("card") or ref_sender.get("nickname") or "")
+            if scope == "group":
+                self._remember_quoted(
+                    chat_id,
+                    reply_id,
+                    {
+                        "message_id": reply_id,
+                        "user_id": ref_uid,
+                        "user_name": ref_name,
+                        "text": ref_text,
+                        "timestamp": str(resolved.get("time") or ""),
+                        "is_bot": bool(self.self_id and ref_uid == self.self_id),
+                    },
+                )
+            return ref_text, ref_name or ref_uid
+        return "", ""
 
     def _is_duplicate_private_file(
         self, user_id: str, filename: str, size_bytes: int | None
@@ -419,6 +557,9 @@ class OneBotV11Adapter(ChannelAdapter):
         text: list[str] = []
         attachments: list[Attachment] = []
         mentioned = voice_input = False
+        reply_to_id: str | None = None
+        reply_to_text = ""
+        reply_to_sender = ""
         try:
             for segment, data in _segments(payload.get("message", payload.get("raw_message", ""))):
                 if segment == "text":
@@ -426,6 +567,9 @@ class OneBotV11Adapter(ChannelAdapter):
                 elif segment == "at":
                     target = str(data.get("qq", ""))
                     mentioned |= target != "all" and target == self_id
+                elif segment == "reply":
+                    if reply_to_id is None and (rid := str(data.get("id") or "").strip()):
+                        reply_to_id = rid
                 elif segment in _ATTACHMENT_KINDS:
                     voice_input |= segment == "record"
                     attachment = await self._receive_attachment(
@@ -445,18 +589,37 @@ class OneBotV11Adapter(ChannelAdapter):
                         ):
                             continue
                         attachments.append(attachment)
+            if reply_to_id:
+                reply_to_text, reply_to_sender = await self._resolve_reply(
+                    str(chat_id), reply_to_id, scope=scope
+                )
+            joined_text = "".join(text).strip()
             if not text and not attachments and not voice_input:
                 return
             sender = payload.get("sender") or {}
+            user_name = sender.get("card") or sender.get("nickname") or ""
+            message_id = str(payload.get("message_id", ""))
+            if scope == "group":
+                self._record_group_message(
+                    str(chat_id),
+                    message_id=message_id,
+                    user_id=str(user_id),
+                    user_name=user_name,
+                    text=joined_text or (" ".join(f"[{a.filename}]" for a in attachments[:2])),
+                    timestamp=str(payload.get("time") or ""),
+                )
             await self.emit_inbound(
                 InboundMessage(
                     channel=self.channel_type,
                     chat_id=str(chat_id),
                     user_id=str(user_id),
-                    user_name=sender.get("card") or sender.get("nickname") or "",
+                    user_name=user_name,
                     scope=ChatScope(scope),
-                    message_id=str(payload.get("message_id", "")),
-                    text="".join(text).strip(),
+                    message_id=message_id,
+                    text=joined_text,
+                    reply_to_message_id=reply_to_id,
+                    reply_to_text=reply_to_text,
+                    reply_to_sender=reply_to_sender,
                     attachments=attachments,
                     mentioned_bot=mentioned,
                     is_voice_input=voice_input,
@@ -663,6 +826,15 @@ class OneBotV11Adapter(ChannelAdapter):
             )
             if isinstance(result, dict) and result.get("message_id") is not None:
                 message_id = str(result["message_id"])
+                if message.scope == ChatScope.GROUP:
+                    self._record_group_message(
+                        message.chat_id,
+                        message_id=message_id,
+                        user_id=self.self_id or "",
+                        user_name="机器人",
+                        text=message.text.strip() or "[媒体消息]",
+                        is_bot=True,
+                    )
         for path, name in uploads:
             action = f"upload_{target}_file"
             params = {**destination, "file": str(path), "name": name}
@@ -683,9 +855,102 @@ class OneBotV11Adapter(ChannelAdapter):
                 message_id = str(result["message_id"])
         return message_id
 
-    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+    async def delete_message(
+        self, chat_id: str, message_id: str, *, scope: ChatScope = ChatScope.GROUP
+    ) -> bool:
         await self._call_action("delete_msg", {"message_id": int(message_id)})
         return True
+
+    async def recall_message(
+        self,
+        chat_id: str,
+        message_id: str,
+        *,
+        scope: ChatScope = ChatScope.GROUP,
+    ) -> dict[str, Any]:
+        target_msg = message_id.strip()
+        if not target_msg or not target_msg.lstrip("-").isdigit():
+            return {"ok": False, "supported": True, "detail": "请提供有效的数字消息 ID。"}
+        try:
+            await self._call_action("delete_msg", {"message_id": int(target_msg)})
+        except OneBotActionError as exc:
+            logger.warning("%s", exc)
+            return {
+                "ok": False,
+                "supported": True,
+                "code": exc.retcode,
+                "detail": str(exc),
+            }
+        except (ConnectionError, TimeoutError) as exc:
+            logger.warning("%s", exc)
+            return {"ok": False, "supported": True, "detail": str(exc)}
+        return {"ok": True, "supported": True, "detail": "已撤回目标消息。"}
+
+    async def remove_group_members(
+        self,
+        chat_id: str,
+        member_ids: list[str],
+        *,
+        reject_add_request: bool = False,
+    ) -> dict[str, Any]:
+        target_group = chat_id.strip()
+        cleaned = list(dict.fromkeys(mid.strip() for mid in member_ids if mid and mid.strip()))
+        if not target_group.isdigit() or not cleaned:
+            return {
+                "ok": False,
+                "supported": True,
+                "removed": [],
+                "failed": cleaned,
+                "detail": "请提供有效的数字群号与至少一个成员 QQ 号。",
+            }
+        invalid = [mid for mid in cleaned if not mid.isdigit()]
+        if invalid:
+            return {
+                "ok": False,
+                "supported": True,
+                "removed": [],
+                "failed": cleaned,
+                "detail": f"成员 ID 需为数字 QQ 号，无效项：{', '.join(invalid[:5])}",
+            }
+        group_int = int(target_group)
+        removed: list[str] = []
+        for idx, mid in enumerate(cleaned):
+            try:
+                await self._call_action(
+                    "set_group_kick",
+                    {
+                        "group_id": group_int,
+                        "user_id": int(mid),
+                        "reject_add_request": reject_add_request,
+                    },
+                )
+            except OneBotActionError as exc:
+                logger.warning("%s", exc)
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "removed": removed,
+                    "failed": cleaned[idx:],
+                    "code": exc.retcode,
+                    "detail": str(exc),
+                }
+            except (ConnectionError, TimeoutError) as exc:
+                logger.warning("%s", exc)
+                return {
+                    "ok": False,
+                    "supported": True,
+                    "removed": removed,
+                    "failed": cleaned[idx:],
+                    "detail": str(exc),
+                }
+            removed.append(mid)
+        return {
+            "ok": True,
+            "supported": True,
+            "removed": removed,
+            "failed": [],
+            "detail": f"已移出 {len(removed)} 名群成员。",
+        }
 
     def status(self) -> ChannelStatus:
         enabled = self._settings.onebot_enabled

@@ -34,9 +34,24 @@ def _prefixed(prefix: str, *fields: str) -> dict[str, str]:
 
 _SECTION_FIELDS = {
     "qq": _prefixed("onebot", "enabled", "mode", "forward_ws_url", "access_token")
-    | _prefixed("qq", *_ALLOWLIST_FIELDS),
+    | _prefixed(
+        "qq",
+        "group_trigger_mode",
+        "group_trigger_keywords",
+        "group_context_messages",
+        *_ALLOWLIST_FIELDS,
+    ),
     "qq_bot": _prefixed(
-        "qq_bot", "enabled", "mode", "sandbox", "app_id", "client_secret", *_ALLOWLIST_FIELDS
+        "qq_bot",
+        "enabled",
+        "mode",
+        "sandbox",
+        "app_id",
+        "client_secret",
+        "group_trigger_mode",
+        "group_trigger_keywords",
+        "group_context_messages",
+        *_ALLOWLIST_FIELDS,
     ),
     "telegram": _prefixed(
         "telegram",
@@ -218,7 +233,9 @@ _WEBHOOK_PATHS = {
 }
 _CHOICES = {
     "onebot_mode": ("reverse", "forward"),
+    "qq_group_trigger_mode": ("mention_or_keyword", "all"),
     "qq_bot_mode": ("websocket", "webhook"),
+    "qq_bot_group_trigger_mode": ("mention_or_keyword", "all"),
     "telegram_parse_mode": ("HTML", "PLAIN"),
     "feishu_mode": ("long_connection", "webhook"),
     "feishu_domain": ("feishu", "lark"),
@@ -236,6 +253,8 @@ _RANGES = {
     "muse_reply_timeout_sec": (10.0, 900.0),
     "muse_reply_quiet_sec": (0.2, 30.0),
     "muse_media_quiet_sec": (1.0, 120.0),
+    "qq_group_context_messages": (0, 50),
+    "qq_bot_group_context_messages": (0, 50),
     "acp_compact_threshold_chars": (20000, 2000000),
     "acp_warm_pool_size": (0, 10),
     "api_max_prompt_chars": (4000, 2000000),

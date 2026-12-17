@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -21,6 +22,10 @@ def _parse_csv_set(raw: str) -> set[str]:
 
 def _parse_csv_list(raw: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _parse_keywords(raw: str) -> tuple[str, ...]:
+    return tuple(item.strip() for item in re.split(r"[,，;；\r\n]+", raw) if item.strip())
 
 
 class Settings(BaseSettings):
@@ -122,6 +127,13 @@ class Settings(BaseSettings):
         default="ws://127.0.0.1:3001", alias="ONEBOT_FORWARD_WS_URL"
     )
     onebot_access_token: str = Field(default="", alias="ONEBOT_ACCESS_TOKEN", repr=False)
+    qq_group_trigger_mode: str = Field(
+        default="mention_or_keyword", alias="QQ_GROUP_TRIGGER_MODE"
+    )  # mention_or_keyword | all
+    qq_group_trigger_keywords: str = Field(default="", alias="QQ_GROUP_TRIGGER_KEYWORDS")
+    qq_group_context_messages: int = Field(
+        default=12, alias="QQ_GROUP_CONTEXT_MESSAGES", ge=0, le=50
+    )
     qq_admin_users: str = Field(default="", alias="QQ_ADMIN_USERS")
     qq_allowed_users: str = Field(default="", alias="QQ_ALLOWED_USERS")
     qq_allowed_groups: str = Field(default="", alias="QQ_ALLOWED_GROUPS")
@@ -143,6 +155,13 @@ class Settings(BaseSettings):
     qq_bot_client_secret: str = Field(default="", alias="QQ_BOT_CLIENT_SECRET", repr=False)
     qq_bot_mode: str = Field(default="websocket", alias="QQ_BOT_MODE")  # websocket | webhook
     qq_bot_sandbox: bool = Field(default=False, alias="QQ_BOT_SANDBOX")
+    qq_bot_group_trigger_mode: str = Field(
+        default="mention_or_keyword", alias="QQ_BOT_GROUP_TRIGGER_MODE"
+    )  # mention_or_keyword | all
+    qq_bot_group_trigger_keywords: str = Field(default="", alias="QQ_BOT_GROUP_TRIGGER_KEYWORDS")
+    qq_bot_group_context_messages: int = Field(
+        default=12, alias="QQ_BOT_GROUP_CONTEXT_MESSAGES", ge=0, le=50
+    )
     qq_bot_admin_users: str = Field(default="", alias="QQ_BOT_ADMIN_USERS")
     qq_bot_allowed_users: str = Field(default="", alias="QQ_BOT_ALLOWED_USERS")
     qq_bot_allowed_groups: str = Field(default="", alias="QQ_BOT_ALLOWED_GROUPS")
@@ -327,6 +346,10 @@ class Settings(BaseSettings):
         return _parse_csv_set(self.qq_allowed_groups)
 
     @property
+    def qq_group_keywords(self) -> tuple[str, ...]:
+        return _parse_keywords(self.qq_group_trigger_keywords)
+
+    @property
     def telegram_admins(self) -> set[str]:
         return _parse_csv_set(self.telegram_admin_users)
 
@@ -349,6 +372,10 @@ class Settings(BaseSettings):
     @property
     def qq_bot_groups(self) -> set[str]:
         return _parse_csv_set(self.qq_bot_allowed_groups)
+
+    @property
+    def qq_bot_group_keywords(self) -> tuple[str, ...]:
+        return _parse_keywords(self.qq_bot_group_trigger_keywords)
 
     @property
     def feishu_admins(self) -> set[str]:
