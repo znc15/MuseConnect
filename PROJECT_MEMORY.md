@@ -1,5 +1,12 @@
 # MuseConnect 项目接续
 
+## 2026-12-17 v0.11.4 系统设置重排与配置补齐
+
+- **后端**：`core/settings_manager.py` 新增「媒体与存储」（`media_retention_hours`、`upload_max_file_bytes`、`upload_max_files`）、「运行日志」（`muse_connect_log_level`、`muse_log_format`）与 ACP `remote_url` / `remote_token`（密钥掩码、HTTP(S) 校验）区段，新增只读 `runtime` 视图（host、port、data_dir、mock_mode、has_admin_token），日志级别兼容小写入参并统一大写输出；`main.py` 将日志配置抽为 `apply_logging_settings()` 供热生效复用，`web/app.py` 在 `logging` 区段变更时重新应用级别与 formatter 并保留非本项目 handler。
+- **前端**：`web/src/lib/contracts.ts`、`settings-fields.ts`、`pages/settings.tsx` 将系统设置由平铺长页重构为左侧分类目录（接入与语音 / 核心与接口 / 运维与存储 / 独立配置页）+ 右侧卡片两栏布局；IM 平台改为胶囊选择器（连接状态点、未保存点），开关统一整行、输入两列网格、子分组（群聊触发、访问权限、API 文件 / 工具 / 会话、ACP 远程桥接、更新 Webhook），底部粘性保存栏提供修改计数、逐项 diff、单条 / 全部撤销，恢复默认按分类或平台执行，校验错误自动定位字段与分类。
+- **动效**：`lib/ease.ts` 及各 motion 组件将弹跳 spring、按压缩放、模糊与 clip-path 变形统一改为 250ms 内 ease-out 淡入淡出；菜单高亮取消 layout 滑动与 `glide` 状态，徽标取消 pulse 与布局投影，Toast 取消圆点展开与模糊，Tabs 指示器改用快速 spring。
+- **验证与发布**：`uv run ruff check src tests` 0 错误；全量 pytest **1,380 项通过，1 项跳过**；前端 `npm run typecheck`、`npm run test`（31 项）与 Vite 构建全绿（静态产物已同步）；隔离 Mock 实例实测桌面与 390px 窄屏：新增媒体 / 日志 / ACP 远程字段可保存（MB→字节 60 MB = 62914560），日志级别热更新提示「已热更新：运行日志」，`not-a-url` 触发服务端校验并定位字段，恢复「日志与更新」默认后回到 INFO / env，切换分类滚动归零，控制台 0 报错。分 3 笔功能 commit + 1 笔版本 commit 推送 `main` 并打标签 `v0.11.4`（[v0.11.4 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.4) / [与 v0.11.3 对比](https://github.com/znc15/MuseConnect/compare/v0.11.3...v0.11.4)）。
+
 ## 2026-12-17 v0.11.3 修复 GitHub Issue #7 并拉齐 OneBot v11 群聊能力
 
 - **全量群消息与上下文触发（官方 QQ Bot + OneBot v11）**：`channels/qq_bot.py` 支持派发 `GROUP_MESSAGE_CREATE`（兼容 `GROUP_AT_MESSAGE_CREATE`），从 Gateway `READY.d.user` 记录机器人 ID/名称并精准识别 `@bot`（`is_you` / 机器人 ID / `app_id`），仅剥离对机器人的 `@` 并保留其他成员提及，解析 `message_scene.ext` 的 `msg_idx`/`ref_msg_idx` 还原引用上下文；`channels/onebot_v11.py` 新增 `[CQ:reply]` 引用解析（优先命中本地群历史，未命中按 3 秒超时调用 `get_msg` 回查并单独缓存以免污染近期顺序）与 `extract_at_targets()`；`config.py`、`.env.example`、`core/settings_manager.py`、`web/src/lib/contracts.ts`、`web/src/lib/settings-fields.ts` 同步新增 `QQ_BOT_GROUP_*` 与 `QQ_GROUP_*`（触发模式、关键词、上下文条数 0 到 50）；`core/router.py` 统一对 `ChannelType.QQ` 与 `ChannelType.QQ_BOT` 提供未触发日常群消息缓冲（未识别的 `/` 路径按日常消息处理，不刷屏忽略日志），触发时注入 `[群聊近期上下文]` 并清空缓冲。
