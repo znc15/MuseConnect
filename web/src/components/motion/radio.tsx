@@ -221,7 +221,6 @@ export function RadioGroupItem({
         tabIndex={reachable ? 0 : -1}
         onClick={() => !disabled && setValue(value)}
         onKeyDown={onKeyDown}
-        whileTap={reduce || disabled ? undefined : { scale: 0.92 }}
         transition={SPRING_PRESS}
         data-state={selected ? "checked" : "unchecked"}
         className={cn(

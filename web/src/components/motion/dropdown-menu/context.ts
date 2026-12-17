@@ -37,8 +37,7 @@ export interface LevelContextValue {
   panelRef: MutableRefObject<HTMLDivElement | null>;
   activeId: string | null;
   setActiveId: (id: string | null) => void;
-  /** The highlight glides after the pointer, and jumps after a key. */
-  glide: boolean;
+
   openSub: string | null;
   /** `instant` defaults to true when a focus target says the keyboard opened it. */
   setOpenSub: (id: string | null, focus?: FocusTarget, instant?: boolean) => void;

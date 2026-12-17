@@ -5,19 +5,14 @@ import type { ComponentProps, ReactNode, Ref } from "react";
 import { EASE_OUT } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 
-const ENTER = { duration: 0.18, ease: EASE_OUT };
-const EXIT = { duration: 0.12, ease: EASE_OUT };
+const ENTER = { duration: 0.14, ease: EASE_OUT };
+const EXIT = { duration: 0.1, ease: EASE_OUT };
 const INSTANT = { duration: 0 };
 
-/**
- * `custom` is the `instant` flag. An exiting surface reads it from its
- * `AnimatePresence`, so a tooltip replaced by a neighbour vanishes at once
- * even though it has already left the React tree.
- */
 const variants = (reduce: boolean): Variants => ({
   closed: (instant = false) => ({
     opacity: 0,
-    scale: reduce ? 1 : 0.97,
+    scale: reduce ? 1 : 0.99,
     transition: instant ? INSTANT : EXIT,
   }),
   open: (instant = false) => ({

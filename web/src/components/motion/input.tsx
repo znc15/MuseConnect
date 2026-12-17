@@ -2,13 +2,11 @@
 
 import {
   AnimatePresence,
-  animate,
   motion,
   useReducedMotion,
 } from "motion/react";
 import {
   forwardRef,
-  useEffect,
   useId,
   useRef,
   useState,
@@ -104,16 +102,6 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
 
   // Right edge shows the success check, otherwise the caller's right icon.
   const rightSlot = success ? null : rightIcon;
-
-  // Shake the field when an error appears.
-  useEffect(() => {
-    if (!fieldRef.current || reduce || !hasError) return;
-    animate(
-      fieldRef.current,
-      { x: [0, -6, 6, -4, 4, -2, 0] },
-      { duration: 0.45 },
-    );
-  }, [hasError, reduce]);
 
   const handleChange = (next: string) => {
     if (!controlled) setInternal(next);

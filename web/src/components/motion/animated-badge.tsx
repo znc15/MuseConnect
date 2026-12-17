@@ -18,7 +18,7 @@ import {
   type Variants,
 } from "motion/react";
 import type { ReactNode } from "react";
-import { EASE_IN_OUT, EASE_OUT, SPRING_LAYOUT, SPRING_SWAP } from "@/lib/ease";
+import { EASE_OUT, SPRING_LAYOUT, SPRING_SWAP } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 
 export type AnimatedBadgeStatus =
@@ -44,8 +44,6 @@ export interface AnimatedBadgeProps extends Omit<
   icon?: ReactNode;
   /** Show the icon before the label. Default: true */
   showIcon?: boolean;
-  /** Breathe the background to show ongoing work. Default: true while status is "loading" */
-  pulse?: boolean;
   /** Key that triggers the label roll when it changes. Default: the text label, else the status. */
   contentKey?: string | number;
 }
@@ -78,48 +76,21 @@ const ICONS: Record<AnimatedBadgeStatus, LucideIcon> = {
   loading: LoaderCircle,
 };
 
-// Status swaps roll like the action swap primitives: the leaving glyphs
-// slide up and out while the next ones slide in from below. Both fade from
-// fully transparent through a light blur, so the label never reads as a
-// solid smudge sitting on top of the badge, and the exit outruns the entry.
-const ROLL_EXIT_TRANSITION = { duration: 0.14, ease: EASE_OUT } as const;
-const ROLL_BLUR = "blur(3px)";
+const ROLL_EXIT_TRANSITION = { duration: 0.12, ease: EASE_OUT } as const;
 
 const ICON_ROLL_VARIANTS: Variants = {
-  initial: { opacity: 0, y: 12, filter: ROLL_BLUR },
-  animate: {
-    opacity: 1,
-    y: 0,
-    filter: "blur(0px)",
-    transition: SPRING_SWAP,
-  },
-  exit: {
-    opacity: 0,
-    y: -12,
-    filter: ROLL_BLUR,
-    transition: ROLL_EXIT_TRANSITION,
-  },
+  initial: { opacity: 0 },
+  animate: { opacity: 1, transition: SPRING_SWAP },
+  exit: { opacity: 0, transition: ROLL_EXIT_TRANSITION },
 };
 
 const TEXT_ROLL_VARIANTS: Variants = {
-  initial: { opacity: 0, y: "90%", filter: ROLL_BLUR },
-  animate: {
-    opacity: 1,
-    y: "0%",
-    filter: "blur(0px)",
-    transition: SPRING_SWAP,
-  },
-  exit: {
-    opacity: 0,
-    y: "-90%",
-    filter: ROLL_BLUR,
-    transition: ROLL_EXIT_TRANSITION,
-  },
+  initial: { opacity: 0 },
+  animate: { opacity: 1, transition: SPRING_SWAP },
+  exit: { opacity: 0, transition: ROLL_EXIT_TRANSITION },
 };
 
-// Reduced motion swaps in place: the next content lands at rest and the
-// leaving content hides on its first frame instead of overlapping it.
-const REST = { opacity: 1, y: 0, filter: "blur(0px)" } as const;
+const REST = { opacity: 1 } as const;
 const REST_EXIT = { opacity: 0, transition: { duration: 0 } } as const;
 
 export function AnimatedBadge({
@@ -128,16 +99,12 @@ export function AnimatedBadge({
   children,
   icon,
   showIcon = true,
-  pulse = status === "loading",
   contentKey,
   className,
   style,
   ...rest
 }: AnimatedBadgeProps) {
   const reduce = useReducedMotion();
-  // Reduced motion skips the layout projection altogether: a zero-duration
-  // layout animation still paints one transformed frame.
-  const slotLayout = reduce ? false : ("position" as const);
   const Icon = ICONS[status];
   // `0` is a real label; booleans and "" from conditional callers are not and
   // must not reserve the gap and an empty slot.
@@ -150,35 +117,19 @@ export function AnimatedBadge({
 
   return (
     <motion.span
-      layout={!reduce}
       transition={SPRING_LAYOUT}
       style={style}
       className={cn(
         "relative inline-flex shrink-0 items-center overflow-hidden whitespace-nowrap rounded-xl border font-medium tabular-nums",
-        "transition-colors duration-300",
+        "transition-colors duration-200",
         STATUS_CLASS[status],
         SIZE_CLASS[size],
         className,
       )}
       {...rest}
     >
-      {/* The pulse breathes through opacity alone. Scaling this layer would
-          shrink it inside the pill and open a ring between fill and border. */}
-      {pulse && !reduce ? (
-        <motion.span
-          aria-hidden
-          className="absolute inset-0 rounded-[inherit] bg-current"
-          initial={{ opacity: 0.06 }}
-          animate={{ opacity: [0.06, 0.18, 0.06] }}
-          transition={{ duration: 1.6, repeat: Infinity, ease: EASE_IN_OUT }}
-        />
-      ) : null}
-      {/* The badge animates its width with a scale transform. Slots opt into
-          position-only layout so motion counter-scales them and the glyphs
-          keep their shape while the pill stretches around them. */}
       {showIcon ? (
         <motion.span
-          layout={slotLayout}
           transition={SPRING_LAYOUT}
           className="relative z-10 inline-grid shrink-0 place-items-center overflow-hidden"
         >
@@ -212,7 +163,6 @@ export function AnimatedBadge({
         // Clip the roll to the line box only; a longer leaving label may run
         // past the slot and is clipped by the pill instead of cut mid-glyph.
         <motion.span
-          layout={slotLayout}
           transition={SPRING_LAYOUT}
           className="relative z-10 inline-flex"
           style={{ clipPath: "inset(0 -999px)" }}

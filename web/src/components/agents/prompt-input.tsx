@@ -206,9 +206,7 @@ export function PromptInput({
   const activeCommand = slashOpen ? matches[activeIndex] : undefined;
   const listId = `${baseId}-commands`;
   const optionId = (value: string) => `${baseId}-command-${value}`;
-  // Pointer moves glide the highlight; arrow keys jump it, a spring would
-  // only trail behind fast arrowing.
-  const [glide, setGlide] = useState(false);
+
 
   const pickCommand = (command: PromptCommand) => {
     const inserted = `/${command.value} `;
@@ -275,7 +273,6 @@ export function PromptInput({
     if (slashOpen && !event.defaultPrevented && !event.nativeEvent.isComposing) {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") {
         event.preventDefault();
-        setGlide(false);
         moveActive(event.key === "ArrowDown" ? 1 : -1);
         return;
       }
@@ -364,21 +361,13 @@ export function PromptInput({
                   aria-selected={active}
                   tabIndex={-1}
                   onPointerMove={() => {
-                    if (active) return;
-                    setGlide(true);
-                    moveTo(command.value);
+                    if (!active) moveTo(command.value);
                   }}
                   onPointerDown={(event) => event.preventDefault()}
                   onClick={() => pickCommand(command)}
                   className={cn(MENU_ITEM_CLASS, "cursor-default gap-2.5 text-foreground")}
                 >
-                  {active ? (
-                    <MenuItemHighlight
-                      layoutId={`${baseId}-command-highlight`}
-                      reduce={reduce}
-                      instant={!glide}
-                    />
-                  ) : null}
+                  {active ? <MenuItemHighlight /> : null}
                   {command.icon ? (
                     <span
                       aria-hidden="true"
@@ -428,7 +417,7 @@ export function PromptInput({
       <div className="mt-1 flex min-h-8 items-center gap-1">
         {actions.length ? (
           // The library menu: arrow keys and typeahead, a highlight that
-          // glides between rows, and no animation when the keyboard opens it.
+          // follows the pointer or the keyboard.
           <DropdownMenu open={actionsOpen} onOpenChange={setActionsOpen}>
             <Tooltip content={t("addToPrompt")} side="top">
               <AddButton

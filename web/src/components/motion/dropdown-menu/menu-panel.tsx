@@ -22,11 +22,10 @@ import { cn } from "@/lib/utils";
 import { type FocusTarget, LevelContext, type LevelContextValue, useRoot } from "./context";
 import { type Align, type Placement, type Point, place, type Side } from "./placement";
 
-const EXIT = { duration: 0.12, ease: EASE_OUT };
-// The panel grows out of its trigger from this scale and distance.
-const OPEN_SCALE = 0.94;
-const OPEN_TRAVEL = 6;
-const OPEN = { duration: 0.2, ease: EASE_OUT };
+const EXIT = { duration: 0.1, ease: EASE_OUT };
+const OPEN_SCALE = 0.985;
+const OPEN_TRAVEL = 3;
+const OPEN = { duration: 0.15, ease: EASE_OUT };
 const INSTANT = { duration: 0 };
 
 interface PanelProps {
@@ -72,7 +71,6 @@ export function MenuPanel({
   const parent = useContext(LevelContext);
   const levelId = useId();
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [glide, setGlide] = useState(true);
   const [openSub, setOpenSubState] = useState<string | null>(null);
   const [subFocus, setSubFocus] = useState<FocusTarget>("none");
   const [subInstant, setSubInstant] = useState(false);
@@ -122,8 +120,6 @@ export function MenuPanel({
     const panel = panelRef.current;
     const target = event.target as HTMLElement;
     if (!panel || target.closest("[data-menu-panel]") !== panel) return;
-    // Set before the key moves focus, so the highlight it lands on jumps.
-    setGlide(false);
     if (onKeyDown?.(event)) return;
     if (event.key === "Tab") {
       event.preventDefault();
@@ -140,14 +136,13 @@ export function MenuPanel({
       panelRef,
       activeId,
       setActiveId,
-      glide,
       openSub,
       setOpenSub,
       subFocus,
       subInstant,
       grace,
     }),
-    [levelId, present, panelRef, activeId, glide, openSub, setOpenSub, subFocus, subInstant],
+    [levelId, present, panelRef, activeId, openSub, setOpenSub, subFocus, subInstant],
   );
 
   // The panel starts tucked toward its trigger and springs out of it.
@@ -208,9 +203,6 @@ export function MenuPanel({
       animate="shown"
       exit="gone"
       onKeyDown={handleKeyDown}
-      onPointerMove={(event) => {
-        if (event.pointerType !== "touch") setGlide(true);
-      }}
       onFocus={(event) => {
         if (event.target === event.currentTarget) setActiveId(null);
       }}

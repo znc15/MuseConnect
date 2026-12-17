@@ -67,8 +67,8 @@ export function EmptyState({
 export function GateCard({ children }: { children: ReactNode }) {
   return (
     <div className="gate-layout">
-      <motion.section className="gate-card" initial={{ opacity: 0, transform: "translateY(6px)" }}
-        animate={{ opacity: 1, transform: "translateY(0px)" }} transition={{ duration: 0.24 }}
+      <motion.section className="gate-card" initial={{ opacity: 0, transform: "translateY(4px)" }}
+        animate={{ opacity: 1, transform: "translateY(0px)" }} transition={{ duration: 0.18 }}
         aria-labelledby="gate-title">
         <Mark className="gate-mark" />
         <h1 id="gate-title">MuseConnect 控制台</h1>

@@ -68,102 +68,51 @@ export interface ActionSwapIconProps {
   className?: string;
 }
 
-// The arriving layer springs in, so a second press mid-swap bends it toward
-// the new target instead of restarting. The leaving layer is a little quicker,
-// still long enough to cross the arrival so the swap reads as one morph.
-const BLUR_TRANSITION = SPRING_SWAP;
-const BLUR_EXIT_TRANSITION = { duration: 0.16, ease: EASE_OUT } as const;
-const ROLL_TRANSITION = SPRING_SWAP;
-const ROLL_EXIT_TRANSITION = { duration: 0.14, ease: EASE_OUT } as const;
-// A light blur softens the crossing without smearing small glyphs.
-const SWAP_BLUR = "blur(2px)";
-const ROLL_BLUR = "blur(3px)";
+// The arriving layer fades in quickly, so a second press mid-swap bends it
+// toward the new target instead of restarting. The leaving layer is a little
+// quicker, still long enough to cross the arrival so the swap reads as one morph.
+const BLUR_TRANSITION = { duration: 0.16, ease: EASE_OUT } as const;
+const BLUR_EXIT_TRANSITION = { duration: 0.12, ease: EASE_OUT } as const;
+const ROLL_TRANSITION = { duration: 0.16, ease: EASE_OUT } as const;
+const ROLL_EXIT_TRANSITION = { duration: 0.12, ease: EASE_OUT } as const;
 
-// Cascade rolls the label one letter at a time, left to right. The leaving
-// and landing strings overlap as independent layers (no shared cells), so
-// proportional glyph widths never jitter. Exits cascade at half the enter
-// stagger so the tail of the old label lingers briefly.
-const CASCADE_STAGGER = 0.025;
+const CASCADE_STAGGER = 0;
 
 const CASCADE_LETTER_VARIANTS: Variants = {
-  initial: { opacity: 0, y: "105%", filter: ROLL_BLUR },
+  initial: { opacity: 0 },
   animate: (delay: number = 0) => ({
     opacity: 1,
-    y: "0%",
-    filter: "blur(0px)",
     transition: { ...SPRING_SWAP, delay },
   }),
   exit: (delay: number = 0) => ({
     opacity: 0,
-    y: "-105%",
-    filter: ROLL_BLUR,
-    transition: { duration: 0.16, ease: EASE_OUT, delay: delay * 0.5 },
+    transition: { duration: 0.12, ease: EASE_OUT, delay: delay * 0.5 },
   }),
 };
 
 const TEXT_VARIANTS: Record<CoreAnimation, Variants> = {
   blur: {
-    initial: { opacity: 0, scale: 0.9, filter: SWAP_BLUR },
-    animate: {
-      opacity: 1,
-      scale: 1,
-      filter: "blur(0px)",
-      transition: BLUR_TRANSITION,
-    },
-    exit: {
-      opacity: 0,
-      scale: 0.96,
-      filter: SWAP_BLUR,
-      transition: BLUR_EXIT_TRANSITION,
-    },
+    initial: { opacity: 0 },
+    animate: { opacity: 1, transition: BLUR_TRANSITION },
+    exit: { opacity: 0, transition: BLUR_EXIT_TRANSITION },
   },
   roll: {
-    initial: { opacity: 0, y: "90%", filter: ROLL_BLUR },
-    animate: {
-      opacity: 1,
-      y: "0%",
-      filter: "blur(0px)",
-      transition: ROLL_TRANSITION,
-    },
-    exit: {
-      opacity: 0,
-      y: "-90%",
-      filter: ROLL_BLUR,
-      transition: ROLL_EXIT_TRANSITION,
-    },
+    initial: { opacity: 0, y: 2 },
+    animate: { opacity: 1, y: 0, transition: ROLL_TRANSITION },
+    exit: { opacity: 0, y: -2, transition: ROLL_EXIT_TRANSITION },
   },
 };
 
 const ICON_VARIANTS: Record<CoreAnimation, Variants> = {
   blur: {
-    initial: { opacity: 0, scale: 0.25, filter: SWAP_BLUR },
-    animate: {
-      opacity: 1,
-      scale: 1,
-      filter: "blur(0px)",
-      transition: BLUR_TRANSITION,
-    },
-    exit: {
-      opacity: 0,
-      scale: 0.25,
-      filter: SWAP_BLUR,
-      transition: BLUR_EXIT_TRANSITION,
-    },
+    initial: { opacity: 0 },
+    animate: { opacity: 1, transition: BLUR_TRANSITION },
+    exit: { opacity: 0, transition: BLUR_EXIT_TRANSITION },
   },
   roll: {
-    initial: { opacity: 0, y: 12, filter: ROLL_BLUR },
-    animate: {
-      opacity: 1,
-      y: 0,
-      filter: "blur(0px)",
-      transition: ROLL_TRANSITION,
-    },
-    exit: {
-      opacity: 0,
-      y: -12,
-      filter: ROLL_BLUR,
-      transition: ROLL_EXIT_TRANSITION,
-    },
+    initial: { opacity: 0, y: 2 },
+    animate: { opacity: 1, y: 0, transition: ROLL_TRANSITION },
+    exit: { opacity: 0, y: -2, transition: ROLL_EXIT_TRANSITION },
   },
 };
 
@@ -343,7 +292,7 @@ export function ActionSwapButton({
       // page reflow never animates the button.
       layout
       layoutDependency={activeItem.id}
-      whileTap={reduce || disabled ? undefined : { scale: 0.97 }}
+      whileTap={undefined}
       transition={{ ...SPRING_PRESS, layout: layoutTransition }}
       // Layout animations only correct a radius set inline.
       style={{ borderRadius: "var(--radius-xl)", ...style }}

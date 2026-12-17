@@ -1,67 +1,45 @@
-// Shared motion tokens. Easing curves mirror the CSS custom properties in
-// globals.css; springs are the canonical physics used across components.
-// Strong custom variants - defaults like `ease-in`/`ease-out` feel weak.
+// Shared calm motion tokens: lightweight ease-out transitions with zero bounce.
 
-export const EASE_OUT = [0.16, 1, 0.3, 1] as const;
-/** Accelerating curve for things that fall (a dropped ball, a toppled block). Not for UI entrances. */
-export const EASE_IN = [0.55, 0, 1, 0.45] as const;
-export const EASE_IN_OUT = [0.77, 0, 0.175, 1] as const;
-export const EASE_DRAWER = [0.32, 0.72, 0, 1] as const;
+export const EASE_OUT = [0.2, 0, 0, 1] as const;
+export const EASE_IN = [0.4, 0, 1, 1] as const;
+export const EASE_IN_OUT = [0.4, 0, 0.2, 1] as const;
+export const EASE_DRAWER = [0.2, 0, 0, 1] as const;
 
-/** CSS string form of EASE_OUT for inline style transitions. */
-export const EASE_OUT_CSS = "cubic-bezier(0.16, 1, 0.3, 1)";
+export const EASE_OUT_CSS = "cubic-bezier(0.2, 0, 0, 1)";
 
-/** Press feedback on buttons and other tappable surfaces. */
 export const SPRING_PRESS = {
-  type: "spring",
-  stiffness: 500,
-  damping: 30,
-  mass: 0.6,
+  duration: 0.14,
+  ease: EASE_OUT,
 } as const;
 
-/** Content swaps - label/icon slots trading places inside a control. */
 export const SPRING_SWAP = {
-  type: "spring",
-  stiffness: 460,
-  damping: 30,
-  mass: 0.55,
+  duration: 0.16,
+  ease: EASE_OUT,
 } as const;
 
-/** Overlay panel entrances - modals and sheets summoned by pointer. */
 export const SPRING_PANEL = {
-  type: "spring",
-  stiffness: 420,
-  damping: 40,
-  mass: 0.5,
+  duration: 0.18,
+  ease: EASE_OUT,
 } as const;
 
-/** Shared-layout glides - pills, indicators and panels morphing between positions. */
 export const SPRING_LAYOUT = {
-  type: "spring",
-  stiffness: 360,
-  damping: 32,
+  duration: 0.18,
+  ease: EASE_OUT,
+} as const;
+
+export const SPRING_MOUSE = {
+  stiffness: 420,
+  damping: 42,
   mass: 0.6,
 } as const;
 
-/** Cursor-follow physics for decorative mouse tracking (magnetic, tilt, dock). */
-export const SPRING_MOUSE = {
-  stiffness: 200,
-  damping: 15,
-  mass: 0.3,
-} as const;
-
-/** Dragged handles and fills (sliders) - critically damped `useSpring` config,
- * so the value follows the pointer butterily and never rebounds off an end. */
 export const SPRING_GLIDE = {
-  stiffness: 700,
+  stiffness: 600,
   damping: 50,
   mass: 0.5,
 } as const;
 
-/** Shared-surface morphs: a trigger growing into its panel and back on one
- * weighted spring, so opening and closing travel the same path. */
 export const SPRING_MORPH = {
-  type: "spring",
-  duration: 0.5,
-  bounce: 0.22,
+  duration: 0.18,
+  ease: EASE_OUT,
 } as const;

@@ -72,35 +72,28 @@ export interface BouncyAccordionProps {
 // Gap spring: must not overshoot y - positive y overshoot drifts items below
 // their mt-3 resting point and briefly overlaps the next item.
 const ROW_TRANSITION: Transition = {
-  type: "spring",
-  duration: 0.55,
-  bounce: 0.38,
+  duration: 0.2,
+  ease: EASE_OUT,
 };
 
 const CONTENT_OPEN_TRANSITION: Transition = {
-  type: "spring",
-  duration: 0.58,
-  bounce: 0.32,
+  duration: 0.2,
+  ease: EASE_OUT,
 };
 
-// The card, its panel and the rows below all share this one curve on close,
-// so they bounce together. When the rows sprang on a different curve than the
-// card, the next row overshot into the collapsed card, which read as a stutter.
 const CLOSE_TRANSITION: Transition = {
-  type: "spring",
-  duration: 0.55,
-  bounce: 0.38,
-};
-
-const DESCRIPTION_TRANSITION: Transition = {
   duration: 0.18,
   ease: EASE_OUT,
 };
 
+const DESCRIPTION_TRANSITION: Transition = {
+  duration: 0.16,
+  ease: EASE_OUT,
+};
+
 const CHEVRON_TRANSITION: Transition = {
-  type: "spring",
-  duration: 0.42,
-  bounce: 0.28,
+  duration: 0.18,
+  ease: EASE_OUT,
 };
 
 

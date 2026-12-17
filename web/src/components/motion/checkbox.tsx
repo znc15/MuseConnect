@@ -87,7 +87,6 @@ export function Checkbox({
         aria-describedby={describedBy}
         disabled={disabled}
         onClick={() => !disabled && onCheckedChange(!checked)}
-        whileTap={reduce || disabled ? undefined : { scale: 0.92 }}
         transition={SPRING_PRESS}
         data-state={
           checked ? "checked" : indeterminate ? "indeterminate" : "unchecked"
@@ -113,32 +112,19 @@ export function Checkbox({
               strokeWidth={3}
               strokeLinecap="round"
               strokeLinejoin="round"
-              initial={reduce ? { opacity: 1 } : { opacity: 0, scale: 0.5 }}
-              animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1 }}
-              exit={
-                reduce
-                  ? { opacity: 0 }
-                  : { opacity: 0, scale: 0.5, filter: "blur(4px)" }
-              }
+              initial={reduce ? { opacity: 1 } : { opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
               transition={
-                reduce ? { duration: 0 } : { duration: 0.16, ease: EASE_OUT }
+                reduce ? { duration: 0 } : { duration: 0.14, ease: EASE_OUT }
               }
               aria-hidden
             >
               <title>{t(indeterminate ? "indeterminate" : "checked")}</title>
               <motion.path
                 d={path}
-                initial={reduce ? { pathLength: 1 } : { pathLength: 0 }}
+                initial={{ pathLength: 1 }}
                 animate={{ pathLength: 1 }}
-                transition={
-                  reduce
-                    ? { duration: 0 }
-                    : {
-                        duration: indeterminate ? 0.2 : 0.3,
-                        ease: EASE_OUT,
-                        delay: 0.04,
-                      }
-                }
               />
             </motion.svg>
           ) : null}

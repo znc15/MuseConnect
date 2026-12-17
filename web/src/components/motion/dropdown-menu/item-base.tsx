@@ -131,12 +131,7 @@ export function ItemBase({
       )}
     >
       {active && !disabled ? (
-        <MenuItemHighlight
-          layoutId={`${level.levelId}-highlight`}
-          tone={tone}
-          reduce={root.reduce}
-          instant={!level.glide}
-        />
+        <MenuItemHighlight tone={tone} />
       ) : null}
       {children}
     </button>

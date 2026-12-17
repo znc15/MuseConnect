@@ -253,19 +253,8 @@ export function MorphPopoverTrigger({ children }: MorphPopoverTriggerProps) {
   });
 }
 
-// Full-distance clip travel needs a shorter curve than SPRING_PANEL's slow
-// overdamped tail. A non-bouncing spring reaches its rest within 260 ms.
-const MORPH_ENTER = { type: "spring", duration: 0.26, bounce: 0 } as const;
-const MORPH_EXIT = { duration: 0.2, ease: EASE_OUT } as const;
-
-// Keep the panel and content at their final size. An inset clip reveals the
-// nearest corner without scaling borders, shadows or keyboard-focus geometry.
-// A full-size clip keeps content at its final coordinates without box-to-box
-// scale correction. One progress value keeps clip and opacity synchronized;
-// clip-path and the shadow may paint, so this is not a compositor-only morph.
-function clipAt(side: Side, align: Align, radius: string, inset: number) {
-  return `inset(${side === "top" ? inset : 0}% ${align === "start" ? inset : 0}% ${side === "bottom" ? inset : 0}% ${align === "end" ? inset : 0}% round ${radius})`;
-}
+const MORPH_ENTER = { duration: 0.16, ease: EASE_OUT } as const;
+const MORPH_EXIT = { duration: 0.12, ease: EASE_OUT } as const;
 
 export interface MorphPopoverContentProps {
   children: ReactNode;
@@ -381,12 +370,8 @@ function MorphPopoverSurface({
 
   const progress = useMotionValue(0);
   const corner = radius === undefined ? "var(--radius-xl)" : `${radius}px`;
-  const clipPath = useTransform(progress, (p) =>
-    clipAt(resolvedSide, align, corner, 92 * (1 - p)),
-  );
-  const surfaceOpacity = useTransform(progress, [0, 0.15], [0, 1]);
-  // Reduced motion has no travel, so a short fade carries the whole entrance
-  // and exit on its own.
+  const surfaceOpacity = useTransform(progress, [0, 1], [0, 1]);
+  const surfaceShift = useTransform(progress, [0, 1], [resolvedSide === "bottom" ? -3 : 3, 0]);
   const fade = useMotionValue(reduce ? 0 : 1);
   const ready = layout !== null;
   const focusedOnOpen = useRef(false);
@@ -504,6 +489,7 @@ function MorphPopoverSurface({
         left,
         top,
         opacity: reduce ? fade : surfaceOpacity,
+        y: reduce ? 0 : surfaceShift,
         pointerEvents: isPresent ? "auto" : "none",
         visibility: layout ? "visible" : "hidden",
       }}
@@ -521,7 +507,6 @@ function MorphPopoverSurface({
         aria-labelledby={ctx.triggerId}
         tabIndex={-1}
         style={{
-          clipPath: reduce ? undefined : clipPath,
           borderRadius: corner,
           maxHeight: layout ? availableHeight : undefined,
           overflowX: "hidden",

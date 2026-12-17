@@ -72,27 +72,12 @@ export interface AnimatedToastStackProps {
   onResume?: () => void;
 }
 
-// The island blooms out of a dot this size and folds back into one.
-const DOT = 40;
-// The card and the open list share one width, so swapping between them only
-// moves the height.
 const CARD = "w-[22rem] max-w-[calc(100vw-2rem)]";
-// Closing waits a beat, so a shell resizing under the pointer never flaps.
 const COLLAPSE_DELAY = 120;
-// The island's size spring. Less bounce than SPRING_MORPH: a toast resizes
-// often, and an overshooting height reads as a wobble. Local because only this
-// shell morphs between so many sizes.
-const ISLAND_SPRING = { type: "spring", duration: 0.45, bounce: 0.08 } as const;
-const FOLD = { duration: 0.25, ease: EASE_OUT } as const;
+const ISLAND_TRANSITION = { duration: 0.2, ease: EASE_OUT } as const;
+const FOLD = { duration: 0.16, ease: EASE_OUT } as const;
 const FADE = { duration: 0.12, ease: EASE_OUT } as const;
-// New content blooms in once the shell is most of the way open, instead of
-// riding the whole spring, so it is never seen half clipped.
-const CONTENT_IN = {
-  default: ISLAND_SPRING,
-  opacity: { duration: 0.18, delay: 0.05, ease: EASE_OUT },
-  filter: { duration: 0.22, delay: 0.05, ease: EASE_OUT },
-} as const;
-// Overlaps the incoming fade, so a swap is a crossfade and never a blank blink.
+const CONTENT_IN = { duration: 0.16, ease: EASE_OUT } as const;
 const CONTENT_OUT = { duration: 0.1, ease: EASE_OUT } as const;
 // A swipe this far (px) or this fast (px/s) dismisses.
 const SWIPE_DISTANCE = 72;
@@ -267,11 +252,10 @@ function Island({
   const ordered = fromBottom ? toasts : [...toasts].reverse();
   const rowTransition = reduce ? FADE : CONTENT_IN;
   const shellTransition = reduce
-    ? { width: { duration: 0 }, height: { duration: 0 }, default: { duration: 0.15, ease: EASE_OUT } }
+    ? { width: { duration: 0 }, height: { duration: 0 }, default: { duration: 0.12, ease: EASE_OUT } }
     : {
-        default: ISLAND_SPRING,
-        opacity: { duration: 0.18, ease: EASE_OUT },
-        filter: { duration: 0.24, ease: EASE_OUT },
+        default: ISLAND_TRANSITION,
+        opacity: { duration: 0.16, ease: EASE_OUT },
       };
   // Outgoing content holds the corner it was pinned to while it fades.
   const anchorX = position.endsWith("right") ? "right" : "left";
@@ -284,21 +268,19 @@ function Island({
       aria-label={labels.region}
       // Reachable from the keyboard even as a pill with nothing to press.
       tabIndex={0}
-      initial={reduce ? { opacity: 0 } : { opacity: 0, width: DOT, height: DOT, y: 16 * edge, filter: "blur(6px)" }}
+      initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6 * edge }}
       animate={{
         opacity: 1,
         x: 0,
         y: 0,
-        filter: "blur(0px)",
         ...(size ? { width: size.width, height: size.height } : {}),
       }}
-      // Folds back into the dot, or flies off the way it was swiped.
       exit={
         reduce
           ? { opacity: 0, transition: FADE }
           : flung
-            ? { opacity: 0, x: flung * 160, filter: "blur(4px)", transition: FOLD }
-            : { opacity: 0, width: DOT, height: DOT, y: 10 * edge, filter: "blur(6px)", transition: FOLD }
+            ? { opacity: 0, x: flung * 96, transition: FOLD }
+            : { opacity: 0, y: 4 * edge, transition: FOLD }
       }
       transition={shellTransition}
       drag={!open && canSwipe ? "x" : false}
@@ -417,10 +399,9 @@ function Slot({
   return (
     <motion.div
       ref={ref}
-      initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: fromBottom ? 4 : -4, filter: "blur(4px)" }}
-      animate={reduce ? { opacity: 1 } : { opacity: 1, scale: 1, y: 0, filter: "blur(0px)" }}
-      // Out fast and blur-free, before the resizing shell can clip it.
-      exit={reduce ? { opacity: 0, transition: FADE } : { opacity: 0, scale: 0.97, transition: CONTENT_OUT }}
+      initial={reduce ? { opacity: 0 } : { opacity: 0, y: fromBottom ? 3 : -3 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, transition: CONTENT_OUT }}
       transition={reduce ? FADE : CONTENT_IN}
       style={{ transformOrigin: origin }}
       className={className}
@@ -465,12 +446,12 @@ function Row({
     <motion.li
       ref={ref}
       layout="position"
-      initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6 }}
+      initial={reduce ? { opacity: 0 } : { opacity: 0, y: 3 }}
       animate={{ opacity: 1, x: 0, y: 0 }}
       exit={
         reduce || !flung
           ? { opacity: 0, transition: FADE }
-          : { opacity: 0, x: flung * 160, transition: FOLD }
+          : { opacity: 0, x: flung * 96, transition: FOLD }
       }
       transition={transition}
       drag={canSwipe ? "x" : false}

@@ -71,15 +71,15 @@ function useTabs() {
   return ctx;
 }
 
-// Settle without overshoot: a scrollable tab list would turn even a small
-// overshoot into a transient scrollbar and layout shift.
-// Scale stiffness and damping together for a quicker glide with the same feel.
 const transition: Transition = {
-  type: "spring",
-  stiffness: 245,
-  damping: 36,
-  mass: 1.2,
+  duration: 0.16,
+  ease: EASE_OUT,
 };
+const trackSpring = {
+  stiffness: 560,
+  damping: 48,
+  mass: 0.55,
+} as const;
 
 /**
  * Pass a union of tab values as `T` (or let `value` infer it) and
@@ -128,10 +128,10 @@ export function Tabs<T extends string = string>({
     },
     [controlled, onValueChange],
   );
-  const x = useSpring(0, transition);
-  const y = useSpring(0, transition);
-  const width = useSpring(0, transition);
-  const height = useSpring(0, transition);
+  const x = useSpring(0, trackSpring);
+  const y = useSpring(0, trackSpring);
+  const width = useSpring(0, trackSpring);
+  const height = useSpring(0, trackSpring);
   const track = useMemo(() => ({ x, y, width, height }), [x, y, width, height]);
   const [placed, setPlaced] = useState(false);
   const [tabs, setTabs] = useState<Map<string, boolean>>(new Map());
