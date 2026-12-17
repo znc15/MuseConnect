@@ -401,7 +401,8 @@ async def test_group_requires_mention_or_command_and_shares_only_its_own_side_ch
     )
     assert [call[1] for call in harness.muse.sends] == ["created-1"] * 3
     assert len(harness.muse.new_titles) == 1
-    assert (await harness.store.list_activities())[0].level == "warn"
+    assert any("[群聊近期上下文]" in call[0] and "日常闲聊" in call[0] for call in harness.muse.sends)
+    assert all(event.level != "warn" for event in await harness.store.list_activities())
 
 
 async def test_parallel_first_group_messages_create_one_binding(harness: Harness) -> None:

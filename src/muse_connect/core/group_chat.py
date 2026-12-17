@@ -746,7 +746,13 @@ class GroupChatManager:
                 thread_id=output.thread_id,
             )
         except Exception as exc:
-            error = f"发送失败，请检查渠道连接和目标设置。({type(exc).__name__})"
+            from muse_connect.channels.onebot_v11 import OneBotActionError
+            from muse_connect.channels.qq_bot import QQBotAPIError
+
+            if isinstance(exc, (QQBotAPIError, OneBotActionError)):
+                error = str(exc)
+            else:
+                error = f"发送失败，请检查渠道连接和目标设置。({type(exc).__name__})"
         now = utc_now().isoformat()
         return Delivery(
             delivery_id=uuid4().hex,

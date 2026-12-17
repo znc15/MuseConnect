@@ -25,14 +25,16 @@ from cryptography.hazmat.primitives.padding import PKCS7
 from websockets.asyncio.server import ServerConnection, serve
 
 from muse_connect.channels import feishu, qq_bot
+from muse_connect.channels.base import ChannelRegistry
 from muse_connect.channels.feishu import (
     FeishuAdapter,
     FeishuFrame,
     decode_feishu_frame,
     encode_feishu_frame,
 )
-from muse_connect.channels.qq_bot import QQBotAdapter
+from muse_connect.channels.qq_bot import QQBotAdapter, QQBotAPIError
 from muse_connect.config import Settings
+from muse_connect.core.router import MessageRouter
 from muse_connect.models import (
     Attachment,
     AttachmentKind,
@@ -42,6 +44,9 @@ from muse_connect.models import (
     OutboundMessage,
 )
 from muse_connect.proxy import ProxyManager, ProxyRequiredError
+from muse_connect.store import StateStore
+from muse_connect.web.app import AppContext, create_app
+from tests.test_router import FakeMuse
 
 _QQ_SECRET = "测试-qq-secret"
 _FEISHU_SECRET = "feishu-app-secret"
@@ -1208,3 +1213,735 @@ async def test_startup_status_and_logs_omit_upstream_response_secrets(
             assert secret not in adapter.status().detail and secret not in caplog.text
     finally:
         await adapter.stop()
+
+
+async def test_qq_group_message_create_mentions_context_and_quotes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _MockHTTP(monkeypatch, _qq_auth)
+    adapter = QQBotAdapter(_settings(tmp_path))
+    messages: asyncio.Queue[InboundMessage] = asyncio.Queue()
+    adapter.set_inbound_handler(messages.put)
+    await adapter.start()
+    try:
+        events = [
+            {
+                "op": 0,
+                "id": "ev-g1",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m1",
+                    "group_openid": "group-openid",
+                    "author": {"member_openid": "u1", "member_nickname": "Alice"},
+                    "content": "大家好",
+                    "message_scene": {"ext": ["msg_idx=idx-1"]},
+                },
+            },
+            {
+                "op": 0,
+                "id": "ev-g2",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m2",
+                    "group_openid": "group-openid",
+                    "author": {"member_openid": "u2", "member_nickname": "Bob"},
+                    "content": "<@!u1> 帮我看下",
+                    "mentions": [{"id": "u1", "is_you": False, "username": "Alice"}],
+                },
+            },
+            {
+                "op": 0,
+                "id": "ev-g3",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m3",
+                    "group_openid": "group-openid",
+                    "author": {"member_openid": "u2", "member_nickname": "Bob"},
+                    "content": "<@!bot-openid> 帮我看下 <@!u1>",
+                    "mentions": [
+                        {"id": "bot-openid", "is_you": True, "username": "MuseBot"},
+                        {"id": "u1", "is_you": False, "username": "Alice"},
+                    ],
+                    "message_scene": {"ext": ["msg_idx=idx-3", "ref_msg_idx=idx-1"]},
+                },
+            },
+            {
+                "op": 0,
+                "id": "ev-g4",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m4",
+                    "group_openid": "group-openid",
+                    "author": {"member_openid": "u3"},
+                    "content": "<@!qq-app> 在吗",
+                },
+            },
+            {
+                "op": 0,
+                "id": "ev-bot",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-bot",
+                    "group_openid": "group-openid",
+                    "author": {"member_openid": "other-bot", "bot": True},
+                    "content": "ignore me",
+                },
+            },
+        ]
+        for payload in events:
+            raw = _json(payload)
+            assert await adapter.handle_webhook(raw, _qq_signed(raw)) == (200, {"op": 12, "d": 0})
+
+        first = await _take(messages)
+        second = await _take(messages)
+        third = await _take(messages)
+        fourth = await _take(messages)
+        assert messages.empty()
+
+        assert (first.message_id, first.mentioned_bot, first.text, first.user_name) == (
+            "m1",
+            False,
+            "大家好",
+            "Alice",
+        )
+        assert (second.message_id, second.mentioned_bot, second.text) == (
+            "m2",
+            False,
+            "<@!u1> 帮我看下",
+        )
+        assert (
+            third.message_id,
+            third.mentioned_bot,
+            third.text,
+            third.reply_to_message_id,
+            third.reply_to_text,
+            third.reply_to_sender,
+        ) == ("m3", True, "帮我看下 <@!u1>", "m1", "大家好", "Alice")
+        assert (fourth.message_id, fourth.mentioned_bot, fourth.text) == ("m4", True, "在吗")
+        assert len(adapter.recent_group_messages("group-openid", limit=10)) == 4
+    finally:
+        await adapter.stop()
+    assert adapter.recent_group_messages("group-openid", limit=10) == []
+
+
+async def test_qq_proactive_group_send_async_audit_and_passive_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mode = {"behavior": "audit"}
+    posted: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _QQ_TOKEN_PATH:
+            return _qq_auth(request)
+        body = json.loads(request.content)
+        posted.append(body)
+        behavior = mode["behavior"]
+        if behavior == "audit":
+            return _ok({"code": 304023, "message": "async audit", "id": "audit-1"})
+        if behavior == "direct":
+            return _ok({"id": "proactive-1"})
+        if behavior == "fallback_required":
+            if "msg_id" not in body and "event_id" not in body:
+                return httpx.Response(
+                    429,
+                    headers={"x-tps-trace-id": "trace-22009"},
+                    json={"code": 22009, "message": f"secret:{_QQ_SECRET}"},
+                )
+            return _ok({"id": f"passive-{len(posted)}"})
+        if behavior == "muted":
+            return httpx.Response(
+                403,
+                headers={"x-tps-trace-id": "trace-muted"},
+                json={"code": 40054002, "message": f"muted:{_QQ_SECRET}"},
+            )
+        return _ok({"id": "ok"})
+
+    _MockHTTP(monkeypatch, respond)
+    adapter = QQBotAdapter(_settings(tmp_path))
+    messages: asyncio.Queue[InboundMessage] = asyncio.Queue()
+    adapter.set_inbound_handler(messages.put)
+    await adapter.start()
+    try:
+        # 1. 304023 async audit counts as success
+        msg_id = await adapter.send(
+            OutboundMessage(
+                channel=ChannelType.QQ_BOT,
+                chat_id="g-pro",
+                scope=ChatScope.GROUP,
+                text="audit message",
+            )
+        )
+        assert msg_id == "audit-1"
+
+        # 2. Pure proactive send works when platform permits it
+        mode["behavior"] = "direct"
+        posted.clear()
+        assert (
+            await adapter.send(
+                OutboundMessage(
+                    channel=ChannelType.QQ_BOT,
+                    chat_id="g-pro",
+                    scope=ChatScope.GROUP,
+                    text="direct proactive",
+                )
+            )
+            == "proactive-1"
+        )
+        assert "msg_id" not in posted[0] and "event_id" not in posted[0]
+
+        # 3. Record GROUP_MSG_RECEIVE event_id -> fallback uses event_id when pure proactive rejected
+        mode["behavior"] = "fallback_required"
+        posted.clear()
+        receive_raw = _json(
+            {
+                "op": 0,
+                "id": "evt-open-1",
+                "t": "GROUP_MSG_RECEIVE",
+                "d": {"group_openid": "g-evt"},
+            }
+        )
+        assert await adapter.handle_webhook(receive_raw, _qq_signed(receive_raw)) == (
+            200,
+            {"op": 12, "d": 0},
+        )
+        long_text = "x" * 2000
+        sent = await adapter.send(
+            OutboundMessage(
+                channel=ChannelType.QQ_BOT,
+                chat_id="g-evt",
+                scope=ChatScope.GROUP,
+                text=long_text,
+            )
+        )
+        assert sent == "passive-2"
+        # First call fails pure proactive, second retries with event_id, third sticks to event_id!
+        assert len(posted) == 3
+        assert "event_id" not in posted[0]
+        assert posted[1]["event_id"] == "evt-open-1" and posted[1]["msg_seq"] == 1
+        assert posted[2]["event_id"] == "evt-open-1" and posted[2]["msg_seq"] == 2
+
+        # 4. Inbound group msg caches passive msg_id (preferred before event_id)
+        posted.clear()
+        inbound_raw = _json(
+            {
+                "op": 0,
+                "id": "ev-in-1",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "recent-msg-99",
+                    "group_openid": "g-evt",
+                    "author": {"member_openid": "u1"},
+                    "content": "hi",
+                },
+            }
+        )
+        assert await adapter.handle_webhook(inbound_raw, _qq_signed(inbound_raw)) == (
+            200,
+            {"op": 12, "d": 0},
+        )
+        await _take(messages)
+        await adapter.send(
+            OutboundMessage(
+                channel=ChannelType.QQ_BOT,
+                chat_id="g-evt",
+                scope=ChatScope.GROUP,
+                text="proactive via msg_id",
+            )
+        )
+        assert posted[1]["msg_id"] == "recent-msg-99" and posted[1]["msg_seq"] == 1
+
+        # 5. Muted bot (40054002) never falls back to passive handles and never leaks upstream secret
+        mode["behavior"] = "muted"
+        posted.clear()
+        with pytest.raises(QQBotAPIError) as muted_exc:
+            await adapter.send(
+                OutboundMessage(
+                    channel=ChannelType.QQ_BOT,
+                    chat_id="g-evt",
+                    scope=ChatScope.GROUP,
+                    text="blocked",
+                )
+            )
+        assert len(posted) == 1
+        assert muted_exc.value.code == 40054002
+        assert "禁言" in str(muted_exc.value)
+        assert "trace-muted" in str(muted_exc.value)
+        assert _QQ_SECRET not in str(muted_exc.value)
+
+        # 6. GROUP_MSG_REJECT clears passive handles so proactive rejection raises structured error
+        mode["behavior"] = "fallback_required"
+        reject_raw = _json(
+            {
+                "op": 0,
+                "id": "evt-reject-1",
+                "t": "GROUP_MSG_REJECT",
+                "d": {"group_openid": "g-evt"},
+            }
+        )
+        assert await adapter.handle_webhook(reject_raw, _qq_signed(reject_raw)) == (
+            200,
+            {"op": 12, "d": 0},
+        )
+        with pytest.raises(QQBotAPIError) as err:
+            await adapter.send(
+                OutboundMessage(
+                    channel=ChannelType.QQ_BOT,
+                    chat_id="g-evt",
+                    scope=ChatScope.GROUP,
+                    text="cannot fallback now",
+                )
+            )
+        assert err.value.code == 22009
+        assert "trace-22009" in str(err.value)
+        assert "配额" in str(err.value)
+        assert _QQ_SECRET not in str(err.value)
+    finally:
+        await adapter.stop()
+
+
+async def test_qq_recall_and_batch_remove_members(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str, Any]] = []
+    fail_code: dict[str, int | None] = {"recall": None, "kick_on_batch": None}
+    kick_batches = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal kick_batches
+        if request.url.path == _QQ_TOKEN_PATH:
+            return _qq_auth(request)
+        body = json.loads(request.content) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        if request.method == "DELETE":
+            if fail_code["recall"] is not None:
+                return httpx.Response(
+                    403,
+                    headers={"x-tps-trace-id": "tr-recall"},
+                    json={"code": fail_code["recall"], "message": f"leak:{_QQ_SECRET}"},
+                )
+            return httpx.Response(204, content=b"")
+        if request.url.path.endswith("/batch_remove_members"):
+            kick_batches += 1
+            if fail_code["kick_on_batch"] == kick_batches:
+                return httpx.Response(
+                    403,
+                    headers={"x-tps-trace-id": "tr-11253"},
+                    json={"code": 11253, "message": f"app privilege not pass {_QQ_SECRET}"},
+                )
+            return httpx.Response(200, content=b"")
+        return _ok({})
+
+    _MockHTTP(monkeypatch, respond)
+    adapter = QQBotAdapter(_settings(tmp_path))
+    await adapter.start()
+    try:
+        res_group = await adapter.recall_message("g-1", "msg-1", scope=ChatScope.GROUP)
+        assert res_group["ok"] is True
+        res_user = await adapter.recall_message("u-1", "msg-2", scope=ChatScope.PRIVATE)
+        assert res_user["ok"] is True
+        assert calls[:2] == [
+            ("DELETE", "/v2/groups/g-1/messages/msg-1", None),
+            ("DELETE", "/v2/users/u-1/messages/msg-2", None),
+        ]
+
+        fail_code["recall"] = 40103011
+        res_err = await adapter.recall_message("g-1", "msg-3", scope=ChatScope.GROUP)
+        assert res_err["ok"] is False and res_err["code"] == 40103011
+        assert "群管理权限" in res_err["detail"]
+        assert "tr-recall" in res_err["detail"]
+        assert _QQ_SECRET not in res_err["detail"]
+
+        members = [f"m-{i}" for i in range(25)] + ["m-0", "m-1"]
+        res_kick = await adapter.remove_group_members("g-1", members)
+        assert res_kick["ok"] is True and len(res_kick["removed"]) == 25 and res_kick["failed"] == []
+        kick_calls = [c for c in calls if c[1] == "/v2/groups/g-1/batch_remove_members"]
+        assert [len(c[2]["member_openids"]) for c in kick_calls] == [20, 5]
+
+        kick_batches = 0
+        fail_code["kick_on_batch"] = 2
+        res_partial = await adapter.remove_group_members("g-1", [f"x-{i}" for i in range(22)])
+        assert res_partial["ok"] is False
+        assert res_partial["code"] == 11253
+        assert len(res_partial["removed"]) == 20
+        assert res_partial["failed"] == ["x-20", "x-21"]
+        assert "QQ 开放平台" in res_partial["detail"]
+        assert "tr-11253" in res_partial["detail"]
+        assert _QQ_SECRET not in res_partial["detail"]
+    finally:
+        await adapter.stop()
+
+
+async def test_router_qq_bot_full_group_context_triggers_and_moderation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent_bodies: list[dict[str, Any]] = []
+    recalled: list[str] = []
+    kicked: list[list[str]] = []
+    flags = {"kick_11253": False, "proactive_fail": False}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _QQ_TOKEN_PATH:
+            return _qq_auth(request)
+        if request.method == "DELETE" and "/messages/" in request.url.path:
+            recalled.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(204, content=b"")
+        if request.url.path.endswith("/batch_remove_members"):
+            body = json.loads(request.content)
+            if flags["kick_11253"]:
+                return httpx.Response(403, json={"code": 11253, "message": "not pass"})
+            kicked.append(body["member_openids"])
+            return httpx.Response(200, content=b"")
+        if request.url.path.endswith("/messages"):
+            body = json.loads(request.content)
+            sent_bodies.append(body)
+            if flags["proactive_fail"] and "msg_id" not in body and "event_id" not in body:
+                return httpx.Response(429, json={"code": 22009, "message": "rate limit"})
+            return _ok({"id": f"bot-msg-{len(sent_bodies)}"})
+        return _ok({})
+
+    _MockHTTP(monkeypatch, respond)
+    settings = _settings(
+        tmp_path,
+        QQ_BOT_ADMIN_USERS="admin-1,admin-2",
+        QQ_BOT_ALLOWED_GROUPS="g-1",
+        QQ_BOT_GROUP_TRIGGER_MODE="mention_or_keyword",
+        QQ_BOT_GROUP_TRIGGER_KEYWORDS="muse,助手",
+        QQ_BOT_GROUP_CONTEXT_MESSAGES=5,
+        PROACTIVE_PUSH_ENABLED=True,
+        PROACTIVE_PUSH_TARGETS="qq_bot",
+    )
+    store = StateStore(settings.db_path)
+    await store.initialize()
+    adapter = QQBotAdapter(settings)
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    muse = FakeMuse()
+    router = MessageRouter(settings, muse, store, registry)
+    adapter.set_inbound_handler(router.handle_inbound)
+
+    async def dispatch(payload: dict[str, Any]) -> None:
+        raw = _json(payload)
+        assert await adapter.handle_webhook(raw, _qq_signed(raw)) == (200, {"op": 12, "d": 0})
+        if adapter._inbound_tasks:
+            await asyncio.gather(*list(adapter._inbound_tasks))
+
+    await adapter.start()
+    try:
+        # 1. Ambient messages (including slash path) are buffered without triggering Muse or ignored logs
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e1",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-1",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "u-1", "member_nickname": "张三"},
+                    "content": "先讨论方案A",
+                    "message_scene": {"ext": ["msg_idx=idx-1"]},
+                },
+            }
+        )
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e2",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-2",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "u-2", "member_nickname": "李四"},
+                    "content": "/etc/hosts 也要改一下",
+                    "message_scene": {"ext": ["msg_idx=idx-2"]},
+                },
+            }
+        )
+        assert not muse.sends and not sent_bodies
+        activities = await store.list_activities(limit=20)
+        assert not any(item.title == "已忽略消息" for item in activities)
+
+        # 2. Keyword trigger drains rolling group context into Muse prompt
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e3",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-3",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "u-1", "member_nickname": "张三"},
+                    "content": "请 Muse 总结一下刚才的内容",
+                },
+            }
+        )
+        assert len(muse.sends) == 1
+        prompt_sent = muse.sends[0][0]
+        assert "[群聊近期上下文]" in prompt_sent
+        assert "张三: 先讨论方案A" in prompt_sent
+        assert "李四: /etc/hosts 也要改一下" in prompt_sent
+        assert "[当前消息]\n张三: 请 Muse 总结一下刚才的内容" in prompt_sent
+
+        # 3. Switching to trigger mode "all" triggers Muse on unmentioned chat
+        settings.qq_bot_group_trigger_mode = "all"
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e4",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-4",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "u-2"},
+                    "content": "全量模式下直接回复我",
+                },
+            }
+        )
+        assert len(muse.sends) == 2
+        settings.qq_bot_group_trigger_mode = "mention_or_keyword"
+
+        # 4. Non-admin /recall and /kick are rejected and audited
+        sent_bodies.clear()
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e5",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-5",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "u-2"},
+                    "content": "/recall last",
+                },
+            }
+        )
+        assert "仅供管理员" in sent_bodies[-1]["content"]
+        assert not recalled
+
+        # 5. Admin /recall recent lists recent messages (including bot's own messages)
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e6",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-6",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "admin-1"},
+                    "content": "/recall recent",
+                },
+            }
+        )
+        assert "当前群近期消息" in sent_bodies[-1]["content"] and "bot-msg-" in sent_bodies[-1]["content"]
+
+        # 6. Admin quoted /recall recalls referenced msg_idx
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e7",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-7",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "admin-1"},
+                    "content": "/recall",
+                    "message_scene": {"ext": ["ref_msg_idx=idx-1"]},
+                },
+            }
+        )
+        assert recalled == ["m-1"] and "已撤回消息 m-1" in sent_bodies[-1]["content"]
+
+        # 7. Admin /kick cannot remove self or configured admin
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e8",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-8",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "admin-1"},
+                    "content": "/kick admin-2",
+                },
+            }
+        )
+        assert "管理员" in sent_bodies[-1]["content"] and not kicked
+
+        # 8. Admin /kick via quote removes member; 11253 error surfaces hint in reply & audit log
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e9",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-9",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "admin-1"},
+                    "content": "/kick",
+                    "message_scene": {"ext": ["ref_msg_idx=idx-2"]},
+                },
+            }
+        )
+        assert kicked == [["u-2"]] and "已移出 1 名群成员" in sent_bodies[-1]["content"]
+
+        flags["kick_11253"] = True
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e10",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-10",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "admin-1"},
+                    "content": "/kick <@!u-1>",
+                },
+            }
+        )
+        assert "11253" in sent_bodies[-1]["content"] and "QQ 开放平台" in sent_bodies[-1]["content"]
+
+        # 9. /push test failure surfaces sanitized QQBotAPIError reason
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e11",
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "id": "m-11",
+                    "group_openid": "g-1",
+                    "author": {"member_openid": "admin-1"},
+                    "content": "/push here 测试群",
+                },
+            }
+        )
+        # Clear passive handles so proactive send fails with 22009
+        adapter._group_passive_msgs.clear()
+        adapter._group_event_ids.clear()
+        flags["proactive_fail"] = True
+        await dispatch(
+            {
+                "op": 0,
+                "id": "e12",
+                "t": "C2C_MESSAGE_CREATE",
+                "d": {
+                    "id": "p-1",
+                    "author": {"user_openid": "admin-1"},
+                    "content": "/push test hello",
+                },
+            }
+        )
+        assert "失败原因：" in sent_bodies[-1]["content"] and "22009" in sent_bodies[-1]["content"]
+
+        mod_logs = [
+            item for item in await store.list_activities(limit=30) if item.kind == "moderation"
+        ]
+        assert any(item.title == "已拒绝非管理员群管操作" for item in mod_logs)
+        assert any(item.title == "已撤回群消息" for item in mod_logs)
+        assert any(item.title == "已移出群成员" for item in mod_logs)
+        assert any(
+            item.title == "移出群成员失败" and item.metadata.get("code") == 11253
+            for item in mod_logs
+        )
+    finally:
+        await adapter.stop()
+        await store.close()
+
+
+async def test_web_api_qq_bot_moderation_endpoints(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kick_error = {"enabled": False}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _QQ_TOKEN_PATH:
+            return _qq_auth(request)
+        if request.method == "DELETE" and request.url.path == "/v2/groups/g-api/messages/msg-99":
+            return httpx.Response(204, content=b"")
+        if request.url.path == "/v2/groups/g-api/batch_remove_members":
+            if kick_error["enabled"]:
+                return httpx.Response(403, json={"code": 11253, "message": "denied"})
+            return httpx.Response(200, content=b"")
+        return _ok({})
+
+    real_async_client = httpx.AsyncClient
+    _MockHTTP(monkeypatch, respond)
+    settings = _settings(
+        tmp_path,
+        ADMIN_TOKEN="secret-admin",
+        QQ_BOT_ADMIN_USERS="admin-1",
+    )
+    store = StateStore(settings.db_path)
+    await store.initialize()
+    adapter = QQBotAdapter(settings)
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    muse = FakeMuse()
+    router = MessageRouter(settings, muse, store, registry)
+
+    class _NoopWatcher:
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def poll_once(self) -> None:
+            pass
+
+    app = create_app(
+        AppContext(
+            settings=settings,
+            store=store,
+            muse=muse,
+            channels=registry,
+            router=router,
+            watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        )
+    )
+    headers = {"Authorization": "Bearer secret-admin"}
+    await adapter.start()
+    try:
+        async with real_async_client(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            unauth = await client.post(
+                "/api/channels/qq-bot/groups/g-api/recall", json={"message_id": "msg-99"}
+            )
+            assert unauth.status_code == 401
+
+            rec = await client.post(
+                "/api/channels/qq-bot/groups/g-api/recall",
+                headers=headers,
+                json={"message_id": "msg-99"},
+            )
+            assert rec.status_code == 200 and rec.json()["ok"] is True
+
+            blocked = await client.post(
+                "/api/channels/qq-bot/groups/g-api/remove-members",
+                headers=headers,
+                json={"member_openids": ["admin-1"]},
+            )
+            assert blocked.status_code == 400
+
+            ok_kick = await client.post(
+                "/api/channels/qq-bot/groups/g-api/remove-members",
+                headers=headers,
+                json={"member_openids": ["u-10", "u-10"]},
+            )
+            assert ok_kick.status_code == 200 and ok_kick.json()["removed"] == ["u-10"]
+
+            kick_error["enabled"] = True
+            denied = await client.post(
+                "/api/channels/qq-bot/groups/g-api/remove-members",
+                headers=headers,
+                json={"member_openids": ["u-11"]},
+            )
+            assert denied.status_code == 200
+            assert denied.json()["ok"] is False and denied.json()["code"] == 11253
+    finally:
+        await adapter.stop()
+        await store.close()

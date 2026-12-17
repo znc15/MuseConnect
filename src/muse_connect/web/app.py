@@ -53,6 +53,7 @@ from muse_connect.models import (
     Attachment,
     ChannelStatus,
     ChannelType,
+    ChatScope,
     MuseMailInfo,
     MuseMessage,
     MuseOverviewInfo,
@@ -152,6 +153,19 @@ class _PushSendRequest(BaseModel):
     route_ids: list[str] | None = None
     include_prefix: bool = False
     target: dict[str, Any] | None = None
+
+
+class _QQBotRecallRequest(BaseModel):
+    message_id: str = Field(min_length=1, max_length=256)
+
+
+class _QQBotRemoveMembersRequest(BaseModel):
+    member_openids: list[str] = Field(min_length=1, max_length=100)
+
+
+class _QQRemoveMembersRequest(BaseModel):
+    member_ids: list[str] = Field(min_length=1, max_length=100)
+    reject_add_request: bool = False
 
 
 class _DecisionRequest(BaseModel):
@@ -1823,6 +1837,125 @@ def create_app(
             raise HTTPException(404, unavailable)
         status_code, payload = await verify(dict(request.query_params))
         return PlainTextResponse(content=payload, status_code=status_code)
+
+    async def _run_group_recall(
+        channel: ChannelType,
+        unavailable: str,
+        group_id: str,
+        message_id: str,
+    ) -> dict[str, Any]:
+        adapter = context.channels.get(channel)
+        if adapter is None or not adapter.status().enabled:
+            raise HTTPException(503, unavailable)
+        result = await adapter.recall_message(group_id, message_id, scope=ChatScope.GROUP)
+        await context.store.record_activity(
+            level="success" if result.get("ok") else "error",
+            kind="moderation",
+            title="已撤回群消息" if result.get("ok") else "撤回群消息失败",
+            detail=f"{group_id} / {message_id}: {result.get('detail', '')}",
+            channel=channel.value,
+            metadata={
+                "action": "recall",
+                "group_id": group_id,
+                "message_id": message_id,
+                "operator": "web_admin",
+                **{
+                    k: result[k]
+                    for k in ("code", "err_code", "http_status", "trace_id")
+                    if result.get(k) not in (None, "")
+                },
+            },
+        )
+        return result
+
+    async def _run_group_remove_members(
+        channel: ChannelType,
+        unavailable: str,
+        admins: set[str],
+        group_id: str,
+        raw_members: list[str],
+        *,
+        empty_hint: str,
+        reject_add_request: bool = False,
+    ) -> dict[str, Any]:
+        adapter = context.channels.get(channel)
+        if adapter is None or not adapter.status().enabled:
+            raise HTTPException(503, unavailable)
+        cleaned = list(dict.fromkeys(m.strip() for m in raw_members if m.strip()))
+        if not cleaned:
+            raise HTTPException(400, empty_hint)
+        if any(member in admins for member in cleaned):
+            raise HTTPException(400, "不能移出配置中的管理员账号。")
+        if channel == ChannelType.QQ:
+            result = await adapter.remove_group_members(
+                group_id, cleaned, reject_add_request=reject_add_request
+            )
+        else:
+            result = await adapter.remove_group_members(group_id, cleaned)
+        await context.store.record_activity(
+            level="success" if result.get("ok") else "error",
+            kind="moderation",
+            title="已移出群成员" if result.get("ok") else "移出群成员失败",
+            detail=f"{group_id} ({len(cleaned)} 人): {result.get('detail', '')}",
+            channel=channel.value,
+            metadata={
+                "action": "kick",
+                "group_id": group_id,
+                "member_ids": cleaned,
+                "removed": result.get("removed", []),
+                "failed": result.get("failed", []),
+                "operator": "web_admin",
+                **{
+                    k: result[k]
+                    for k in ("code", "err_code", "http_status", "trace_id")
+                    if result.get(k) not in (None, "")
+                },
+            },
+        )
+        return result
+
+    @api.post("/channels/qq-bot/groups/{group_openid}/recall")
+    async def qq_bot_recall_group_message(
+        group_openid: str, body: _QQBotRecallRequest
+    ) -> dict[str, Any]:
+        return await _run_group_recall(
+            ChannelType.QQ_BOT, "官方 QQ Bot 渠道未启用。", group_openid, body.message_id
+        )
+
+    @api.post("/channels/qq-bot/groups/{group_openid}/remove-members")
+    async def qq_bot_remove_group_members(
+        group_openid: str, body: _QQBotRemoveMembersRequest
+    ) -> dict[str, Any]:
+        return await _run_group_remove_members(
+            ChannelType.QQ_BOT,
+            "官方 QQ Bot 渠道未启用。",
+            context.settings.qq_bot_admins,
+            group_openid,
+            body.member_openids,
+            empty_hint="请提供至少一个有效的 member_openid。",
+        )
+
+    @api.post("/channels/qq/groups/{group_id}/recall")
+    async def qq_recall_group_message(
+        group_id: str, body: _QQBotRecallRequest
+    ) -> dict[str, Any]:
+        return await _run_group_recall(
+            ChannelType.QQ, "QQ OneBot v11 渠道未启用。", group_id, body.message_id
+        )
+
+    @api.post("/channels/qq/groups/{group_id}/remove-members")
+    async def qq_remove_group_members(
+        group_id: str, body: _QQRemoveMembersRequest
+    ) -> dict[str, Any]:
+        return await _run_group_remove_members(
+            ChannelType.QQ,
+            "QQ OneBot v11 渠道未启用。",
+            context.settings.qq_admins,
+            group_id,
+            body.member_ids,
+            empty_hint="请提供至少一个有效的成员 QQ 号。",
+            reject_add_request=body.reject_add_request,
+        )
 
     @app.post("/webhooks/qq-bot")
     async def qq_bot_webhook(request: Request) -> Response:

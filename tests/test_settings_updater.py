@@ -96,6 +96,9 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
                 "forward_ws_url": "ws://127.0.0.1:3001",
                 "access_token": "",
                 "has_access_token": False,
+                "group_trigger_mode": "mention_or_keyword",
+                "group_trigger_keywords": "",
+                "group_context_messages": 12,
                 **allowlists,
             },
             "qq_bot": {
@@ -105,6 +108,9 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
                 "app_id": "",
                 "client_secret": "",
                 "has_client_secret": False,
+                "group_trigger_mode": "mention_or_keyword",
+                "group_trigger_keywords": "",
+                "group_context_messages": 12,
                 **allowlists,
                 "webhook_path": "/webhooks/qq-bot",
             },
@@ -973,3 +979,71 @@ async def test_browser_settings_validate_mask_and_hot_apply(
             await manager.update(store, {"browser": payload})
     assert settings.browser_login_mode == "embedded"
     assert settings.browser_driver_url == "http://10.0.0.5:4444"
+
+
+async def test_qq_bot_group_settings_validate_and_hot_apply(
+    settings: Settings, store: StateStore
+) -> None:
+    manager = RuntimeSettingsManager(settings)
+    view, changed = await manager.update(
+        store,
+        {
+            "channels": {
+                "qq_bot": {
+                    "group_trigger_mode": "all",
+                    "group_trigger_keywords": "muse，助手\n机器人",
+                    "group_context_messages": 25,
+                }
+            }
+        },
+    )
+    assert changed == ["qq_bot"]
+    assert settings.qq_bot_group_trigger_mode == "all"
+    assert settings.qq_bot_group_keywords == ("muse", "助手", "机器人")
+    assert settings.qq_bot_group_context_messages == 25
+    assert view["channels"]["qq_bot"]["group_trigger_mode"] == "all"
+    assert view["channels"]["qq_bot"]["group_context_messages"] == 25
+
+    for invalid in (
+        {"group_trigger_mode": "always"},
+        {"group_context_messages": -1},
+        {"group_context_messages": 51},
+    ):
+        with pytest.raises(ValueError):
+            await manager.update(store, {"channels": {"qq_bot": invalid}})
+    assert settings.qq_bot_group_trigger_mode == "all"
+    assert settings.qq_bot_group_context_messages == 25
+
+
+async def test_qq_onebot_group_settings_validate_and_hot_apply(
+    settings: Settings, store: StateStore
+) -> None:
+    manager = RuntimeSettingsManager(settings)
+    view, changed = await manager.update(
+        store,
+        {
+            "channels": {
+                "qq": {
+                    "group_trigger_mode": "all",
+                    "group_trigger_keywords": "muse，助手;bot",
+                    "group_context_messages": 18,
+                }
+            }
+        },
+    )
+    assert changed == ["qq"]
+    assert settings.qq_group_trigger_mode == "all"
+    assert settings.qq_group_keywords == ("muse", "助手", "bot")
+    assert settings.qq_group_context_messages == 18
+    assert view["channels"]["qq"]["group_trigger_mode"] == "all"
+    assert view["channels"]["qq"]["group_context_messages"] == 18
+
+    for invalid in (
+        {"group_trigger_mode": "always"},
+        {"group_context_messages": -1},
+        {"group_context_messages": 51},
+    ):
+        with pytest.raises(ValueError):
+            await manager.update(store, {"channels": {"qq": invalid}})
+    assert settings.qq_group_trigger_mode == "all"
+    assert settings.qq_group_context_messages == 18

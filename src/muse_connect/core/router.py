@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime
@@ -80,7 +82,15 @@ _ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {
     "/sync",
     "/push",
     "/yolo",
+    "/recall",
+    "/kick",
 }
+_ADMIN_GROUP_COMMANDS = {"/push", "/recall", "/kick"}
+_KNOWN_COMMANDS = _ADMIN_COMMANDS | {"/help", "/start", "/info", "/new", "/pick", "/voice"}
+_GROUP_CONTEXT_CHANNELS = {ChannelType.QQ, ChannelType.QQ_BOT}
+_GROUP_CONTEXT_MAX_CHATS = 200
+_MENTION_TOKEN = re.compile(r"^<@!?([^<>\s]+)>$")
+_CQ_AT_TOKEN = re.compile(r"^\[CQ:at,[^\]]*qq=(\d+)[^\]]*\]$")
 _INFO_ALIASES = {
     "overview": "",
     "account": "muse",
@@ -226,6 +236,7 @@ class MessageRouter:
         self._pick_seq = 0
         self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
         self._chat_choices: dict[str, list[str]] = {}
+        self._group_context: OrderedDict[str, deque[tuple[str, str]]] = OrderedDict()
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
         if channel not in IM_CHANNELS:
@@ -285,6 +296,56 @@ class MessageRouter:
                 message.chat_id, message.message_id, emoji, scope=message.scope
             )
 
+    def _group_trigger_config(self, channel: ChannelType) -> tuple[str, tuple[str, ...], int]:
+        if channel == ChannelType.QQ:
+            return (
+                self.settings.qq_group_trigger_mode,
+                self.settings.qq_group_keywords,
+                self.settings.qq_group_context_messages,
+            )
+        if channel == ChannelType.QQ_BOT:
+            return (
+                self.settings.qq_bot_group_trigger_mode,
+                self.settings.qq_bot_group_keywords,
+                self.settings.qq_bot_group_context_messages,
+            )
+        return ("mention_or_keyword", (), 0)
+
+    def _group_triggered(self, channel: ChannelType, text: str) -> bool:
+        mode, keywords, _ = self._group_trigger_config(channel)
+        if mode.strip().lower() == "all":
+            return True
+        if not text:
+            return False
+        lowered = text.casefold()
+        return any(keyword.casefold() in lowered for keyword in keywords)
+
+    def _remember_group_context(self, key: str, message: InboundMessage) -> None:
+        limit = max(0, int(self._group_trigger_config(message.channel)[2]))
+        if limit <= 0:
+            return
+        snippet = message.text.strip()
+        if not snippet and message.attachments:
+            snippet = " ".join(f"[附件:{a.filename}]" for a in message.attachments[:3])
+        if not snippet:
+            return
+        sender = (message.user_name or message.user_id or "群成员").strip()
+        buf = self._group_context.get(key)
+        if buf is None or buf.maxlen != limit:
+            buf = deque(buf or (), maxlen=limit)
+            self._group_context[key] = buf
+        else:
+            self._group_context.move_to_end(key)
+        buf.append((sender, snippet[:300]))
+        while len(self._group_context) > _GROUP_CONTEXT_MAX_CHATS:
+            self._group_context.popitem(last=False)
+
+    def _drain_group_context(self, key: str) -> str:
+        buf = self._group_context.pop(key, None)
+        if not buf:
+            return ""
+        return "\n".join(f"{sender}: {content}" for sender, content in buf)
+
     async def handle_inbound(self, message: InboundMessage) -> None:
         admins, users, groups = self._allowlists(message.channel)
         is_admin = message.user_id in admins
@@ -293,12 +354,29 @@ class MessageRouter:
         command, argument = "", ""
         if text.startswith("/"):
             words = text.split(maxsplit=1)
-            command = words[0].partition("@")[0].lower()
-            argument = words[1] if len(words) > 1 else ""
+            candidate = words[0].partition("@")[0].lower()
+            if (
+                not is_group
+                or message.channel not in _GROUP_CONTEXT_CHANNELS
+                or message.mentioned_bot
+                or candidate in _KNOWN_COMMANDS
+            ):
+                command = candidate
+                argument = words[1] if len(words) > 1 else ""
 
-        # An administrator can subscribe a group without allowing conversation in that group.
-        allowed = (command == "/push" and is_admin) or (
-            message.chat_id in groups and (message.mentioned_bot or bool(command))
+        ambient_group = (
+            is_group
+            and message.channel in _GROUP_CONTEXT_CHANNELS
+            and message.chat_id in groups
+            and not message.mentioned_bot
+            and not command
+        )
+        group_triggered = ambient_group and self._group_triggered(message.channel, text)
+
+        # An administrator can subscribe or moderate a group without allowing conversation in it.
+        allowed = (command in _ADMIN_GROUP_COMMANDS and is_admin) or (
+            message.chat_id in groups
+            and (message.mentioned_bot or bool(command) or group_triggered)
             if is_group
             else message.user_id in users
         )
@@ -308,6 +386,9 @@ class MessageRouter:
         if adapter and (text or message.attachments) and self.group_inbound:
             if await self.group_inbound(message):
                 return
+        if ambient_group and not group_triggered:
+            self._remember_group_context(key, message)
+            return
         if not allowed:
             await self.store.record_activity(
                 level="warn",
@@ -371,6 +452,19 @@ class MessageRouter:
         if command in _ADMIN_COMMANDS and (
             not is_admin or (is_group and command in _PRIVATE_ADMIN_COMMANDS)
         ):
+            if not is_admin and command in ("/recall", "/kick"):
+                await self.store.record_activity(
+                    level="warn",
+                    kind="moderation",
+                    title="已拒绝非管理员群管操作",
+                    detail=f"{command} ({message.chat_id})",
+                    channel=message.channel.value,
+                    metadata={
+                        "action": command.lstrip("/"),
+                        "group_id": message.chat_id,
+                        "operator": message.user_id,
+                    },
+                )
             await self._say(
                 adapter,
                 message,
@@ -388,6 +482,10 @@ class MessageRouter:
             return await self._say(adapter, message, await self._status_reply())
         if command == "/push":
             return await self._push_command(adapter, message, key, argument)
+        if command == "/recall":
+            return await self._recall_command(adapter, message, argument)
+        if command == "/kick":
+            return await self._kick_command(adapter, message, argument)
         if command == "/yolo":
             response, ok = await self._yolo_command(argument, message.channel)
             return await self._say(adapter, message, response) and ok
@@ -585,6 +683,10 @@ class MessageRouter:
                     lines.append("/yolo [on|off|status] 自动批准 Muse 审批（YOLO 模式）")
                     lines.append("/proxy 查看代理 · /proxy only on|off 切换仅走代理")
                     lines.append("/push 查看推送状态 · /push here 订阅当前聊天")
+                    if message.channel in _GROUP_CONTEXT_CHANNELS:
+                        member_hint = "成员QQ号" if message.channel == ChannelType.QQ else "成员OpenID"
+                        lines.append("/recall <消息ID|last|recent> 撤回群消息")
+                        lines.append(f"/kick <{member_hint}|@成员> 移出群成员")
                     if telegram:
                         lines.append("/sync 同步 Telegram 命令菜单")
                     if message.scope == ChatScope.PRIVATE:
@@ -701,11 +803,15 @@ class MessageRouter:
                     value or "系统测试通知：Muse 主动推送通道已就绪",
                     include_prefix=manager.config.include_source_prefix,
                 )
-                return await self._say(
-                    adapter,
-                    message,
-                    f"测试发送：成功 {result['sent_count']} 个，失败 {result['failed_count']} 个。",
-                ) and result["ok"]
+                summary = f"测试发送：成功 {result['sent_count']} 个，失败 {result['failed_count']} 个。"
+                errors = [
+                    str(item.get("error") or "").strip()
+                    for item in result.get("deliveries", [])
+                    if not item.get("ok") and item.get("error")
+                ]
+                if errors:
+                    summary += "\n失败原因：" + "；".join(errors[:2])
+                return await self._say(adapter, message, summary) and result["ok"]
             if subcommand in ("on", "off") and not value:
                 config = await manager.update(self.config_store, {"enabled": subcommand == "on"})
                 response = f"Muse 主动推送已{'开启' if config.enabled else '关闭'}。"
@@ -742,6 +848,184 @@ class MessageRouter:
             kind="push", title="已更新主动推送配置", detail=response, channel=message.channel.value
         )
         return await self._say(adapter, message, response)
+
+    @staticmethod
+    def _mentioned_member_ids(message: InboundMessage) -> list[str]:
+        raw = message.raw if isinstance(message.raw, dict) else {}
+        if message.channel == ChannelType.QQ:
+            from muse_connect.channels.onebot_v11 import extract_at_targets
+
+            return extract_at_targets(raw)
+        data = raw.get("d") if isinstance(raw.get("d"), dict) else {}
+        mentions = data.get("mentions")
+        if not isinstance(mentions, list):
+            return []
+        ids: list[str] = []
+        for entry in mentions:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("is_you") is True or entry.get("bot") is True:
+                continue
+            member_id = entry.get("member_openid") or entry.get("id")
+            if isinstance(member_id, str) and member_id.strip():
+                ids.append(member_id.strip())
+        return list(dict.fromkeys(ids))
+
+    async def _recall_command(
+        self, adapter: ChannelAdapter, message: InboundMessage, argument: str
+    ) -> bool:
+        arg = argument.strip()
+        is_group = message.scope == ChatScope.GROUP
+        if is_group:
+            target_group = message.chat_id
+            if arg.lower() == "recent":
+                recent = [
+                    item
+                    for item in adapter.recent_group_messages(target_group, limit=10)
+                    if item.get("message_id") and item.get("message_id") != message.message_id
+                ][-5:]
+                if not recent:
+                    await self._say(adapter, message, "当前群暂无可查询的近期消息缓存。")
+                    return True
+                lines = ["当前群近期消息（可使用 /recall <消息ID> 撤回）："]
+                for idx, item in enumerate(reversed(recent), 1):
+                    preview = (item.get("text") or "[无文本]").replace("\n", " ")[:40]
+                    if item.get("is_bot"):
+                        tag = f"{item.get('user_name') or '机器人'}（机器人）"
+                    else:
+                        sender = item.get("user_name") or item.get("user_id") or "群成员"
+                        uid = item.get("user_id") or ""
+                        tag = f"{sender} / {uid}" if uid and uid != sender else sender
+                    lines.append(f"{idx}. {item['message_id']} [{tag}]: {preview}")
+                return await self._say(adapter, message, "\n".join(lines))
+            if arg.lower() == "last":
+                recent = [
+                    item
+                    for item in adapter.recent_group_messages(target_group, limit=10)
+                    if item.get("message_id") and item.get("message_id") != message.message_id
+                ]
+                target_msg = recent[-1]["message_id"] if recent else ""
+                if not target_msg:
+                    await self._say(
+                        adapter,
+                        message,
+                        "未找到可撤回的上一条群消息，请提供消息 ID（/recall <消息ID>）。",
+                    )
+                    return False
+            elif arg:
+                target_msg = arg.split()[0]
+            elif message.reply_to_message_id:
+                target_msg = message.reply_to_message_id
+            else:
+                await self._say(
+                    adapter,
+                    message,
+                    "用法：/recall <消息ID|last|recent>（或引用目标消息后直接发送 /recall）",
+                )
+                return False
+        else:
+            parts = arg.split()
+            if len(parts) < 2:
+                group_label = "群号" if message.channel == ChannelType.QQ else "group_openid"
+                await self._say(adapter, message, f"私聊用法：/recall <{group_label}> <消息ID>")
+                return False
+            target_group, target_msg = parts[0], parts[1]
+
+        result = await adapter.recall_message(target_group, target_msg, scope=ChatScope.GROUP)
+        ok = bool(result.get("ok"))
+        detail = str(result.get("detail") or ("已撤回消息。" if ok else "撤回失败。"))
+        meta: dict[str, Any] = {
+            "action": "recall",
+            "group_id": target_group,
+            "message_id": target_msg,
+            "operator": message.user_id,
+        }
+        for key in ("code", "err_code", "http_status", "trace_id"):
+            if result.get(key) is not None and result.get(key) != "":
+                meta[key] = result[key]
+        await self.store.record_activity(
+            level="success" if ok else "error",
+            kind="moderation",
+            title="已撤回群消息" if ok else "撤回群消息失败",
+            detail=f"{target_group} / {target_msg}: {detail}",
+            channel=message.channel.value,
+            metadata=meta,
+        )
+        reply = f"已撤回消息 {target_msg}。" if ok else f"撤回消息失败：{detail}"
+        return await self._say(adapter, message, reply) and ok
+
+    async def _kick_command(
+        self, adapter: ChannelAdapter, message: InboundMessage, argument: str
+    ) -> bool:
+        arg = argument.strip()
+        is_group = message.scope == ChatScope.GROUP
+        member_ids: list[str] = []
+        if is_group:
+            target_group = message.chat_id
+            tokens = [tok for tok in re.split(r"[\s,，]+", arg) if tok] if arg else []
+            for token in tokens:
+                if matched := (_MENTION_TOKEN.fullmatch(token) or _CQ_AT_TOKEN.fullmatch(token)):
+                    member_ids.append(matched.group(1))
+                elif not token.startswith("@"):
+                    member_ids.append(token)
+            member_ids.extend(self._mentioned_member_ids(message))
+            if not member_ids and message.reply_to_message_id:
+                referenced = adapter.lookup_group_message(target_group, message.reply_to_message_id)
+                if referenced and not referenced.get("is_bot") and referenced.get("user_id"):
+                    member_ids.append(str(referenced["user_id"]))
+            if not member_ids:
+                id_label = "成员QQ号" if message.channel == ChannelType.QQ else "member_openid"
+                await self._say(
+                    adapter,
+                    message,
+                    f"用法：/kick <{id_label}|@成员>（可传多个，或引用成员消息后发送 /kick）",
+                )
+                return False
+        else:
+            tokens = [tok for tok in re.split(r"[\s,，]+", arg) if tok] if arg else []
+            if len(tokens) < 2:
+                if message.channel == ChannelType.QQ:
+                    usage = "私聊用法：/kick <群号> <成员QQ号> [成员QQ号2 ...]"
+                else:
+                    usage = "私聊用法：/kick <group_openid> <member_openid> [member_openid2 ...]"
+                await self._say(adapter, message, usage)
+                return False
+            target_group = tokens[0]
+            for token in tokens[1:]:
+                matched = _MENTION_TOKEN.fullmatch(token) or _CQ_AT_TOKEN.fullmatch(token)
+                member_ids.append(matched.group(1) if matched else token)
+
+        unique_members = list(dict.fromkeys(mid.strip() for mid in member_ids if mid.strip()))
+        admins, _, _ = self._allowlists(message.channel)
+        protected = [mid for mid in unique_members if mid == message.user_id or mid in admins]
+        if protected:
+            await self._say(adapter, message, "不能移出当前操作者或配置中的管理员账号。")
+            return False
+
+        result = await adapter.remove_group_members(target_group, unique_members)
+        ok = bool(result.get("ok"))
+        detail = str(result.get("detail") or ("已移出群成员。" if ok else "移出群成员失败。"))
+        meta: dict[str, Any] = {
+            "action": "kick",
+            "group_id": target_group,
+            "member_ids": unique_members,
+            "removed": result.get("removed", []),
+            "failed": result.get("failed", []),
+            "operator": message.user_id,
+        }
+        for key in ("code", "err_code", "http_status", "trace_id"):
+            if result.get(key) is not None and result.get(key) != "":
+                meta[key] = result[key]
+        await self.store.record_activity(
+            level="success" if ok else "error",
+            kind="moderation",
+            title="已移出群成员" if ok else "移出群成员失败",
+            detail=f"{target_group} ({len(unique_members)} 人): {detail}",
+            channel=message.channel.value,
+            metadata=meta,
+        )
+        reply = detail if ok else f"移出群成员失败：{detail}"
+        return await self._say(adapter, message, reply) and ok
 
     async def _info_reply(
         self,
@@ -1052,6 +1336,12 @@ class MessageRouter:
             text = f"[引用 {sender}]: {quoted[:500]}\n\n{text}"
         if not text.strip() and not attachments:
             return None
+        if message.scope == ChatScope.GROUP:
+            context = self._drain_group_context(self._conversation_key(message))
+            if context:
+                sender = (message.user_name or message.user_id or "群成员").strip()
+                current = f"{sender}: {text.strip()}" if text.strip() else f"{sender}: [附件]"
+                text = f"[群聊近期上下文]\n{context}\n\n[当前消息]\n{current}"
         return text, attachments
 
     async def _relay(

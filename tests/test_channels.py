@@ -15,9 +15,11 @@ from starlette.websockets import WebSocketDisconnect
 from websockets.exceptions import ConnectionClosedOK
 
 from muse_connect.channels import onebot_v11, telegram
+from muse_connect.channels.base import ChannelRegistry
 from muse_connect.channels.onebot_v11 import OneBotV11Adapter
 from muse_connect.channels.telegram import TelegramAdapter
 from muse_connect.config import Settings
+from muse_connect.core.router import MessageRouter
 from muse_connect.models import (
     ApprovalChoice,
     ApprovalRequest,
@@ -27,6 +29,9 @@ from muse_connect.models import (
     ChatScope,
     OutboundMessage,
 )
+from muse_connect.store import StateStore
+from muse_connect.web.app import AppContext, create_app
+from tests.test_router import FakeMuse
 
 
 def _settings(tmp_path: Path, **values) -> Settings:
@@ -656,6 +661,438 @@ async def test_onebot_forward_connects_reconnects_and_stops(tmp_path, monkeypatc
     finally:
         await adapter.stop()
     assert not adapter.status().connected and closed == [first, second]
+
+
+async def test_onebot_reply_resolution_group_history_recall_and_kick(tmp_path):
+    adapter = OneBotV11Adapter(_settings(tmp_path))
+    messages = asyncio.Queue()
+    adapter.set_inbound_handler(messages.put)
+    async with _reverse(adapter) as socket:
+        # 1. Inbound group message cached in local history
+        socket.feed(_qq_inbound("第一条群消息", group=True, message_id=101))
+        first = await asyncio.wait_for(messages.get(), 2)
+        assert first.message_id == "101" and first.reply_to_message_id is None
+
+        # 2. Reply to cached message resolves locally without calling get_msg
+        socket.feed(_qq_inbound("[CQ:reply,id=101]回复第一条", group=True, message_id=102))
+        second = await asyncio.wait_for(messages.get(), 2)
+        assert (
+            second.reply_to_message_id,
+            second.reply_to_text,
+            second.reply_to_sender,
+            second.text,
+        ) == ("101", "第一条群消息", "Sky in QQ", "回复第一条")
+        assert socket.outgoing.empty()
+
+        # 3. Reply to uncached historical message falls back to get_msg and preserves history order
+        socket.feed(
+            _qq_inbound(
+                [
+                    {"type": "reply", "data": {"id": "55"}},
+                    {"type": "text", "data": {"text": "翻旧账"}},
+                ],
+                group=True,
+                message_id=103,
+            )
+        )
+        get_msg = await socket.request()
+        assert get_msg["action"] == "get_msg" and get_msg["params"] == {"message_id": 55}
+        socket.echo(
+            get_msg,
+            {
+                "message_id": 55,
+                "user_id": 888,
+                "sender": {"user_id": 888, "card": "老成员"},
+                "message": [{"type": "text", "data": {"text": "很久以前的消息"}}],
+            },
+        )
+        third = await asyncio.wait_for(messages.get(), 2)
+        assert (third.reply_to_message_id, third.reply_to_text, third.reply_to_sender) == (
+            "55",
+            "很久以前的消息",
+            "老成员",
+        )
+        assert adapter.lookup_group_message("22", "55")["user_id"] == "888"
+        assert [m["message_id"] for m in adapter.recent_group_messages("22", limit=10)] == [
+            "101",
+            "102",
+            "103",
+        ]
+
+        # 4. Outbound group message is recorded as bot message in recent history
+        send_task = asyncio.create_task(
+            adapter.send(_qq_outbound("22", ChatScope.GROUP, text="机器人群回复"))
+        )
+        send_req = await socket.request()
+        socket.echo(send_req, {"message_id": 202})
+        assert await asyncio.wait_for(send_task, 2) == "202"
+        last_entry = adapter.recent_group_messages("22", limit=1)[0]
+        assert last_entry["message_id"] == "202" and last_entry["is_bot"] is True
+
+        # 5. recall_message success, invalid ID, and retcode failure
+        recall_ok = asyncio.create_task(adapter.recall_message("22", "202", scope=ChatScope.GROUP))
+        del_req = await socket.request()
+        assert del_req["action"] == "delete_msg" and del_req["params"] == {"message_id": 202}
+        socket.echo(del_req)
+        assert (await asyncio.wait_for(recall_ok, 2))["ok"] is True
+
+        bad_id = await adapter.recall_message("22", "not-a-number", scope=ChatScope.GROUP)
+        assert bad_id["ok"] is False
+
+        recall_err = asyncio.create_task(adapter.recall_message("22", "101", scope=ChatScope.GROUP))
+        del_req2 = await socket.request()
+        socket.echo(del_req2, status="failed", retcode=1200, wording="消息超过撤回时限")
+        err_result = await asyncio.wait_for(recall_err, 2)
+        assert err_result["ok"] is False and err_result["code"] == 1200
+        assert "超过撤回时限" in err_result["detail"]
+
+        # 6. remove_group_members deduplicates, supports reject_add_request, reports partial failure
+        kick_ok = asyncio.create_task(
+            adapter.remove_group_members("22", ["301", "302", "301"], reject_add_request=True)
+        )
+        k1 = await socket.request()
+        assert k1["action"] == "set_group_kick" and k1["params"] == {
+            "group_id": 22,
+            "user_id": 301,
+            "reject_add_request": True,
+        }
+        socket.echo(k1)
+        k2 = await socket.request()
+        assert k2["action"] == "set_group_kick" and k2["params"] == {
+            "group_id": 22,
+            "user_id": 302,
+            "reject_add_request": True,
+        }
+        socket.echo(k2)
+        res_kick = await asyncio.wait_for(kick_ok, 2)
+        assert res_kick["ok"] is True and res_kick["removed"] == ["301", "302"]
+
+        kick_partial = asyncio.create_task(adapter.remove_group_members("22", ["401", "402"]))
+        kp1 = await socket.request()
+        socket.echo(kp1)
+        kp2 = await socket.request()
+        socket.echo(kp2, status="failed", retcode=100, wording="权限不足")
+        partial = await asyncio.wait_for(kick_partial, 2)
+        assert partial["ok"] is False and partial["removed"] == ["401"]
+        assert partial["failed"] == ["402"] and partial["code"] == 100
+        assert "权限不足" in partial["detail"]
+    assert adapter.recent_group_messages("22", limit=10) == []
+
+
+async def test_onebot_router_full_group_context_triggers_and_moderation(tmp_path):
+    settings = _settings(
+        tmp_path,
+        QQ_ADMIN_USERS="1001,1002",
+        QQ_ALLOWED_GROUPS="22",
+        QQ_GROUP_TRIGGER_MODE="mention_or_keyword",
+        QQ_GROUP_TRIGGER_KEYWORDS="muse,助手",
+        QQ_GROUP_CONTEXT_MESSAGES=5,
+        PROACTIVE_PUSH_ENABLED=True,
+        PROACTIVE_PUSH_TARGETS="qq",
+    )
+    store = StateStore(settings.db_path)
+    await store.initialize()
+    adapter = OneBotV11Adapter(settings)
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    muse = FakeMuse()
+    router = MessageRouter(settings, muse, store, registry)
+    adapter.set_inbound_handler(router.handle_inbound)
+
+    sent_texts: list[str] = []
+    recalled: list[int] = []
+    kicked: list[tuple[int, int]] = []
+    flags = {"fail_push": False}
+
+    async def responder(socket: _Socket) -> None:
+        next_id = 500
+        while True:
+            req = await socket.outgoing.get()
+            action = req["action"]
+            params = req["params"]
+            if action in ("send_group_msg", "send_private_msg"):
+                text = "".join(
+                    seg["data"].get("text", "")
+                    for seg in params["message"]
+                    if seg.get("type") == "text"
+                )
+                if flags["fail_push"] and action == "send_group_msg":
+                    socket.echo(req, status="failed", retcode=1200, wording="机器人已被禁言")
+                    continue
+                sent_texts.append(text)
+                next_id += 1
+                socket.echo(req, {"message_id": next_id})
+            elif action == "delete_msg":
+                recalled.append(params["message_id"])
+                socket.echo(req)
+            elif action == "set_group_kick":
+                kicked.append((params["group_id"], params["user_id"]))
+                socket.echo(req)
+            elif action == "get_msg":
+                socket.echo(
+                    req,
+                    {
+                        "message_id": params["message_id"],
+                        "user_id": 2009,
+                        "sender": {"user_id": 2009, "nickname": "旧群员"},
+                        "message": [{"type": "text", "data": {"text": "广告内容"}}],
+                    },
+                )
+            else:
+                socket.echo(req)
+
+    async def send_event(socket: _Socket, frame: dict) -> None:
+        socket.feed(frame)
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+            if adapter._inbound_tasks:
+                await asyncio.gather(*list(adapter._inbound_tasks))
+                break
+
+    try:
+        async with _reverse(adapter) as socket:
+            worker = asyncio.create_task(responder(socket))
+            try:
+                # 1. Ambient messages (including slash path) buffered without triggering Muse or warn logs
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("先讨论一下部署方案", group=True, message_id=10),
+                        "user_id": 2001,
+                        "sender": {"card": "张三"},
+                    },
+                )
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("/etc/nginx.conf 要改端口", group=True, message_id=11),
+                        "user_id": 2002,
+                        "sender": {"card": "李四"},
+                    },
+                )
+                assert not muse.sends and not sent_texts
+                assert not any(
+                    a.title == "已忽略消息" for a in await store.list_activities(limit=20)
+                )
+
+                # 2. Keyword trigger drains context into Muse prompt
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("请助手帮我们总结一下", group=True, message_id=12),
+                        "user_id": 2001,
+                        "sender": {"card": "张三"},
+                    },
+                )
+                assert len(muse.sends) == 1
+                assert "[群聊近期上下文]" in muse.sends[0][0]
+                assert "张三: 先讨论一下部署方案" in muse.sends[0][0]
+                assert "李四: /etc/nginx.conf 要改端口" in muse.sends[0][0]
+
+                # 3. Trigger mode "all" relays unmentioned group message
+                settings.qq_group_trigger_mode = "all"
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("全量模式下直接问一句", group=True, message_id=13),
+                        "user_id": 2002,
+                    },
+                )
+                assert len(muse.sends) == 2
+                settings.qq_group_trigger_mode = "mention_or_keyword"
+
+                # 4. Non-admin /recall denied & audited
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("/recall last", group=True, message_id=14),
+                        "user_id": 2002,
+                    },
+                )
+                assert "仅供管理员" in sent_texts[-1] and not recalled
+
+                # 5. Admin /recall recent & quoted /recall
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("/recall recent", group=True, message_id=15),
+                        "user_id": 1001,
+                    },
+                )
+                assert "当前群近期消息" in sent_texts[-1] and "501" in sent_texts[-1]
+
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("[CQ:reply,id=10]/recall", group=True, message_id=16),
+                        "user_id": 1001,
+                    },
+                )
+                assert recalled == [10] and "已撤回消息 10" in sent_texts[-1]
+
+                # 6. Admin /kick via OneBot at segment, via get_msg quote, and admin protection
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("/kick 1002", group=True, message_id=17),
+                        "user_id": 1001,
+                    },
+                )
+                assert "管理员" in sent_texts[-1] and not kicked
+
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound(
+                            [
+                                {"type": "text", "data": {"text": "/kick "}},
+                                {"type": "at", "data": {"qq": "2002"}},
+                            ],
+                            group=True,
+                            message_id=18,
+                        ),
+                        "user_id": 1001,
+                    },
+                )
+                assert kicked == [(22, 2002)] and "已移出 1 名群成员" in sent_texts[-1]
+
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound(
+                            [
+                                {"type": "reply", "data": {"id": "999"}},
+                                {"type": "text", "data": {"text": "/kick"}},
+                            ],
+                            group=True,
+                            message_id=19,
+                        ),
+                        "user_id": 1001,
+                    },
+                )
+                assert kicked == [(22, 2002), (22, 2009)]
+
+                # 7. /push test surfaces OneBotActionError wording
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("/push here 测试群", group=True, message_id=20),
+                        "user_id": 1001,
+                    },
+                )
+                flags["fail_push"] = True
+                await send_event(
+                    socket,
+                    {
+                        **_qq_inbound("/push test hi", group=False, message_id=21),
+                        "user_id": 1001,
+                    },
+                )
+                assert "失败原因：" in sent_texts[-1] and "机器人已被禁言" in sent_texts[-1]
+
+                mod_logs = [
+                    item for item in await store.list_activities(limit=30) if item.kind == "moderation"
+                ]
+                assert any(item.title == "已拒绝非管理员群管操作" for item in mod_logs)
+                assert any(item.title == "已撤回群消息" for item in mod_logs)
+                assert any(item.title == "已移出群成员" for item in mod_logs)
+            finally:
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+    finally:
+        await store.close()
+
+
+async def test_web_api_onebot_moderation_endpoints(tmp_path):
+    settings = _settings(
+        tmp_path,
+        ADMIN_TOKEN="secret-admin",
+        QQ_ADMIN_USERS="1001",
+    )
+    store = StateStore(settings.db_path)
+    await store.initialize()
+    adapter = OneBotV11Adapter(settings)
+    registry = ChannelRegistry()
+    registry.register(adapter)
+    muse = FakeMuse()
+    router = MessageRouter(settings, muse, store, registry)
+
+    class _NoopWatcher:
+        async def start(self) -> None:
+            pass
+
+        async def stop(self) -> None:
+            pass
+
+        async def poll_once(self) -> None:
+            pass
+
+    app = create_app(
+        AppContext(
+            settings=settings,
+            store=store,
+            muse=muse,
+            channels=registry,
+            router=router,
+            watcher=_NoopWatcher(),  # type: ignore[arg-type]
+        )
+    )
+    headers = {"Authorization": "Bearer secret-admin"}
+    recorded: list[tuple[str, dict]] = []
+
+    async def responder(socket: _Socket) -> None:
+        while True:
+            req = await socket.outgoing.get()
+            recorded.append((req["action"], req["params"]))
+            socket.echo(req)
+
+    try:
+        async with _reverse(adapter) as socket:
+            worker = asyncio.create_task(responder(socket))
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    unauth = await client.post(
+                        "/api/channels/qq/groups/22/recall", json={"message_id": "101"}
+                    )
+                    assert unauth.status_code == 401
+
+                    rec = await client.post(
+                        "/api/channels/qq/groups/22/recall",
+                        headers=headers,
+                        json={"message_id": "101"},
+                    )
+                    assert rec.status_code == 200 and rec.json()["ok"] is True
+
+                    blocked = await client.post(
+                        "/api/channels/qq/groups/22/remove-members",
+                        headers=headers,
+                        json={"member_ids": ["1001"]},
+                    )
+                    assert blocked.status_code == 400
+
+                    kicked = await client.post(
+                        "/api/channels/qq/groups/22/remove-members",
+                        headers=headers,
+                        json={"member_ids": ["2002", "2002"], "reject_add_request": True},
+                    )
+                    assert kicked.status_code == 200 and kicked.json()["removed"] == ["2002"]
+            finally:
+                worker.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await worker
+        assert recorded == [
+            ("delete_msg", {"message_id": 101}),
+            ("set_group_kick", {"group_id": 22, "user_id": 2002, "reject_add_request": True}),
+        ]
+        mod_logs = [
+            item for item in await store.list_activities(limit=10) if item.kind == "moderation"
+        ]
+        assert len(mod_logs) == 2
+    finally:
+        await store.close()
 
 
 def _tg_ok(result):
