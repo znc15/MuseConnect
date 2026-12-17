@@ -462,6 +462,10 @@ def create_app(
     async def update_settings_changed(changed: set[str]) -> None:
         if "update" in changed:
             update_manager.sync_background_checks()
+        if "logging" in changed:
+            from muse_connect.main import apply_logging_settings
+
+            apply_logging_settings(settings)
 
     settings_manager.add_change_listener(update_settings_changed)
     context.update_checker = update_checker

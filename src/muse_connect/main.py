@@ -281,7 +281,7 @@ class _JsonLogFormatter(logging.Formatter):
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
-def _configure_logging(settings: Settings) -> None:
+def apply_logging_settings(settings: Settings) -> None:
     level = settings.muse_connect_log_level.upper()
     formatter = (
         _JsonLogFormatter()
@@ -295,6 +295,13 @@ def _configure_logging(settings: Settings) -> None:
         logging.basicConfig(level=level, handlers=[handler])
     else:
         root.setLevel(level)
+        for handler in root.handlers:
+            if isinstance(handler.formatter, (_UtcTextFormatter, _JsonLogFormatter)):
+                handler.setFormatter(formatter)
+
+
+def _configure_logging(settings: Settings) -> None:
+    apply_logging_settings(settings)
     # Request URLs can contain a Telegram Bot token or a browser media/SSE token.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     uvicorn_error = logging.getLogger("uvicorn.error")
@@ -398,6 +405,7 @@ def build_runtime(settings: Settings) -> FastAPI:
             stack.push_async_callback(store.close)
             await store.initialize()
             await settings_manager.load_from_store(store)
+            apply_logging_settings(settings)
             await proxy_manager.load_from_store(store)
             await push_manager.load_from_store(store)
             stack.push_async_callback(muse.close)

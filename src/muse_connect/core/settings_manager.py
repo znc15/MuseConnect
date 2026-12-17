@@ -154,7 +154,18 @@ _SECTION_FIELDS = {
         "persist_sessions",
         "compact_threshold_chars",
         "warm_pool_size",
+        "remote_url",
+        "remote_token",
     ),
+    "media": {
+        "retention_hours": "media_retention_hours",
+        "upload_max_file_bytes": "upload_max_file_bytes",
+        "upload_max_files": "upload_max_files",
+    },
+    "logging": {
+        "level": "muse_connect_log_level",
+        "format": "muse_log_format",
+    },
     "api": _prefixed(
         "api",
         "enabled",
@@ -219,6 +230,7 @@ _SECRET_FIELDS = {
     "stt_api_key",
     "tts_api_key",
     "api_keys",
+    "acp_remote_token",
     "update_github_token",
     "update_webhook_secret",
     "browser_vnc_password",
@@ -247,6 +259,8 @@ _CHOICES = {
     "update_channel": ("stable", "prerelease"),
     "update_webhook_mode": ("watchtower", "custom_post"),
     "browser_login_mode": ("auto", "cdp", "embedded", "chrome", "edge", "docker", "off"),
+    "muse_connect_log_level": ("DEBUG", "INFO", "WARNING", "ERROR"),
+    "muse_log_format": ("text", "json"),
 }
 _RANGES = {
     "muse_watch_interval_sec": (0.5, 60.0),
@@ -270,6 +284,9 @@ _RANGES = {
     "api_retry_max": (0, 5),
     "update_check_interval_hours": (0, 168),
     "update_backup_keep": (1, 30),
+    "media_retention_hours": (0, 8760),
+    "upload_max_file_bytes": (1048576, 536870912),
+    "upload_max_files": (1, 50),
 }
 _ONEBOT_CONNECTION_FIELDS = {"onebot_enabled", "onebot_mode", "onebot_forward_ws_url"}
 _REPO_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -280,9 +297,10 @@ def _validate_value(attr: str, value: Any) -> Any:
     expected = Settings.model_fields[attr].annotation
     if attr in _CHOICES:
         choices = _CHOICES[attr]
-        if not isinstance(value, str) or value not in choices:
+        candidate = value.upper() if attr == "muse_connect_log_level" and isinstance(value, str) else value
+        if not isinstance(candidate, str) or candidate not in choices:
             raise ValueError(f"{label} 请选择：{'、'.join(choices)}。")
-        return VoiceMode(value) if expected is VoiceMode else value
+        return VoiceMode(candidate) if expected is VoiceMode else candidate
     if attr in _RANGES:
         minimum, maximum = _RANGES[attr]
         numeric_types = (float, int) if expected is float else (int,)
@@ -302,6 +320,8 @@ def _validate_value(attr: str, value: Any) -> Any:
         raise ValueError("update.repo 须为 owner/repo 格式，仅使用字母、数字、点、下划线或连字符。")
     if attr == "update_webhook_url" and value:
         _validate_http_url(value, "update.webhook_url 须为有效的 http:// 或 https:// 地址。")
+    if attr == "acp_remote_url" and value:
+        _validate_http_url(value, "acp.remote_url 须为有效的 http:// 或 https:// 地址。")
     if attr == "matrix_homeserver" and value:
         _validate_http_url(value, "matrix.homeserver 须为有效的 http:// 或 https:// 地址。")
     if attr == "browser_driver_url" and value:
@@ -426,7 +446,7 @@ def _parse_patch(payload: dict[str, Any]) -> dict[str, Any]:
                 patch.update(_section_patch(channel, channel_payload))
         elif section in _SECTION_FIELDS and section not in IM_CHANNELS:
             patch.update(_section_patch(section, value))
-        elif section not in {"source", "secret_mask"}:
+        elif section not in {"source", "secret_mask", "runtime"}:
             raise ValueError(f"未知设置区段：{section}。")
     return patch
 
@@ -438,6 +458,8 @@ def _section_view(section: str, values: dict[str, Any]) -> dict[str, Any]:
         if attr in _SECRET_FIELDS:
             view[key] = SECRET_MASK if value else ""
             view[f"has_{key}"] = bool(value)
+        elif attr == "muse_connect_log_level" and isinstance(value, str):
+            view[key] = value.upper()
         else:
             view[key] = value.value if isinstance(value, VoiceMode) else value
     if section in _WEBHOOK_PATHS:
@@ -453,7 +475,10 @@ class RuntimeSettingsManager:
         self._lock = asyncio.Lock()
 
     def _read_values(self) -> dict[str, Any]:
-        return {attr: getattr(self.settings, attr) for attr in _FIELD_LABELS}
+        values = {attr: getattr(self.settings, attr) for attr in _FIELD_LABELS}
+        if isinstance(values.get("muse_connect_log_level"), str):
+            values["muse_connect_log_level"] = values["muse_connect_log_level"].upper()
+        return values
 
     def is_overridden(self, attr: str) -> bool:
         """True when the runtime settings page changed this value since startup."""
@@ -500,6 +525,13 @@ class RuntimeSettingsManager:
                 section: _section_view(section, values)
                 for section in _SECTION_FIELDS
                 if section not in IM_CHANNELS
+            },
+            "runtime": {
+                "host": self.settings.muse_connect_host,
+                "port": self.settings.muse_connect_port,
+                "data_dir": str(self.settings.data_dir),
+                "mock_mode": self.settings.muse_connect_mock,
+                "has_admin_token": bool(self.settings.admin_token),
             },
         }
 

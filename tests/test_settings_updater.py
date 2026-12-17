@@ -66,6 +66,7 @@ _SECRETS = (
     ("line", "channel_secret", "line_channel_secret"),
     ("voice", "stt_api_key", "stt_api_key"),
     ("api", "keys", "api_keys"),
+    ("acp", "remote_token", "acp_remote_token"),
 )
 
 
@@ -241,6 +242,9 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "persist_sessions": True,
             "compact_threshold_chars": 240000,
             "warm_pool_size": 1,
+            "remote_url": "",
+            "remote_token": "",
+            "has_remote_token": False,
         },
         "api": {
             "enabled": True,
@@ -283,6 +287,22 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "vnc_address": "",
             "vnc_password": "",
             "has_vnc_password": False,
+        },
+        "media": {
+            "retention_hours": 72,
+            "upload_max_file_bytes": 52428800,
+            "upload_max_files": 10,
+        },
+        "logging": {
+            "level": "INFO",
+            "format": "text",
+        },
+        "runtime": {
+            "host": "0.0.0.0",
+            "port": 8080,
+            "data_dir": str(settings.data_dir),
+            "mock_mode": True,
+            "has_admin_token": False,
         },
     }
 
@@ -524,6 +544,12 @@ async def test_settings_reset_restores_startup_values_by_section_and_globally(
         ("acp", "warm_pool_size", 11),
         ("acp", "warm_pool_size", 1.5),
         ("acp", "warm_pool_size", True),
+        ("acp", "remote_url", "ftp://remote.example"),
+        ("media", "retention_hours", -1),
+        ("media", "upload_max_file_bytes", 1024),
+        ("media", "upload_max_files", 51),
+        ("logging", "level", "TRACE"),
+        ("logging", "format", "xml"),
         ("update", "repo", "https://github.com/owner/repo"),
         ("update", "repo", "owner/repo/extra"),
         ("update", "repo", "owner/repo\n"),
@@ -1047,3 +1073,74 @@ async def test_qq_onebot_group_settings_validate_and_hot_apply(
             await manager.update(store, {"channels": {"qq": invalid}})
     assert settings.qq_group_trigger_mode == "all"
     assert settings.qq_group_context_messages == 18
+
+
+async def test_media_logging_acp_remote_and_runtime_readonly(
+    settings: Settings, store: StateStore
+) -> None:
+    import logging
+
+    from muse_connect.main import (
+        _JsonLogFormatter,
+        _UtcTextFormatter,
+        apply_logging_settings,
+    )
+
+    manager = RuntimeSettingsManager(settings)
+    view, changed = await manager.update(
+        store,
+        {
+            "media": {
+                "retention_hours": 168,
+                "upload_max_file_bytes": 104857600,
+                "upload_max_files": 20,
+            },
+            "logging": {
+                "level": "debug",
+                "format": "json",
+            },
+            "acp": {
+                "remote_url": "https://bridge.example.com/api",
+            },
+            "runtime": {
+                "port": 9999,
+            },
+        },
+    )
+    assert changed == ["acp", "logging", "media"]
+    assert settings.media_retention_hours == 168
+    assert settings.upload_max_file_bytes == 104857600
+    assert settings.upload_max_files == 20
+    assert settings.muse_connect_log_level == "DEBUG"
+    assert settings.muse_log_format == "json"
+    assert settings.acp_remote_url == "https://bridge.example.com/api"
+    assert settings.muse_connect_port == 8080
+    assert view["logging"] == {"level": "DEBUG", "format": "json"}
+    assert view["runtime"]["port"] == 8080
+    assert await manager.update(store, view) == (view, [])
+
+    root = logging.getLogger()
+    previous_level = root.level
+    probe = logging.StreamHandler()
+    probe.setFormatter(_UtcTextFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    other = logging.NullHandler()
+    other_fmt = logging.Formatter("%(message)s")
+    other.setFormatter(other_fmt)
+    root.addHandler(probe)
+    root.addHandler(other)
+    try:
+        apply_logging_settings(settings)
+        assert root.level == logging.DEBUG
+        assert isinstance(probe.formatter, _JsonLogFormatter)
+        assert other.formatter is other_fmt
+
+        settings.muse_connect_log_level = "WARNING"
+        settings.muse_log_format = "text"
+        apply_logging_settings(settings)
+        assert root.level == logging.WARNING
+        assert isinstance(probe.formatter, _UtcTextFormatter)
+        assert other.formatter is other_fmt
+    finally:
+        root.removeHandler(probe)
+        root.removeHandler(other)
+        root.setLevel(previous_level)
