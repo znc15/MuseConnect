@@ -262,6 +262,18 @@ export interface SettingsView {
     persist_sessions: boolean;
     compact_threshold_chars: number;
     warm_pool_size: number;
+    remote_url: string;
+    remote_token: string;
+    has_remote_token: boolean;
+  };
+  media: {
+    retention_hours: number;
+    upload_max_file_bytes: number;
+    upload_max_files: number;
+  };
+  logging: {
+    level: "DEBUG" | "INFO" | "WARNING" | "ERROR";
+    format: "text" | "json";
   };
   update: {
     repo: string;
@@ -296,6 +308,13 @@ export interface SettingsView {
     rate_limit_per_min: number;
     max_concurrency: number;
     retry_max: number;
+  };
+  runtime?: {
+    host: string;
+    port: number;
+    data_dir: string;
+    mock_mode: boolean;
+    has_admin_token: boolean;
   };
 }
 

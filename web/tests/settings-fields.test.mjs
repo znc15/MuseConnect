@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  isSettingFieldVisible, isSettingsSection, settingField, settingsPatch,
-  settingsSectionLabel, ttsFieldsFor, ttsPreviewVoice,
+  formatNumberInput, isSettingFieldVisible, isSettingsSection, numberFieldBounds,
+  settingField, settingsPatch, settingsSectionLabel, ttsFieldsFor, ttsPreviewVoice,
 } from "../src/lib/settings-fields.ts";
 
 const view = {
@@ -20,7 +20,9 @@ const view = {
       group_trigger_mode: "mention_or_keyword",
       group_trigger_keywords: "",
       group_context_messages: 12,
-    }, telegram: {}, feishu: {}, dingtalk: {}, discord: {},
+    },
+    telegram: { reactions_enabled: true, reaction_approvals: true },
+    feishu: {}, dingtalk: {}, discord: {},
     wecom: {}, slack: {}, matrix: {}, whatsapp: {}, line: {},
   },
   voice: {
@@ -32,10 +34,15 @@ const view = {
     login_mode: "auto", allow_remote_http: false, driver_url: "", vnc_address: "",
     vnc_password: "", has_vnc_password: false,
   },
-  acp: {},
+  acp: { remote_url: "", remote_token: "", has_remote_token: false },
+  media: { retention_hours: 72, upload_max_file_bytes: 52428800, upload_max_files: 10 },
+  logging: { level: "INFO", format: "text" },
   update: { repo: "a/b", channel: "stable", github_token: "", has_github_token: false, check_interval_hours: 6,
     webhook_mode: "watchtower", webhook_url: "", webhook_secret: "", has_webhook_secret: false, backup_keep: 5 },
-  api: { tool_repeat_limit: 3, tool_nudge: true },
+  api: {
+    files_enabled: true, file_max_bytes: 2097152, file_total_bytes: 20971520,
+    tools_enabled: true, tool_repeat_limit: 3, tool_nudge: true,
+  },
 };
 
 test("recognizes sections and labels", () => {
@@ -163,4 +170,66 @@ test("evaluates QQ OneBot and Official QQ Bot group trigger fields and bounds", 
     });
     assert.equal(ok.issue, undefined);
   }
+});
+
+test("recognizes media, logging, acp remote fields and boolean visibility", () => {
+  assert.equal(isSettingsSection("media"), true);
+  assert.equal(isSettingsSection("logging"), true);
+  assert.equal(settingsSectionLabel("media"), "媒体与存储");
+  assert.equal(settingsSectionLabel("logging"), "运行日志");
+  assert.equal(settingField("acp", "remote_url")?.kind, "text");
+  assert.equal(settingField("acp", "remote_token")?.kind, "secret");
+
+  const fileMax = settingField("api", "file_max_bytes");
+  const repeatLimit = settingField("api", "tool_repeat_limit");
+  const reactionApprovals = settingField("telegram", "reaction_approvals");
+  assert.equal(isSettingFieldVisible(fileMax, { files_enabled: true }), true);
+  assert.equal(isSettingFieldVisible(fileMax, { files_enabled: false }), false);
+  assert.equal(isSettingFieldVisible(repeatLimit, { tools_enabled: true }, { tools_enabled: false }), false);
+  assert.equal(isSettingFieldVisible(reactionApprovals, { reactions_enabled: false }), false);
+
+  const collapsed = settingsPatch(view, {
+    api: { files_enabled: false, file_max_bytes: "999" },
+    telegram: { reactions_enabled: false, reaction_approvals: false },
+  });
+  assert.deepEqual(collapsed.patch, {
+    api: { files_enabled: false },
+    channels: { telegram: { reactions_enabled: false } },
+  });
+  assert.equal(collapsed.issue, undefined);
+});
+
+test("converts MB inputs to bytes, formats diffs, and validates bounds", () => {
+  const apiFileMax = settingField("api", "file_max_bytes");
+  const mediaUploadMax = settingField("media", "upload_max_file_bytes");
+  assert.equal(formatNumberInput(apiFileMax, 2097152), "2");
+  assert.equal(formatNumberInput(mediaUploadMax, 52428800), "50");
+  assert.deepEqual(numberFieldBounds(mediaUploadMax), { min: 1, max: 512, step: 1 });
+
+  const unchanged = settingsPatch(view, { api: { file_max_bytes: "2" } });
+  assert.deepEqual(unchanged.patch, {});
+  assert.equal(unchanged.changes.length, 0);
+
+  const updated = settingsPatch(view, {
+    api: { file_max_bytes: "5" },
+    media: { upload_max_file_bytes: "100", retention_hours: "168" },
+    logging: { level: "DEBUG", format: "json" },
+    acp: { remote_url: "https://bridge.example.com" },
+  });
+  assert.equal(updated.issue, undefined);
+  assert.deepEqual(updated.patch, {
+    api: { file_max_bytes: 5242880 },
+    media: { upload_max_file_bytes: 104857600, retention_hours: 168 },
+    logging: { level: "DEBUG", format: "json" },
+    acp: { remote_url: "https://bridge.example.com" },
+  });
+  const apiChange = updated.changes.find((c) => c.field.key === "file_max_bytes");
+  assert.deepEqual({ before: apiChange?.before, after: apiChange?.after }, { before: "2 MB", after: "5 MB" });
+  const remoteChange = updated.changes.find((c) => c.field.key === "remote_url");
+  assert.deepEqual({ before: remoteChange?.before, after: remoteChange?.after }, { before: "未填写", after: "新增" });
+
+  const outOfRange = settingsPatch(view, { media: { upload_max_file_bytes: "600" } });
+  assert.equal(outOfRange.issue?.key, "upload_max_file_bytes");
+  assert.match(outOfRange.issue?.message ?? "", /MB/);
+  assert.deepEqual(outOfRange.patch, {});
 });
