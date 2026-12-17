@@ -12,6 +12,15 @@
 
 ### 变更（Changed）
 
+## [0.11.3] - 2026-12-17
+
+### 新增（Added）
+- **官方 QQ Bot 与 OneBot v11 群聊上下文与触发控制（Issue #7）**：官方 QQ Bot 新增支持解析并派发 `GROUP_MESSAGE_CREATE` 全量群消息事件（兼容 `GROUP_AT_MESSAGE_CREATE`）；OneBot v11 新增 `[CQ:reply]` 引用消息解析（优先读取本地群历史，未命中时自动通过 `get_msg` 回查）。两大 QQ 渠道均支持在系统设置「IM 平台」或环境变量中配置触发模式（`QQ_BOT_GROUP_TRIGGER_MODE` / `QQ_GROUP_TRIGGER_MODE`）、触发关键词（`QQ_BOT_GROUP_TRIGGER_KEYWORDS` / `QQ_GROUP_TRIGGER_KEYWORDS`）与群聊上下文条数（`QQ_BOT_GROUP_CONTEXT_MESSAGES` / `QQ_GROUP_CONTEXT_MESSAGES`，0 到 50，默认 12）；默认仅 `@` 或命中关键词触发，其余日常群消息（含非命令 `/` 文本）写入有界上下文缓冲并在触发时自动注入。
+- **官方 QQ Bot 与 OneBot v11 群消息撤回与移出群成员（Issue #7）**：官方 QQ Bot 对接 OpenAPI v2 撤回消息（`DELETE /v2/groups/{group_openid}/messages/{message_id}`）与批量移出群成员（`POST /v2/groups/{group_openid}/batch_remove_members`，按 20 人/批自动拆分）；OneBot v11 对接标准动作 `delete_msg` 与 `set_group_kick`（支持 `reject_add_request` 拒绝再次加群）。两大 QQ 渠道均支持管理员专属群管命令 `/recall <消息ID|last|recent>`（支持引用消息撤回与撤回机器人自身消息）、`/kick <成员ID|@成员>`（支持引用消息移出并禁止移出操作者与管理员），新增受管理员鉴权保护的 Web API（`/api/channels/qq-bot/groups/{group_openid}/{recall|remove-members}` 与 `/api/channels/qq/groups/{group_id}/{recall|remove-members}`）及 `kind="moderation"` 审计日志。
+
+### 修复（Fixed）
+- **官方 QQ Bot 群主动发言与双 QQ 渠道失败诊断（Issue #7）**：官方 QQ Bot 将异步审核返回码 `304023` / `304024` 识别为发送成功，跟踪 `GROUP_ADD_ROBOT`、`GROUP_MSG_RECEIVE` 与近期群消息的 60 分钟被动回复窗口并在纯主动群发被平台配额或权限拒绝时自动回退（禁言 `40054002` 与风控 `304022` 直接返回），结构化提取数字错误码（含 `11253`、`40103011`、`22009` 等中文提示与 `trace_id`，不回显上游敏感响应正文）；`/push test` 与网页群聊投递失败时明确透出官方 QQ Bot 与 OneBot v11 的具体错误原因。
+
 ## [0.11.2] - 2026-12-16
 
 ### 新增（Added）
