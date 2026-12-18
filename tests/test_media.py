@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
+import math
+import struct
+import wave
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -158,6 +162,47 @@ async def test_convert_audio_cancellation_reaps_ffmpeg(tmp_path, monkeypatch):
         await task
     process.kill.assert_called_once()
     assert process.communicate.await_count == 2
+
+
+def _write_test_wav(path: Path, *, seconds: float = 0.4, rate: int = 16000) -> Path:
+    frames = b"".join(
+        struct.pack("<h", int(6000 * math.sin(2 * math.pi * 440 * i / rate)))
+        for i in range(int(rate * seconds))
+    )
+    with wave.open(str(path), "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(frames)
+    return path
+
+
+async def test_convert_audio_encodes_qq_voice_silk(tmp_path):
+    src = _write_test_wav(tmp_path / "reply.wav")
+    directory = tmp_path / "silk"
+    result = await audio.convert_audio(src, "silk", output_dir=directory)
+
+    assert result == directory / "reply.silk"
+    data = result.read_bytes()
+    assert data.startswith(b"\x02#!SILK_V3")
+    decoded = io.BytesIO()
+    audio.pysilk.decode(io.BytesIO(data), decoded, 24000)
+    assert len(decoded.getvalue()) > 0
+
+
+async def test_convert_audio_keeps_existing_silk_file(tmp_path):
+    src = tmp_path / "ready.slk"
+    src.write_bytes(b"silk-data")
+    assert await audio.convert_audio(src, "silk", output_dir=tmp_path / "else") == src
+
+
+async def test_convert_audio_reports_undecodable_silk_source(tmp_path):
+    src = tmp_path / "broken.mp3"
+    src.write_bytes(b"not audio")
+    directory = tmp_path / "out"
+    with pytest.raises(RuntimeError, match="无法解码音频文件"):
+        await audio.convert_audio(src, "silk", output_dir=directory)
+    assert not (directory / "broken.silk").exists()
 
 
 @pytest.mark.parametrize(

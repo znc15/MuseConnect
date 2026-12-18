@@ -10,6 +10,7 @@ import logging
 import math
 import mimetypes
 import re
+import tempfile
 from collections import OrderedDict, deque
 from inspect import signature
 from pathlib import Path
@@ -28,6 +29,7 @@ from websockets.uri import parse_uri
 from muse_connect.channels.base import ChannelAdapter
 from muse_connect.config import Settings
 from muse_connect.core.formatter import split_message
+from muse_connect.media.audio import convert_audio
 from muse_connect.models import (
     Attachment,
     AttachmentKind,
@@ -58,6 +60,10 @@ _LEADING_MENTION = re.compile(r"^(?:<@!?[^<>\s]+>|@bot(?=\W|$))\s*", re.IGNORECA
 _CDN_DOMAINS = ("qq.com", "qq.com.cn", "qpic.cn", "qlogo.cn", "gtimg.cn", "gtimg.com")
 _DOWNLOAD_LIMIT = 20 * 1024 * 1024
 _UPLOAD_LIMIT = 5 * 1024 * 1024
+_VOICE_SOURCE_LIMIT = 20 * 1024 * 1024
+_VOICE_SUFFIXES = frozenset(
+    {".mp3", ".wav", ".ogg", ".oga", ".flac", ".m4a", ".aac", ".amr", ".opus", ".silk", ".slk"}
+)
 _REPLY_WINDOW = 3600.0  # QQ accepts passive replies for up to 60 minutes.
 _CHALLENGE_TOKEN = re.compile(r"^[A-Za-z0-9+/=_.:-]{1,128}$")
 _TIMESTAMP = re.compile(r"^[0-9]{1,20}$")
@@ -989,9 +995,7 @@ class QQBotAdapter(ChannelAdapter):
             if chunk.strip():
                 await post_message({"content": chunk, "msg_type": 0})
         for attachment in message.attachments:
-            if attachment.kind != AttachmentKind.IMAGE:
-                note = f"[附件未发送：{_filename(attachment.filename)[:200]}]"
-            else:
+            if attachment.kind == AttachmentKind.IMAGE:
                 try:
                     file_info = await self._upload_image(path, attachment)
                 except (_QQBotError, OSError, ValueError) as exc:
@@ -1002,8 +1006,73 @@ class QQBotAdapter(ChannelAdapter):
                         {"content": " ", "msg_type": 7, "media": {"file_info": file_info}}
                     )
                     continue
+            elif self._is_voice_attachment(attachment):
+                try:
+                    file_info = await self._upload_voice(path, attachment)
+                    await post_message(
+                        {"content": " ", "msg_type": 7, "media": {"file_info": file_info}}
+                    )
+                    continue
+                except (_QQBotError, ImportError, OSError, RuntimeError, ValueError) as exc:
+                    logger.warning("QQ Bot voice upload failed (%s)", type(exc).__name__)
+                    voice_error: Exception = exc
+                try:
+                    file_info = await self._upload_audio_file(path, attachment)
+                    await post_message(
+                        {"content": " ", "msg_type": 7, "media": {"file_info": file_info}}
+                    )
+                    continue
+                except (_QQBotError, ImportError, OSError, RuntimeError, ValueError) as exc:
+                    logger.warning("QQ Bot audio file fallback failed (%s)", type(exc).__name__)
+                    note = self._voice_failure_note(attachment, voice_error, exc)
+            else:
+                note = f"[附件未发送：{_filename(attachment.filename)[:200]}]"
             await post_message({"content": note, "msg_type": 0})
         return first_id
+
+    @staticmethod
+    def _is_voice_attachment(attachment: Attachment) -> bool:
+        if attachment.kind in (AttachmentKind.VOICE, AttachmentKind.AUDIO):
+            return True
+        mime = (attachment.mime_type or "").partition(";")[0].strip().lower()
+        if mime.startswith("audio/"):
+            return True
+        return Path(_filename(attachment.filename)).suffix.lower() in _VOICE_SUFFIXES
+
+    @staticmethod
+    def _delivery_failure_reason(exc: Exception) -> str:
+        if isinstance(exc, QQBotAPIError):
+            code = (
+                f"，code {exc.code}"
+                if exc.code is not None
+                else (f"，err_code {exc.err_code}" if exc.err_code is not None else "")
+            )
+            reason = f"QQ 接口拒绝（HTTP {exc.status_code}{code}）"
+            if exc.hint:
+                reason = f"{reason}：{exc.hint}"
+            return reason
+        if isinstance(exc, _QQBotError):
+            return str(exc)
+        if isinstance(exc, ImportError):
+            return "当前环境缺少 SILK 语音转码组件"
+        if isinstance(exc, OSError):
+            return "读取音频文件失败"
+        return str(exc) or "音频转码失败"
+
+    @classmethod
+    def _voice_failure_note(
+        cls, attachment: Attachment, voice_error: Exception, file_error: Exception
+    ) -> str:
+        voice_reason = cls._delivery_failure_reason(voice_error)[:200]
+        file_reason = cls._delivery_failure_reason(file_error)[:200]
+        note = f"[语音发送失败：{_filename(attachment.filename)[:200]}] {voice_reason}"
+        if file_reason == voice_reason:
+            note += "；文件降级也失败"
+        else:
+            note += f"；文件降级失败：{file_reason}"
+        if attachment.url and _public_http_url(attachment.url):
+            note = f"{note}\n{attachment.url}"
+        return note
 
     async def recall_message(
         self,
@@ -1125,4 +1194,84 @@ class QQBotAdapter(ChannelAdapter):
         result = await self._post(f"{path}/files", "upload image", body)
         if not (file_info := _string(result.get("file_info"))):
             raise _QQBotError("QQ Bot upload image: no file_info")
+        return file_info
+
+    @staticmethod
+    async def _voice_source(attachment: Attachment, directory: Path) -> Path:
+        if attachment.local_path:
+            source = Path(attachment.local_path)
+            if await asyncio.to_thread(source.is_file):
+                if source.stat().st_size > _VOICE_SOURCE_LIMIT:
+                    raise _QQBotError("音频文件超过 20 MB，无法转换为语音")
+                return source
+        if attachment.data_b64:
+            if len(attachment.data_b64) > 4 * ((_VOICE_SOURCE_LIMIT + 2) // 3):
+                raise _QQBotError("音频文件超过 20 MB，无法转换为语音")
+            content = base64.b64decode(attachment.data_b64, validate=True)
+            if not content:
+                raise _QQBotError("音频数据为空")
+            filename = _filename(attachment.filename)
+            suffix = Path(filename).suffix.lower()
+            if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+                suffix = mimetypes.guess_extension(attachment.mime_type or "") or ".mp3"
+            target = directory / f"source{suffix}"
+            await asyncio.to_thread(target.write_bytes, content)
+            return target
+        raise _QQBotError("没有可上传的音频文件")
+
+    async def _upload_voice(self, path: str, attachment: Attachment) -> str:
+        with tempfile.TemporaryDirectory(prefix="muse-qq-voice-") as tmp:
+            directory = Path(tmp)
+            source = await self._voice_source(attachment, directory)
+            try:
+                silk_path = await convert_audio(source, "silk", output_dir=directory)
+                size = silk_path.stat().st_size
+                if size <= 0:
+                    raise _QQBotError("转换后的语音为空")
+                if size > _UPLOAD_LIMIT:
+                    raise _QQBotError("转换后的语音超过 5 MB 上传限制")
+                silk = await asyncio.to_thread(silk_path.read_bytes)
+            except OSError as exc:
+                raise _QQBotError("读取转换后的语音文件失败") from exc
+            filename = Path(_filename(attachment.filename))
+            body: dict[str, Any] = {
+                "file_type": 3,
+                "srv_send_msg": False,
+                "file_name": f"{filename.stem or 'voice'}.silk",
+                "file_data": base64.b64encode(silk).decode("ascii"),
+            }
+            result = await self._post(f"{path}/files", "upload voice", body)
+        if not (file_info := _string(result.get("file_info"))):
+            raise _QQBotError("QQ 接口未返回语音 file_info")
+        return file_info
+
+    async def _upload_audio_file(self, path: str, attachment: Attachment) -> str:
+        with tempfile.TemporaryDirectory(prefix="muse-qq-file-") as tmp:
+            directory = Path(tmp)
+            source = await self._voice_source(attachment, directory)
+            size = source.stat().st_size
+            if size <= 0:
+                raise _QQBotError("音频文件为空")
+            if size > _UPLOAD_LIMIT:
+                raise _QQBotError("音频文件超过 5 MB 直传上限")
+            content = await asyncio.to_thread(source.read_bytes)
+            name = _filename(attachment.filename)
+            if name == "attachment":
+                name = source.name
+            if not Path(name).suffix:
+                suffix = (
+                    mimetypes.guess_extension(attachment.mime_type or "")
+                    or source.suffix
+                    or ".mp3"
+                )
+                name += suffix
+            body = {
+                "file_type": 4,
+                "srv_send_msg": False,
+                "file_name": name,
+                "file_data": base64.b64encode(content).decode("ascii"),
+            }
+            result = await self._post(f"{path}/files", "upload file", body)
+        if not (file_info := _string(result.get("file_info"))):
+            raise _QQBotError("QQ 接口未返回文件 file_info")
         return file_info

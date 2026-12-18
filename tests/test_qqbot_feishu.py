@@ -7,7 +7,10 @@ import base64
 import hashlib
 import json
 import logging
+import math
+import struct
 import time
+import wave
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from email import policy
@@ -35,6 +38,7 @@ from muse_connect.channels.feishu import (
 from muse_connect.channels.qq_bot import QQBotAdapter, QQBotAPIError
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
+from muse_connect.media import audio
 from muse_connect.models import (
     Attachment,
     AttachmentKind,
@@ -590,6 +594,185 @@ async def test_qq_passive_sequences_proactive_push_and_image_upload(
         {"content": "proactive\n\nimage caption", "msg_type": 0},
         {"content": "[图片上传失败：missing.png]", "msg_type": 0},
     ]
+
+
+def _write_qq_voice_wav(path: Path, *, seconds: float = 0.4, rate: int = 16000) -> Path:
+    frames = b"".join(
+        struct.pack("<h", int(6000 * math.sin(2 * math.pi * 440 * i / rate)))
+        for i in range(int(rate * seconds))
+    )
+    with wave.open(str(path), "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(rate)
+        file.writeframes(frames)
+    return path
+
+
+async def test_qq_voice_sends_silk_in_private_and_group_chats(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wav = _write_qq_voice_wav(tmp_path / "reply.wav")
+    ready_wav = _write_qq_voice_wav(tmp_path / "ready.wav", seconds=0.3)
+    ready_silk = await audio.convert_audio(ready_wav, "silk", output_dir=tmp_path / "prepared")
+    assert ready_silk.is_file()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _QQ_TOKEN_PATH:
+            return _qq_auth(request)
+        assert request.url.host == "api.sgroup.qq.com" and request.method == "POST"
+        if request.url.path.endswith("/files"):
+            upload = json.loads(request.content)
+            assert upload["file_type"] == 3 and upload["srv_send_msg"] is False
+            assert upload["file_name"].endswith(".silk")
+            silk = base64.b64decode(upload["file_data"], validate=True)
+            assert silk.startswith(b"\x02#!SILK_V3") and len(silk) > 100
+            return _ok({"file_info": f"voice:{upload['file_name']}"})
+        return _ok({"id": f"sent-{len(http.requests)}"})
+
+    http = _MockHTTP(monkeypatch, respond)
+    adapter = QQBotAdapter(_settings(tmp_path))
+    private = OutboundMessage(
+        channel=ChannelType.QQ_BOT,
+        chat_id="friend",
+        scope=ChatScope.PRIVATE,
+        text="语音回复",
+        reply_to_message_id="inbound-private",
+        attachments=[
+            Attachment(
+                kind=AttachmentKind.VOICE,
+                filename="reply.wav",
+                mime_type="audio/wav",
+                local_path=str(wav),
+            )
+        ],
+    )
+    group = OutboundMessage(
+        channel=ChannelType.QQ_BOT,
+        chat_id="group-openid",
+        scope=ChatScope.GROUP,
+        text="群语音",
+        reply_to_message_id="inbound-group",
+        attachments=[
+            Attachment(
+                kind=AttachmentKind.AUDIO,
+                filename="ready.silk",
+                mime_type="audio/silk",
+                local_path=str(ready_silk),
+            ),
+            Attachment(
+                kind=AttachmentKind.AUDIO,
+                filename="clip.wav",
+                mime_type="audio/wav",
+                data_b64=base64.b64encode(wav.read_bytes()).decode(),
+            ),
+        ],
+    )
+    try:
+        await adapter.send(private)
+        await adapter.send(group)
+    finally:
+        await adapter.stop()
+
+    by_path = [(r.url.path, json.loads(r.content)) for r in http.requests[1:]]
+    private_files = [body for path, body in by_path if path == "/v2/users/friend/files"]
+    assert [body["file_name"] for body in private_files] == ["reply.silk"]
+    private_messages = [body for path, body in by_path if path == "/v2/users/friend/messages"]
+    assert private_messages == [
+        {"content": "语音回复", "msg_type": 0, "msg_id": "inbound-private", "msg_seq": 1},
+        {
+            "content": " ",
+            "msg_type": 7,
+            "media": {"file_info": "voice:reply.silk"},
+            "msg_id": "inbound-private",
+            "msg_seq": 2,
+        },
+    ]
+    group_files = [body for path, body in by_path if path == "/v2/groups/group-openid/files"]
+    assert [body["file_name"] for body in group_files] == ["ready.silk", "clip.silk"]
+    group_media = [
+        body["media"]
+        for path, body in by_path
+        if path == "/v2/groups/group-openid/messages" and body["msg_type"] == 7
+    ]
+    assert group_media == [
+        {"file_info": "voice:ready.silk"},
+        {"file_info": "voice:clip.silk"},
+    ]
+
+
+async def test_qq_voice_failure_falls_back_to_file_then_clear_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blocked_wav = _write_qq_voice_wav(tmp_path / "blocked.wav")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _QQ_TOKEN_PATH:
+            return _qq_auth(request)
+        assert request.url.host == "api.sgroup.qq.com" and request.method == "POST"
+        if request.url.path.endswith("/files"):
+            upload = json.loads(request.content)
+            if upload["file_name"].startswith("blocked"):
+                return httpx.Response(400, json={"code": 11253, "message": _QQ_SECRET})
+            return _ok({"file_info": f"file:{upload['file_name']}"})
+        return _ok({"id": f"sent-{len(http.requests)}"})
+
+    http = _MockHTTP(monkeypatch, respond)
+    adapter = QQBotAdapter(_settings(tmp_path))
+    broken = Attachment(
+        kind=AttachmentKind.AUDIO,
+        filename="broken.mp3",
+        mime_type="audio/mpeg",
+        data_b64=base64.b64encode(b"not audio").decode(),
+    )
+    blocked = Attachment(
+        kind=AttachmentKind.VOICE,
+        filename="blocked.wav",
+        mime_type="audio/wav",
+        local_path=str(blocked_wav),
+    )
+    try:
+        await adapter.send(
+            OutboundMessage(
+                channel=ChannelType.QQ_BOT,
+                chat_id="friend",
+                text="文字仍在",
+                attachments=[broken, blocked],
+            )
+        )
+    finally:
+        await adapter.stop()
+
+    by_path = [(r.url.path, json.loads(r.content)) for r in http.requests[1:]]
+    uploads = [body for path, body in by_path if path == "/v2/users/friend/files"]
+    assert [(body["file_type"], body["file_name"]) for body in uploads] == [
+        (4, "broken.mp3"),
+        (3, "blocked.silk"),
+        (4, "blocked.wav"),
+    ]
+    assert base64.b64decode(uploads[0]["file_data"], validate=True) == b"not audio"
+
+    messages = [body for path, body in by_path if path == "/v2/users/friend/messages"]
+    assert messages == [
+        {"content": "文字仍在", "msg_type": 0},
+        {
+            "content": " ",
+            "msg_type": 7,
+            "media": {"file_info": "file:broken.mp3"},
+        },
+        {
+            "content": (
+                "[语音发送失败：blocked.wav] QQ 接口拒绝（HTTP 400，code 11253）："
+                "应用未开通该接口权限（需在 QQ 开放平台申请或开启对应接口白名单）；文件降级也失败"
+            ),
+            "msg_type": 0,
+        },
+    ]
+    texts = [body["content"] for body in messages]
+    assert all("附件未发送" not in text for text in texts)
+    assert _QQ_SECRET not in "\n".join(texts)
 
 
 def test_feishu_frame_matches_protobuf_wire_fixture_and_keeps_header_order() -> None:

@@ -25,6 +25,8 @@ dependencies = [
   "python-multipart>=0.0.12",
   "edge-tts>=7.0.0",
   "selenium==4.55.0",
+  "silk-python>=0.2.9",
+  "miniaudio>=1.73",
 ]
 
 [dependency-groups]
