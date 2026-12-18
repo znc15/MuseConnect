@@ -1,5 +1,13 @@
 # MuseConnect 项目接续
 
+## 2026-12-18 修复 GitHub Issue #8 官方 QQ Bot 语音条与 TTS 声线 / 语速选择
+
+- **QQ 语音条（`channels/qq_bot.py`、`media/audio.py`）**：`send()` 识别 `VOICE` / `AUDIO`、`audio/*` MIME 与常见音频后缀附件，经 `convert_audio(src, "silk")` 转为 24 kHz 单声道腾讯 SILK（`\x02#!SILK_V3`），以 `file_type=3` base64 直传（≤ 5 MB，源文件 ≤ 20 MB）后发 `msg_type=7` 媒体消息，私聊 `/v2/users/{openid}/files` 与群聊 `/v2/groups/{group_openid}/files` 共用 `send()` 的路径与被动回复窗口；已有 `.silk` / `.slk` 直接透传。依赖新增 `silk-python>=0.2.9`、`miniaudio>=1.73`（均有 Windows / Linux / macOS 预编译 wheel，Docker 无需额外系统包），miniaudio 解码失败且存在 FFmpeg 时回退 FFmpeg 管道解码。
+- **失败降级**：语音转换、上传或媒体消息发送失败时先尝试将原音频按 `file_type=4` 文件发送；仍失败则发送 `[语音发送失败：文件名] 具体原因；文件降级失败：...` 文本，QQBotAPIError 提取 HTTP / code / 中文 hint，不泄露上游正文。
+- **控制台 TTS（`web/src/lib/settings-fields.ts`、`web/src/pages/settings.tsx`）**：Edge TTS 音色改为 14 项中文声线下拉（晓晓 / 晓伊 / 云希 / 云健 / 云扬 / 云夏 / 晓北 / 晓妮 / 粤语 3 项 / 台湾 3 项），语速改为 0.5 / 0.75 / 1 / 1.25 / 1.5 / 2 倍下拉（值 `-50%` 至 `+100%`，兼容 edge / openai / custom）；`Field` 对不在选项中的已保存或环境变量取值自动补充显示，避免空白。
+- **验证与发布**：`uv run ruff check src tests` 0 问题；全量 pytest **1,385 通过 / 1 跳过**（新增 `tests/test_media.py` SILK 转码 3 项与 `tests/test_qqbot_feishu.py` 私聊 / 群聊语音和降级 2 项）；前端 `npm run typecheck`、`npm run test` **32 项通过**、`npm run build` 成功；隔离 Mock 实例（临时端口 18769）浏览器实测 Edge 声线选「云希（男声）」、语速选「1.25 倍」保存后 `/api/settings` 为 `zh-CN-YunxiNeural` / `+25%`，试听生成 19.3 KB 音频并经 `convert_audio` 转出 7.8 KB SILK，桌面与 390px 窄屏布局正常、应用控制台 0 报错。分 2 笔功能 commit（`1e51b41` 后端语音条、`82a89a0` 控制台选择器）+ 版本与记忆 commit 推送 `main` 并打标签 `v0.11.5`（[v0.11.5 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.5)），回复关闭 Issue #8。
+
+
 ## 2026-12-17 v0.11.4 系统设置重排与配置补齐
 
 - **后端**：`core/settings_manager.py` 新增「媒体与存储」（`media_retention_hours`、`upload_max_file_bytes`、`upload_max_files`）、「运行日志」（`muse_connect_log_level`、`muse_log_format`）与 ACP `remote_url` / `remote_token`（密钥掩码、HTTP(S) 校验）区段，新增只读 `runtime` 视图（host、port、data_dir、mock_mode、has_admin_token），日志级别兼容小写入参并统一大写输出；`main.py` 将日志配置抽为 `apply_logging_settings()` 供热生效复用，`web/app.py` 在 `logging` 区段变更时重新应用级别与 formatter 并保留非本项目 handler。
