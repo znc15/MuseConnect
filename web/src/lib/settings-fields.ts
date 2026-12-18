@@ -46,6 +46,32 @@ export const ttsProviderLabels = {
   custom: "自定义 TTS",
 } satisfies Record<TtsProvider, string>;
 
+export const edgeVoiceOptions = [
+  ["zh-CN-XiaoxiaoNeural", "晓晓（女声，默认）"],
+  ["zh-CN-XiaoyiNeural", "晓伊（女声）"],
+  ["zh-CN-YunxiNeural", "云希（男声）"],
+  ["zh-CN-YunjianNeural", "云健（男声）"],
+  ["zh-CN-YunyangNeural", "云扬（男声，新闻）"],
+  ["zh-CN-YunxiaNeural", "云夏（男声，少年）"],
+  ["zh-CN-liaoning-XiaobeiNeural", "晓北（东北话）"],
+  ["zh-CN-shaanxi-XiaoniNeural", "晓妮（陕西话）"],
+  ["zh-HK-HiuGaaiNeural", "晓佳（粤语女声）"],
+  ["zh-HK-HiuMaanNeural", "晓曼（粤语女声）"],
+  ["zh-HK-WanLungNeural", "云龙（粤语男声）"],
+  ["zh-TW-HsiaoChenNeural", "晓臻（台湾女声）"],
+  ["zh-TW-YunJheNeural", "云哲（台湾男声）"],
+  ["zh-TW-HsiaoYuNeural", "晓雨（台湾女声）"],
+] as const satisfies ReadonlyArray<readonly [string, string]>;
+
+export const ttsRateOptions = [
+  ["-50%", "0.5 倍"],
+  ["-25%", "0.75 倍"],
+  ["+0%", "1 倍（默认）"],
+  ["+25%", "1.25 倍"],
+  ["+50%", "1.5 倍"],
+  ["+100%", "2 倍"],
+] as const satisfies ReadonlyArray<readonly [string, string]>;
+
 export const compatModeLabels = {
   side: "旁支对话",
   main: "主对话",
@@ -147,9 +173,9 @@ const ttsFields = [
   {
     key: "tts_rate",
     label: "语速",
-    kind: "text",
+    kind: "select",
+    options: ttsRateOptions,
     when: { field: "tts_provider", values: ["edge", "openai", "custom"] },
-    placeholder: "+0% 或 1.2",
   },
   {
     key: "tts_custom_headers",
@@ -174,10 +200,12 @@ type TtsFieldPresentation = {
   placeholder?: string;
   presets?: readonly string[];
   wide?: boolean;
+  kind?: "select";
+  options?: ReadonlyArray<readonly [string, string]>;
 };
 const ttsFieldOverrides: Record<TtsProvider, Partial<Record<typeof ttsFields[number]["key"], TtsFieldPresentation>>> = {
   edge: {
-    tts_voice: { presets: ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "en-US-JennyNeural"] },
+    tts_voice: { kind: "select", options: edgeVoiceOptions, wide: true },
   },
   cartesia: {
     tts_api_base_url: { placeholder: "https://api.cartesia.ai（留空走官方）" },
@@ -203,7 +231,7 @@ const ttsFieldOverrides: Record<TtsProvider, Partial<Record<typeof ttsFields[num
 };
 
 export function ttsFieldsFor(provider: TtsProvider): readonly SettingField[] {
-  return ttsFields.map((field) => ({ ...field, ...ttsFieldOverrides[provider][field.key] }));
+  return ttsFields.map((field) => ({ ...field, ...ttsFieldOverrides[provider][field.key] }) as SettingField);
 }
 
 const qqGroupTriggerFields = [

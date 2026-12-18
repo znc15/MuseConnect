@@ -217,7 +217,7 @@ function Field({ section, field, editor, secretAction, row }: {
             name={field.key}
             label={field.label}
             value={String(value)}
-            options={field.options}
+            options={selectOptions(field.options, value)}
             disabled={busy}
             invalid={!!error}
             describedBy={describedBy}
@@ -290,6 +290,17 @@ function Field({ section, field, editor, secretAction, row }: {
       )}
     </div>
   );
+}
+
+/** Keeps a stored or environment value visible when it is not one of the presets. */
+function selectOptions(
+  options: ReadonlyArray<readonly [string, string]>,
+  value: unknown,
+): ReadonlyArray<readonly [string, string]> {
+  if (typeof value !== "string" || value === "" || options.some(([key]) => key === value)) {
+    return options;
+  }
+  return [...options, [value, value]];
 }
 
 /** Splits switches into full-width toggle rows and inputs into an aligned 2-column grid. */

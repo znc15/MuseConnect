@@ -172,6 +172,26 @@ test("evaluates QQ OneBot and Official QQ Bot group trigger fields and bounds", 
   }
 });
 
+test("offers Edge TTS Chinese voices and speed choices", () => {
+  const edge = ttsFieldsFor("edge");
+  const voice = edge.find((field) => field.key === "tts_voice");
+  assert.equal(voice?.kind, "select");
+  assert.deepEqual(voice?.options.slice(0, 6).map(([value]) => value), [
+    "zh-CN-XiaoxiaoNeural", "zh-CN-XiaoyiNeural", "zh-CN-YunxiNeural",
+    "zh-CN-YunjianNeural", "zh-CN-YunyangNeural", "zh-CN-YunxiaNeural",
+  ]);
+  assert.equal(voice?.options.some(([value]) => value === "zh-HK-WanLungNeural"), true);
+
+  const rate = edge.find((field) => field.key === "tts_rate");
+  assert.equal(rate?.kind, "select");
+  assert.deepEqual(rate?.options.map(([value]) => value), [
+    "-50%", "-25%", "+0%", "+25%", "+50%", "+100%",
+  ]);
+  assert.equal(isSettingFieldVisible(rate, { tts_provider: "edge" }), true);
+  assert.equal(isSettingFieldVisible(rate, { tts_provider: "cartesia" }), false);
+  assert.equal(ttsFieldsFor("openai").find((field) => field.key === "tts_voice")?.kind, "text");
+});
+
 test("recognizes media, logging, acp remote fields and boolean visibility", () => {
   assert.equal(isSettingsSection("media"), true);
   assert.equal(isSettingsSection("logging"), true);
