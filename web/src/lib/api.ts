@@ -1,6 +1,6 @@
 import type {
   AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ActivityPage, ApprovalRequest, BackupInfo, BackupRestoreResult, ChatSendResponse, CompatCleanupResponse, CompatStatus,
-  AccountRouting, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
+  AccountRouting, CredentialSubmitRequest, CredentialSubmitResult, GatewayStatus, GroupChat, GroupDeliveryRecord, GroupMember, GroupMessage, GroupOutputBinding, GroupOutputCandidate,
   Health, ImChannel, InfoOverview, InboundTriggerMode, LoginOptions, LoginProgress, LoginScreenGrant, MemberAccentColor,
   MuseAccount, MuseActivityInfo, RoutingChange, MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
   MuseSearchHit, MuseSession, MuseTaskInfo, OrchestrationMode, OutputSyncMode, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
@@ -367,9 +367,18 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
       for (const file of files) body.append("files", file);
       return scoped<ChatSendResponse>("/api/chat/send", { method: "POST", body });
     },
+    submitCredential: (body: CredentialSubmitRequest) =>
+      post<CredentialSubmitResult>("/api/credentials/submit", body),
     approvals: async (signal?: AbortSignal) => (await get<{ approvals: ApprovalRequest[] }>("/api/approvals", signal)).approvals,
-    decide: (id: string, decision: string) =>
-      post<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}/decide`, { decision }),
+    decide: (
+      id: string,
+      decision: string,
+      extra?: { credential_id?: string; captured_credential?: boolean },
+    ) => post<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
+      decision,
+      ...(extra?.credential_id ? { credential_id: extra.credential_id } : {}),
+      ...(extra?.captured_credential ? { captured_credential: true } : {}),
+    }),
     activities: async (signal?: AbortSignal, limit = 30) =>
       (await get<{ activities: ActivityEvent[] }>(`/api/activities?limit=${limit}`, signal)).activities,
     activitiesPage: (

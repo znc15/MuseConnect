@@ -104,7 +104,11 @@ function Console({
     if (missingAccount) drafts.delete(accountId);
   }, [accountId, missingAccount, drafts]);
   const [chatVisited, setChatVisited] = useState(page === "chat");
-  const [chatKey, setChatKey] = useState(drafts.get(accountId)?.selected ?? sessionKey(null));
+  const [chatKey, setChatKey] = useState(() => {
+    const querySession = new URLSearchParams(location.search).get("session")?.trim();
+    if (location.pathname.replace(/\/$/, "") === "/chat" && querySession) return sessionKey(querySession);
+    return drafts.get(accountId)?.selected ?? sessionKey(null);
+  });
   const [historySearch, setHistorySearch] = useState<HistorySearch>();
   const refreshStatus = status.refresh;
   const refreshApprovals = approvals.refresh;

@@ -96,7 +96,11 @@ export function useLiveActivity(
       }
       setEvents((previous) => mergeEvents([event], previous));
       if (event.kind === "session") setSessionRevision((revision) => revision + 1);
-      if (event.kind === "push" || event.kind === "message") {
+      if (
+        event.kind === "push"
+        || event.kind === "message"
+        || event.metadata?.code === "CREDENTIAL_SUBMITTED"
+      ) {
         setChatCursors((previous) => ({ ...previous, [sessionKey(event.session_id)]: activityKey(event) }));
       }
       callbacksRef.current.onActivity(event);
