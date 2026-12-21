@@ -342,6 +342,7 @@ async def test_web_interjection_returns_empty_ack_and_acp_queues_its_own_reply(
                 "messages": [],
                 "attachments": [],
                 "choices": [],
+                "credential_cards": [],
                 "commentaries": [],
                 "last_seq": 0,
                 "timed_out": False,

@@ -54,6 +54,7 @@ from muse_connect.models import (
     ChannelStatus,
     ChannelType,
     ChatScope,
+    CredentialSubmitRequest,
     MuseMailInfo,
     MuseMessage,
     MuseOverviewInfo,
@@ -170,6 +171,8 @@ class _QQRemoveMembersRequest(BaseModel):
 
 class _DecisionRequest(BaseModel):
     decision: str
+    credential_id: str | None = None
+    captured_credential: bool = False
 
 
 class _LogSelection(BaseModel):
@@ -1592,6 +1595,41 @@ def create_app(
             "interjected": reply.interjected,
         }
 
+    @api.post("/credentials/submit")
+    async def submit_credential(
+        request: Request,
+        context: AppContext = Depends(selected),
+    ) -> JSONResponse:
+        try:
+            raw_body = await request.json()
+        except Exception:
+            raise HTTPException(400, "请求体必须为有效的 JSON。") from None
+        try:
+            body = CredentialSubmitRequest.model_validate(raw_body)
+        except ValidationError:
+            raise HTTPException(422, "安全凭据参数不完整或格式无效。") from None
+        try:
+            result = await context.muse.submit_credential_card(body)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        await context.store.record_activity(
+            level="success",
+            kind="auth",
+            title="已提交安全凭据",
+            detail=result.target,
+            channel="web",
+            session_id=body.session_id,
+            metadata={
+                "code": "CREDENTIAL_SUBMITTED",
+                "saved_to_storage": result.saved_to_storage,
+            },
+        )
+        wake_watcher()
+        return JSONResponse(
+            content=result.model_dump(mode="json"),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @api.get("/approvals")
     async def approvals(context: AppContext = Depends(selected)) -> dict[str, Any]:
         read = getattr(context.watcher, "read_approvals", context.muse.list_pending_approvals)
@@ -1614,7 +1652,11 @@ def create_app(
         if not body.decision.strip():
             raise HTTPException(400, "请选择审批决定。")
         approval = await context.router.decide_approval(
-            approval_id, body.decision, channel=ChannelType.WEB
+            approval_id,
+            body.decision,
+            channel=ChannelType.WEB,
+            credential_id=body.credential_id,
+            captured_credential=body.captured_credential,
         )
         return {"approval": approval}
 

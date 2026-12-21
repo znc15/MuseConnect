@@ -356,6 +356,7 @@ def test_history_uses_exact_session_limit_and_public_attachment_fields(
                     }
                 ],
                 "choices": [],
+                "credential_cards": [],
                 "is_commentary": False,
                 "created_at": "2026-12-08T00:00:00Z",
             }
@@ -402,6 +403,7 @@ def test_chat_send_json_and_main_chat_dedup(web: tuple[TestClient, AppContext]) 
         "messages",
         "attachments",
         "choices",
+        "credential_cards",
         "commentaries",
         "last_seq",
         "timed_out",

@@ -133,6 +133,86 @@ class MuseChoiceGroup(BaseModel):
     selected: str | None = None
 
 
+CredentialCardKind = Literal["browser_credentials", "verification_code", "api_key", "password"]
+CredentialCaptureMode = Literal["sign_in", "verification_code", "create_password"]
+CredentialAuthMethod = Literal["login", "email", "otp"]
+
+
+class CredentialPasswordRules(BaseModel):
+    recipe: str | None = None
+    min_length: int | None = None
+    max_length: int | None = None
+    use_special: str | None = None
+
+
+class MuseCredentialCard(BaseModel):
+    card_id: str = ""
+    host_message_id: str | None = None
+    kind: CredentialCardKind
+    capture_mode: CredentialCaptureMode | None = None
+    title: str = ""
+    subtitle: str = ""
+    page_url: str | None = None
+    origin: str | None = None
+    service_name: str | None = None
+    connector_id: str | None = None
+    username_label: str | None = None
+    password_label: str | None = None
+    verification_code_label: str | None = None
+    display_name_label: str | None = None
+    auth_method: CredentialAuthMethod | None = None
+    credential_id: str | None = None
+    saved_credential_id: str | None = None
+    replaces_credential_id: str | None = None
+    account_hint: str | None = None
+    create_account_available: bool = False
+    password_rules: CredentialPasswordRules | None = None
+    save_supported: bool = True
+    completed: bool = False
+    completed_method: str | None = None
+    state_version: int = 0
+    state_data: dict[str, Any] = Field(default_factory=dict)
+    persist_state: bool = False
+    capture_authorization: str | None = Field(default=None, repr=False)
+    spec: str | None = Field(default=None, repr=False)
+    spec_hosts: list[str] = Field(default_factory=list)
+
+
+class CredentialSubmitRequest(BaseModel):
+    kind: CredentialCardKind
+    session_id: str | None = None
+    card_id: str | None = None
+    persist_state: bool = False
+    state_version: int = 0
+    state_data: dict[str, Any] = Field(default_factory=dict)
+    page_url: str | None = None
+    service_name: str | None = None
+    auth_method: CredentialAuthMethod | None = None
+    credential_id: str | None = None
+    replaces_credential_id: str | None = None
+    new_account: bool = False
+    operation: Literal["insert"] | None = None
+    approval_id: str | None = None
+    save_to_storage: bool = True
+    capture_authorization: str | None = Field(default=None, repr=False)
+    spec: str | None = Field(default=None, repr=False)
+    username: str = Field(default="", repr=False)
+    password: str = Field(default="", repr=False)
+    verification_code: str = Field(default="", repr=False)
+    api_key: str = Field(default="", repr=False)
+    display_name: str = Field(default="", repr=False)
+
+
+class CredentialSubmitResult(BaseModel):
+    ok: bool = True
+    kind: CredentialCardKind
+    credential_id: str | None = None
+    target: str = ""
+    saved_to_storage: bool = False
+    state_persisted: bool = False
+    message: str = ""
+
+
 class MuseMessage(BaseModel):
     seq: int = 0
     message_id: str = ""
@@ -141,6 +221,7 @@ class MuseMessage(BaseModel):
     text: str = ""
     attachments: list[Attachment] = Field(default_factory=list)
     choices: list[MuseChoiceGroup] = Field(default_factory=list)
+    credential_cards: list[MuseCredentialCard] = Field(default_factory=list)
     is_commentary: bool = False
     created_at: datetime = Field(default_factory=utc_now)
     raw: dict[str, Any] = Field(default_factory=dict)
@@ -152,6 +233,7 @@ class MuseReply(BaseModel):
     messages: list[MuseMessage] = Field(default_factory=list)
     attachments: list[Attachment] = Field(default_factory=list)
     choices: list[MuseChoiceGroup] = Field(default_factory=list)
+    credential_cards: list[MuseCredentialCard] = Field(default_factory=list)
     commentaries: list[str] = Field(default_factory=list)
     commentary_messages: list[MuseMessage] = Field(default_factory=list, exclude=True)
     last_seq: int = 0
@@ -165,6 +247,19 @@ class ApprovalChoice(BaseModel):
     style: Literal["primary", "danger", "default"] = "default"
 
 
+class ApprovalCredentialCandidate(BaseModel):
+    credential_id: str
+    label: str
+    decision_options: list[str] = Field(default_factory=list)
+
+
+class ApprovalCredentialSelection(BaseModel):
+    origin: str | None = None
+    required: bool = False
+    optional: bool = False
+    candidates: list[ApprovalCredentialCandidate] = Field(default_factory=list)
+
+
 class ApprovalRequest(BaseModel):
     approval_id: str
     title: str
@@ -172,6 +267,7 @@ class ApprovalRequest(BaseModel):
     category: str = "action"
     status: Literal["pending", "approved", "denied", "expired"] = "pending"
     choices: list[ApprovalChoice] = Field(default_factory=list)
+    credential_selection: ApprovalCredentialSelection | None = None
     session_id: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     decided_at: datetime | None = None

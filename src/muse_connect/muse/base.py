@@ -11,6 +11,8 @@ from pathlib import Path
 from muse_connect.models import (
     ApprovalRequest,
     Attachment,
+    CredentialSubmitRequest,
+    CredentialSubmitResult,
     GatewayStatus,
     MuseActivityInfo,
     MuseConnectorInfo,
@@ -128,8 +130,22 @@ class MuseClient(ABC):
         """Fetch currently pending Muse human approval requests."""
 
     @abstractmethod
-    async def decide_approval(self, approval_id: str, decision: str) -> ApprovalRequest:
+    async def decide_approval(
+        self, approval_id: str, decision: str, *, credential_id: str | None = None
+    ) -> ApprovalRequest:
         """Submit an approval decision (e.g., approve/yes or deny/no)."""
+
+    async def submit_credential_card(
+        self, request: CredentialSubmitRequest
+    ) -> CredentialSubmitResult:
+        """Submit user-entered credentials securely to Muse (never via chat text)."""
+        raise MuseGatewayError("当前网关不支持提交安全凭据。")
+
+    async def record_approval_credential_capture(
+        self, approval_id: str, credential_id: str
+    ) -> None:
+        """Best-effort notice to Muse that an approval credential capture completed."""
+        return None
 
     async def get_overview_info(self) -> MuseOverviewInfo:
         """Fetch aggregated Muse account & VM overview metrics."""

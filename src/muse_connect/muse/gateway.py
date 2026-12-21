@@ -34,6 +34,8 @@ from muse_connect.models import (
     ApprovalChoice,
     ApprovalRequest,
     Attachment,
+    CredentialSubmitRequest,
+    CredentialSubmitResult,
     GatewayStatus,
     MuseActivityInfo,
     MuseChoiceGroup,
@@ -64,6 +66,12 @@ from muse_connect.muse.base import (
     MuseGatewayError,
     ProgressCallback,
     interjection_origin,
+)
+from muse_connect.muse.credentials import (
+    build_credential_rpc,
+    build_widget_state_body,
+    extract_approval_credential_selection,
+    extract_credential_cards,
 )
 from muse_connect.muse.followups import FollowupMessage, ReplyWindows, followup_target
 from muse_connect.muse.media import (
@@ -467,6 +475,7 @@ def _parse_approval(value: Any, now_ms: int) -> tuple[ApprovalRequest, dict[str,
         title=_text(raw.get("title")) or row["title"],
         description=description,
         category=_text(raw.get("category")) or _text(raw.get("kind")) or "action",
+        credential_selection=extract_approval_credential_selection(raw),
         session_id=row["session_id"],
         created_at=_time_ms(raw.get("requested_at_ms")) or utc_now(),
         raw=raw,
@@ -951,23 +960,34 @@ class MuseGateway(MuseClient):
         text = _event_text(event)
         attachments = await self._attachments(event, session_id)
         choices = _extract_choices(event)
+        credential_cards = extract_credential_cards(event)
         if (
             not text
             and not attachments
             and not choices
+            and not credential_cards
             and not (origin and attachment_resources(event))
         ):
             return None
+        seq = _seq(event)
+        message_id = _message_id(event)
+        if event.get("event_name") == "delta.presentation" and not message_id:
+            message_id = (
+                _text(payload.get("presentation_id"))
+                or _text(payload.get("widget_id"))
+                or f"pres-{seq}"
+            )
         message_type = FollowupMessage if origin else MuseMessage
         return message_type(
             **({"origin": origin} if origin else {}),
-            seq=_seq(event),
-            message_id=_message_id(event),
+            seq=seq,
+            message_id=message_id,
             session_id=session_id,
             role=role,
             text=text,
             attachments=attachments,
             choices=choices,
+            credential_cards=credential_cards,
             is_commentary=_commentary(event),
             created_at=_time_ms(
                 event.get("occurred_at_ms")
@@ -1212,7 +1232,12 @@ class MuseGateway(MuseClient):
                 if push or (target and _text(target) not in own_message_ids):
                     continue
                 bubble = event.get("event_name") == "message.assistant"
-                has_content = text or attachment_resources(event) or _extract_choices(event)
+                has_content = (
+                    text
+                    or attachment_resources(event)
+                    or _extract_choices(event)
+                    or extract_credential_cards(event)
+                )
                 # A link can quote an otherwise empty [[hatch_widget:...]] parent.
                 if mid and (bubble or has_content):
                     own_message_ids[mid] = own_message_ids.get(
@@ -1254,7 +1279,11 @@ class MuseGateway(MuseClient):
                 for seq, event in found.items()
             )
             has_media_event = any(
-                (event.get("event_name") == "delta.presentation" and not _presentation_link(event))
+                (
+                    event.get("event_name") == "delta.presentation"
+                    and not _presentation_link(event)
+                    and not extract_credential_cards(event)
+                )
                 or bool(attachment_resources(event))
                 for event in found.values()
             )
@@ -1306,6 +1335,7 @@ class MuseGateway(MuseClient):
             messages=messages,
             attachments=list(unique_files.values()),
             choices=[choice for msg in messages for choice in msg.choices],
+            credential_cards=[card for msg in messages for card in msg.credential_cards],
             commentaries=progress,
             commentary_messages=commentary_messages,
             # The router uses this as a dedup key. Neither the previous turn's
@@ -1384,9 +1414,10 @@ class MuseGateway(MuseClient):
                     window = self._followups.match(
                         session_id, seq, _message_id(event), _text(target), push=push
                     )
-                    # Track parent IDs even when only their link cards need a direct route.
+                    # Track parent IDs even when only their link or credential cards need a direct route.
                     if window and window.target.links_only and not (
-                        event.get("event_name") == "delta.presentation" and _presentation_link(event)
+                        event.get("event_name") == "delta.presentation"
+                        and (_presentation_link(event) or extract_credential_cards(event))
                     ):
                         window = None
                 eligible = bool(window) or include_quoted or not target
@@ -1471,8 +1502,11 @@ class MuseGateway(MuseClient):
         ]
         return [entry[0] for entry in parsed if entry is not None]
 
-    async def decide_approval(self, approval_id: str, decision: str) -> ApprovalRequest:
+    async def decide_approval(
+        self, approval_id: str, decision: str, *, credential_id: str | None = None
+    ) -> ApprovalRequest:
         approval_id, decision = approval_id.strip(), decision.strip()
+        selected_cred = (credential_id or "").strip()
         if not approval_id or not decision:
             raise MuseGatewayError("请指定审批及其选项。")
 
@@ -1497,6 +1531,8 @@ class MuseGateway(MuseClient):
 
             kind, scope = option["kind"], option.get("scope")
             body = {"approval_id": approval_id, "decision": kind, "notification_channel": "ui"}
+            if selected_cred:
+                body["credential_id"] = selected_cred
             if row["revision"] is not None:
                 body["expected_message_revision"] = row["revision"]
             if scope:
@@ -1536,6 +1572,99 @@ class MuseGateway(MuseClient):
                 raise ApprovalDecisionError(status=_int(exc.status)) from None
 
         return await self._rpc("提交审批", submit)
+
+    async def submit_credential_card(
+        self, request: CredentialSubmitRequest
+    ) -> CredentialSubmitResult:
+        rpc_method, body, target = build_credential_rpc(request)
+
+        def submit(gw: sdk.Gateway) -> CredentialSubmitResult:
+            try:
+                raw_response = gw.call_json(rpc_method, body=body)
+            except sdk.GatewayError as exc:
+                status = _int(exc.status)
+                if status == 401:
+                    raise
+                payload_text = str(exc.payload).lower()
+                if status == 400:
+                    if "credit_card" in payload_text or "credit card" in payload_text:
+                        raise MuseGatewayError(
+                            "安全凭据库不接受银行卡号，请勿在此提交支付卡信息。"
+                        ) from None
+                    if rpc_method == "custom_connectors.register" and (
+                        "verified_connector_conflict" in payload_text
+                        or "verified" in payload_text
+                    ):
+                        raise MuseGatewayError(
+                            "该服务已存在官方内置连接器，请在连接器列表中连接。"
+                        ) from None
+                    raise MuseGatewayError(
+                        "Muse 未接受提交的凭据，请核对输入内容后重试。"
+                    ) from None
+                raise
+
+            data = _object(raw_response)
+            credential_id: str | None = None
+            if rpc_method in ("credentials.capture", "credentials.capture.update"):
+                credential_id = _text(data.get("id"))
+                if not credential_id:
+                    raise MuseGatewayError("Muse 未返回有效的凭据提交确认。")
+            elif rpc_method == "username_password_auth.callback":
+                if _text(data.get("status")) != "connected":
+                    raise MuseGatewayError("Muse 未确认连接成功，请检查账号和密码后重试。")
+
+            state_persisted = False
+            if (
+                request.persist_state
+                and request.card_id
+                and request.kind in ("browser_credentials", "verification_code")
+            ):
+                try:
+                    gw.call_json(
+                        "widgets.state.set",
+                        body=build_widget_state_body(
+                            request.card_id,
+                            request.state_version,
+                            request.state_data,
+                            method="password",
+                        ),
+                    )
+                    state_persisted = True
+                except Exception:
+                    _LOG.warning("Credential captured, but widgets.state.set failed")
+
+            saved_to_storage = (
+                request.kind == "browser_credentials"
+                and (request.save_to_storage or request.operation == "insert" or bool(request.credential_id))
+            )
+            return CredentialSubmitResult(
+                ok=True,
+                kind=request.kind,
+                credential_id=credential_id,
+                target=target,
+                saved_to_storage=saved_to_storage,
+                state_persisted=state_persisted,
+                message="安全凭据已提交至 Muse。",
+            )
+
+        return await self._rpc("提交安全凭据", submit)
+
+    async def record_approval_credential_capture(
+        self, approval_id: str, credential_id: str
+    ) -> None:
+        aid, cid = approval_id.strip(), credential_id.strip()
+        if not aid or not cid:
+            return
+
+        def notify(gw: sdk.Gateway) -> None:
+            with suppress(Exception):
+                gw.call_json(
+                    "widgets.credential_capture_completed",
+                    body={"approval_id": aid, "credential_id": cid},
+                )
+
+        with suppress(MuseError):
+            await self._rpc("确认审批凭据提交", notify)
 
     async def get_overview_info(self) -> MuseOverviewInfo:
         def fetch(gw: sdk.Gateway) -> MuseOverviewInfo:

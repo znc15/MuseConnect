@@ -17,13 +17,19 @@ from weakref import WeakValueDictionary
 from muse_connect.config import Settings
 from muse_connect.models import (
     ApprovalChoice,
+    ApprovalCredentialCandidate,
+    ApprovalCredentialSelection,
     ApprovalRequest,
     Attachment,
     AttachmentKind,
+    CredentialPasswordRules,
+    CredentialSubmitRequest,
+    CredentialSubmitResult,
     GatewayStatus,
     MuseActivityInfo,
     MuseChoiceGroup,
     MuseConnectorInfo,
+    MuseCredentialCard,
     MuseFileInfo,
     MuseGoalInfo,
     MuseMailInfo,
@@ -44,6 +50,7 @@ from muse_connect.muse.base import (
     ProgressCallback,
     interjection_origin,
 )
+from muse_connect.muse.credentials import build_credential_rpc
 from muse_connect.muse.media import _save_media
 
 
@@ -120,6 +127,7 @@ class MockMuseGateway(MuseClient):
         *,
         attachments: list[Attachment] | None = None,
         choices: list[MuseChoiceGroup] | None = None,
+        credential_cards: list[MuseCredentialCard] | None = None,
         is_commentary: bool = False,
     ) -> MuseMessage:
         self._seq += 1
@@ -132,6 +140,7 @@ class MockMuseGateway(MuseClient):
             is_commentary=is_commentary,
             attachments=[item.model_copy(deep=True) for item in attachments or []],
             choices=[item.model_copy(deep=True) for item in choices or []],
+            credential_cards=[item.model_copy(deep=True) for item in credential_cards or []],
         )
         self._histories[session_id].append(msg)
         self._sessions[session_id].updated_at_ms = int(msg.created_at.timestamp() * 1000)
@@ -234,6 +243,7 @@ class MockMuseGateway(MuseClient):
             messages=replies,
             attachments=[file for reply in replies for file in reply.attachments],
             choices=[choice for reply in replies for choice in reply.choices],
+            credential_cards=[card for reply in replies for card in reply.credential_cards],
             commentaries=[commentary],
             commentary_messages=[bubble],
             last_seq=replies[-1].seq,
@@ -286,6 +296,7 @@ class MockMuseGateway(MuseClient):
             )
             lines.append("我生成了一张山景演示图，见附件。")
         choices: list[MuseChoiceGroup] = []
+        credential_cards: list[MuseCredentialCard] = []
         if any(word in prompt for word in ("审批", "approve", "发邮件", "email")):
             approval = self.enqueue_approval("确认执行操作", text)
             self._approvals[approval.approval_id].session_id = sid
@@ -298,16 +309,111 @@ class MockMuseGateway(MuseClient):
                 )
             )
             lines.append("请直接点击下方选项确认。")
+        if any(word in prompt for word in ("验证码", "otp", "2fa", "两步验证")):
+            credential_cards.append(
+                MuseCredentialCard(
+                    card_id=f"pres-otp-{self._seq + 1}",
+                    kind="verification_code",
+                    capture_mode="verification_code",
+                    title="输入安全验证码",
+                    subtitle="github.com",
+                    page_url="https://github.com/sessions/two-factor",
+                    origin="https://github.com",
+                    verification_code_label="6 位动态验证码",
+                    save_supported=False,
+                    persist_state=True,
+                )
+            )
+            lines.append("网站需要一次性验证码，请在下方安全卡片中直接填写。")
+        elif any(word in prompt for word in ("api key", "apikey", "密钥")):
+            credential_cards.append(
+                MuseCredentialCard(
+                    card_id=f"pres-apikey-{self._seq + 1}",
+                    kind="api_key",
+                    title="连接 OpenAI",
+                    subtitle="api.openai.com",
+                    service_name="openai",
+                    connector_id="openai",
+                    save_supported=False,
+                    persist_state=False,
+                )
+            )
+            lines.append("请在下方安全卡片中输入 API Key 完成连接。")
+        elif any(word in prompt for word in ("密码连接", "imap")):
+            credential_cards.append(
+                MuseCredentialCard(
+                    card_id=f"pres-pwd-{self._seq + 1}",
+                    kind="password",
+                    title="连接 Fastmail",
+                    subtitle="fastmail",
+                    service_name="fastmail",
+                    connector_id="fastmail",
+                    username_label="邮箱地址",
+                    password_label="应用专用密码",
+                    save_supported=False,
+                    persist_state=False,
+                )
+            )
+            lines.append("请在下方安全卡片中输入连接账号和密码。")
+        elif any(word in prompt for word in ("注册", "创建账号", "signup")):
+            credential_cards.append(
+                MuseCredentialCard(
+                    card_id=f"pres-signup-{self._seq + 1}",
+                    kind="browser_credentials",
+                    capture_mode="create_password",
+                    title="注册新账号凭据",
+                    subtitle="example.com",
+                    page_url="https://example.com/signup",
+                    origin="https://example.com",
+                    username_label="注册邮箱",
+                    password_label="设置密码",
+                    create_account_available=True,
+                    password_rules=CredentialPasswordRules(
+                        recipe="alphanumericspecial", min_length=14, max_length=64
+                    ),
+                    save_supported=True,
+                    persist_state=True,
+                )
+            )
+            lines.append("请在下方安全卡片填写注册邮箱与密码，提交后我会继续完成注册。")
+        elif any(word in prompt for word in ("登录", "凭据", "凭证", "安全卡片", "login")):
+            credential_cards.append(
+                MuseCredentialCard(
+                    card_id=f"pres-login-{self._seq + 1}",
+                    kind="browser_credentials",
+                    capture_mode="sign_in",
+                    title="填写安全登录凭据",
+                    subtitle="github.com",
+                    page_url="https://github.com/login",
+                    origin="https://github.com",
+                    username_label="用户名或邮箱",
+                    password_label="密码",
+                    save_supported=True,
+                    persist_state=True,
+                )
+            )
+            lines.append("请在下方安全卡片填写账号和密码，信息将直接加密送往 Muse 安全凭据库。")
         if len(lines) == 1:
             lines.append("我可以先列要点，再整理成一份可核对的行动清单。")
         return self._add_message(
-            sid, role="assistant", text="\n\n".join(lines), attachments=output, choices=choices
+            sid,
+            role="assistant",
+            text="\n\n".join(lines),
+            attachments=output,
+            choices=choices,
+            credential_cards=credential_cards,
         )
 
     def enqueue_proactive_message(
-        self, text: str, *, choices: list[MuseChoiceGroup] | None = None
+        self,
+        text: str,
+        *,
+        choices: list[MuseChoiceGroup] | None = None,
+        credential_cards: list[MuseCredentialCard] | None = None,
     ) -> MuseMessage:
-        return self.inject_proactive_message(text, choices=choices)
+        return self.inject_proactive_message(
+            text, choices=choices, credential_cards=credential_cards
+        )
 
     def inject_proactive_message(
         self,
@@ -315,11 +421,16 @@ class MockMuseGateway(MuseClient):
         *,
         session_id: str | None = None,
         choices: list[MuseChoiceGroup] | None = None,
+        credential_cards: list[MuseCredentialCard] | None = None,
     ) -> MuseMessage:
         sid = self._require_session(session_id)
-        return self._add_message(sid, role="assistant", text=text, choices=choices).model_copy(
-            deep=True
-        )
+        return self._add_message(
+            sid,
+            role="assistant",
+            text=text,
+            choices=choices,
+            credential_cards=credential_cards,
+        ).model_copy(deep=True)
 
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
         return (await self.poll_session_events(None, after_seq, include_quoted=False)).messages
@@ -360,7 +471,9 @@ class MockMuseGateway(MuseClient):
             ap.model_copy(deep=True) for ap in self._approvals.values() if ap.status == "pending"
         ]
 
-    async def decide_approval(self, approval_id: str, decision: str) -> ApprovalRequest:
+    async def decide_approval(
+        self, approval_id: str, decision: str, *, credential_id: str | None = None
+    ) -> ApprovalRequest:
         approval = self._approvals.get(approval_id)
         if approval is None or approval.status != "pending":
             raise MuseGatewayError("该审批已结束或不存在。")
@@ -371,8 +484,72 @@ class MockMuseGateway(MuseClient):
             approval.status = "denied"
         else:
             raise MuseGatewayError("请选择该审批提供的选项。")
+        if credential_id:
+            approval.raw["selected_credential_id"] = credential_id
         approval.decided_at = utc_now()
         return approval.model_copy(deep=True)
+
+    async def submit_credential_card(
+        self, request: CredentialSubmitRequest
+    ) -> CredentialSubmitResult:
+        _method, _body, target = build_credential_rpc(request)
+        cred_id = (
+            f"mock-cred-{uuid4().hex[:12]}"
+            if request.kind in ("browser_credentials", "verification_code")
+            else None
+        )
+        sid = request.session_id if request.session_id in self._sessions else None
+        if request.card_id:
+            for history in self._histories.values():
+                for msg in history:
+                    for card in msg.credential_cards:
+                        if card.card_id == request.card_id:
+                            card.completed = True
+                            card.completed_method = "password"
+                            card.state_version += 1
+                            card.state_data = {
+                                **card.state_data,
+                                "credential_capture_completed": True,
+                                "credential_capture_method": "password",
+                            }
+                            sid = msg.session_id
+        if request.approval_id and request.approval_id in self._approvals and cred_id:
+            ap = self._approvals[request.approval_id]
+            if ap.credential_selection is None:
+                ap.credential_selection = ApprovalCredentialSelection(
+                    origin=request.page_url, candidates=[]
+                )
+            ap.credential_selection.candidates.append(
+                ApprovalCredentialCandidate(
+                    credential_id=cred_id,
+                    label=target,
+                    decision_options=["allow_once"],
+                )
+            )
+        elif sid in self._sessions:
+            kind_label = {
+                "verification_code": "一次性验证码",
+                "api_key": "API Key",
+                "password": "连接凭据",
+                "browser_credentials": "安全登录凭据",
+            }[request.kind]
+            self._add_message(
+                sid,
+                "assistant",
+                f"已收到你在 {target} 提交的{kind_label}，正在继续执行后续步骤。",
+            )
+        return CredentialSubmitResult(
+            ok=True,
+            kind=request.kind,
+            credential_id=cred_id,
+            target=target,
+            saved_to_storage=(
+                request.kind == "browser_credentials"
+                and (request.save_to_storage or request.operation == "insert")
+            ),
+            state_persisted=bool(request.persist_state and request.card_id),
+            message="安全凭据已提交至 Muse。",
+        )
 
     async def get_overview_info(self) -> MuseOverviewInfo:
         return MuseOverviewInfo(
