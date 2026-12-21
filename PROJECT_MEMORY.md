@@ -1,5 +1,17 @@
 # MuseConnect 项目接续
 
+## 2026-12-21 v0.11.6 Muse 安全凭据卡片支持（对话内联输入与审批凭据选择）
+
+- **上游协议与后端实现（`muse/credentials.py`、`models.py`、`muse/gateway.py`、`muse/base.py`、`muse/mock.py`、`web/app.py`、`web/diagnostics.py`、`core/router.py`）**：
+  - 提取 `delta.presentation`（`kind="internal_link_action_card"`）、内嵌 `widgets[]` 以及助手文本中直链里的安全凭据卡片，覆盖 4 类场景：浏览器登录/注册（`credentials_vault` 的 `sign_in` 与 `create_password` 含密码规则）、一次性验证码（`verification_code`）、API Key 连接（标准内置、`v2` 自定义连接器 `spec`、`v1` 动态凭据 `spec`）和账号密码连接器（`/connect/password` / `password://`）。
+  - 经现有 Noise-XX 加密 WebSocket 通道精确对接上游 RPC：`credentials.capture`、`credentials.capture.update`、`widgets.state.set`（回写 `credential_capture_completed`）、`api_key_auth.callback`、`custom_connectors.register`、`credentials.register`、`username_password_auth.callback`，以及审批凭据选择（`browser_credential_selection`、`egress.approval.decide` 附带 `credential_id`、`widgets.credential_capture_completed`）。
+  - 新增 `POST /api/credentials/submit`（管理员鉴权、多账号隔离、`Cache-Control: no-store`）；所有敏感字段在 Pydantic 模型中设为 `repr=False`，严禁写入 SQLite 日志详情、诊断导出或聊天记录，仅记录脱敏目标域名/服务名（事件码 `CREDENTIAL_SUBMITTED`）。
+  - IM 渠道收到待填写安全凭据卡片时，在回复、后续消息与主动推送中附加安全提示与控制台直达路径（`/chat?session=<id>`），不输出 `capture_authorization` 且避免在群聊或聊天记录中明文发送密码。
+- **前端对话内联卡片与审批联动（`web/src/components/console/credential-card.tsx`、`pages/chat.tsx`、`pages/approvals.tsx`、`styles/chat.css`、`styles/console.css`、`lib/contracts.ts`、`lib/api.ts`、`hooks/use-live-activity.ts`、`App.tsx`）**：
+  - 在网页控制台 `/chat` 对话气泡内直接渲染可填写的安全凭据卡片，支持账号密码显示切换、注册强密码一键生成（遵循 `password_rules`）、保存至 Muse 凭据库开关（`persist` / `on_read`）、一次性验证码和 API Key 内联提交；提交后立即清空前端状态并折叠为「已安全提交」，自动刷新拉取 Muse 后续回复。支持 `/chat?session=<id>` 定位跳转。
+  - 审批页支持展示 `browser_credential_selection` 候选账号及内联「输入其他账号」提交后直接批准。
+- **验证与发布**：`ruff check src tests` 0 错误；全量 pytest 1,393 项通过（1 项跳过，含新增 `tests/test_credential_cards.py` 8 项覆盖解析、RPC 构造、审批联动、零密文泄漏与 IM 提醒）；前端 `tsc --noEmit`、`npm run test` 32 项与 Vite 构建全绿；隔离 Mock 实机（127.0.0.1:18765）在内置浏览器完成深色、亮色及 390px 移动端验证（对话内登录提交、折叠态、后续回复与注册强密码生成），控制台 0 报错。已升级至 `v0.11.6`，推送 `main` 并打标签 `v0.11.6` 触发发布流（[v0.11.6 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.6)）。待实机联调：真实 Muse 账号在云端浏览器触发登录/注册/2FA 卡片与真实审批选号流程。
+
 ## 2026-12-18 修复 GitHub Issue #8 官方 QQ Bot 语音条与 TTS 声线 / 语速选择
 
 - **QQ 语音条（`channels/qq_bot.py`、`media/audio.py`）**：`send()` 识别 `VOICE` / `AUDIO`、`audio/*` MIME 与常见音频后缀附件，经 `convert_audio(src, "silk")` 转为 24 kHz 单声道腾讯 SILK（`\x02#!SILK_V3`），以 `file_type=3` base64 直传（≤ 5 MB，源文件 ≤ 20 MB）后发 `msg_type=7` 媒体消息，私聊 `/v2/users/{openid}/files` 与群聊 `/v2/groups/{group_openid}/files` 共用 `send()` 的路径与被动回复窗口；已有 `.silk` / `.slk` 直接透传。依赖新增 `silk-python>=0.2.9`、`miniaudio>=1.73`（均有 Windows / Linux / macOS 预编译 wheel，Docker 无需额外系统包），miniaudio 解码失败且存在 FFmpeg 时回退 FFmpeg 管道解码。
