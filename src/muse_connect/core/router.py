@@ -38,6 +38,7 @@ from muse_connect.models import (
     ChatScope,
     InboundMessage,
     MuseChoiceGroup,
+    MuseCredentialCard,
     MuseMessage,
     MuseOverviewInfo,
     MuseReply,
@@ -59,6 +60,7 @@ from muse_connect.muse.base import (
     MuseGatewayError,
     interjection_scope,
 )
+from muse_connect.muse.credentials import format_credential_cards_for_im
 from muse_connect.muse.followups import FollowupMessage, FollowupTarget, followup_target
 from muse_connect.proxy import (
     ALL_PROXY_SCOPES,
@@ -1438,7 +1440,10 @@ class MessageRouter:
         )
         if last_index is None:
             last_answer = MuseMessage(
-                text=reply.text, attachments=reply.attachments, choices=reply.choices
+                text=reply.text,
+                attachments=reply.attachments,
+                choices=reply.choices,
+                credential_cards=reply.credential_cards,
             )
             messages.append(last_answer)
         else:
@@ -1451,6 +1456,8 @@ class MessageRouter:
             ]
             if not any(item.choices for item in messages if not item.is_commentary):
                 last_answer.choices = reply.choices
+            if not any(item.credential_cards for item in messages if not item.is_commentary):
+                last_answer.credential_cards = reply.credential_cards
             messages[last_index] = last_answer
 
         ok = not reply.timed_out
@@ -1503,15 +1510,25 @@ class MessageRouter:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音合成失败", channel=message.channel.value
                 )
-        if not last_answer.text.strip() and not last_answer.attachments and not last_answer.choices:
+        if (
+            not last_answer.text.strip()
+            and not last_answer.attachments
+            and not last_answer.choices
+            and not last_answer.credential_cards
+        ):
             last_answer.text = (
                 "Muse 回复超时，请稍后查看会话。" if reply.timed_out else "Muse 暂未返回内容。"
             )
         for item in messages:
+            item_text = self._append_credential_notice(
+                item.text,
+                None if item.is_commentary else item.credential_cards,
+                session_id=binding.muse_session_id,
+            )
             reply_text, choice_buttons = self._format_choices_for_channel(
                 message.channel,
                 binding.conversation_key,
-                item.text,
+                item_text,
                 None if item.is_commentary else item.choices,
             )
             try:
@@ -1539,6 +1556,19 @@ class MessageRouter:
                 ok = False
             progress_id = None
         return ok
+
+    @staticmethod
+    def _append_credential_notice(
+        text: str,
+        cards: list[MuseCredentialCard] | None,
+        *,
+        session_id: str | None = None,
+    ) -> str:
+        notice = format_credential_cards_for_im(cards, session_id=session_id)
+        if not notice:
+            return text
+        base = text.strip()
+        return f"{base}\n\n{notice}" if base else notice
 
     def _format_choices_for_channel(
         self,
@@ -1848,9 +1878,22 @@ class MessageRouter:
         return await self._send_to_muse(text, session_id, attachments, ChannelType.WEB, origin=origin)
 
     async def decide_approval(
-        self, approval_id: str, decision: str, *, channel: ChannelType
+        self,
+        approval_id: str,
+        decision: str,
+        *,
+        channel: ChannelType,
+        credential_id: str | None = None,
+        captured_credential: bool = False,
     ) -> ApprovalRequest:
-        approval = await self.muse.decide_approval(approval_id, decision)
+        if credential_id:
+            approval = await self.muse.decide_approval(
+                approval_id, decision, credential_id=credential_id
+            )
+        else:
+            approval = await self.muse.decide_approval(approval_id, decision)
+        if captured_credential and credential_id and approval.status == "approved":
+            await self.muse.record_approval_credential_capture(approval_id, credential_id)
         if approval.status != "pending":
             if self.approval_monitor:
                 self.approval_monitor.resolved(approval_id)
@@ -2162,8 +2205,11 @@ class MessageRouter:
         lock = self._conversation_locks.get(binding.conversation_key)
         if not adapter or (lock and lock.locked()):
             return False
+        base_text = self._append_credential_notice(
+            message.text, message.credential_cards, session_id=message.session_id
+        )
         text, buttons = self._format_choices_for_channel(
-            channel, binding.conversation_key, message.text, message.choices
+            channel, binding.conversation_key, base_text, message.choices
         )
         try:
             await self._deliver(
@@ -2197,7 +2243,9 @@ class MessageRouter:
         targets = self.push_manager.resolve_targets(self.channels, known_bindings=bindings)
         if not any(self.owns_channel(c) for c in IM_CHANNELS):
             return
-        text = message.text
+        text = self._append_credential_notice(
+            message.text, message.credential_cards, session_id=message.session_id
+        )
         if config.include_source_prefix and text:
             text = f"{_PUSH_PREFIX}\n{text}"
         result = await self._deliver_push(
@@ -2222,7 +2270,9 @@ class MessageRouter:
             label=binding.muse_session_title,
             source="binding",
         )
-        text = message.text
+        text = self._append_credential_notice(
+            message.text, message.credential_cards, session_id=message.session_id
+        )
         if config.include_source_prefix and text:
             text = f"[Muse 子对话推送 · {_literal_label(binding.muse_session_title)}]\n{text}"
         result = await self._deliver_push(

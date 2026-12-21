@@ -66,6 +66,7 @@ _TITLES = {
     "已恢复环境变量默认设置",
     "Muse Cookie 已更新",
     "Muse 登录已更新",
+    "已提交安全凭据",
     "已上传文件至 Muse 工作区",
     "已新建侧边对话",
     "对话已重命名",
@@ -113,6 +114,7 @@ _CODES = {
     "HISTORY_FAILED",
     "INFO_FAILED",
     "SESSION_FAILED",
+    "CREDENTIAL_SUBMITTED",
 }
 _COUNTS = (
     "duration_ms",
