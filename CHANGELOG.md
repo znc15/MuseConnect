@@ -4,6 +4,14 @@
 
 ---
 
+## [0.11.6] - 2026-12-21
+
+### 新增（Added）
+- **Muse 安全凭据卡片支持（对话内联填写）**：解析 Muse 上游 `delta.presentation`（`internal_link_action_card`）、内嵌组件与助手直链中的 4 类安全凭据请求，包括浏览器登录 / 注册凭据（`credentials_vault`）、一次性验证码 / 2FA（`verification_code`）、API Key 连接（内置连接器、`v2` 自定义连接器与 `v1` 动态凭据）以及账号密码连接器（`/connect/password`），经现有 Noise-XX 加密通道直连提交并回写 `widgets.state.set` 完成态。
+- **网页控制台对话内直接输入**：在 `/chat` 对话气泡内直接渲染安全凭据输入卡片，支持密码显隐切换、注册卡片按规则一键生成强密码、是否保存至 Muse 凭据库开关以及提交后即时清空并折叠为「已安全提交」，同时自动刷新拉取 Muse 后续回复；支持通过 `/chat?session=<id>` 直达目标会话。
+- **审批凭据选择与内联补录**：审批列表解析 `browser_credential_selection` 候选账号，支持直接选号批准或在审批卡片内联录入新账号后通过 `credential_id` 完成一次放行与 `widgets.credential_capture_completed` 回执。
+- **IM 渠道安全提醒与零密文落盘**：IM 回复、后续消息与主动推送检测到待填安全凭据卡片时附加目标站点、所需字段与控制台 `/chat` 入口提示，避免在聊天记录中明文发送密码；新增管理鉴权接口 `POST /api/credentials/submit`（返回 `Cache-Control: no-store`），所有敏感凭据字段不写入活动日志详情与诊断导出。
+
 ## [0.11.5] - 2026-12-18
 
 ### 新增（Added）
