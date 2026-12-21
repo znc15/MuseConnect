@@ -1,5 +1,5 @@
-import { useRef, useState } from "react";
-import { Activity, CircleCheck, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { useRef, useState, type FormEvent } from "react";
+import { Activity, CircleCheck, KeyRound, RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import { ApprovalCard, type ApprovalCardStatus } from "@/components/agents/approval-card";
 import { Button } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
@@ -29,6 +29,142 @@ function choiceLabel(choice: ApprovalChoice) {
   return choice.label;
 }
 
+function isAllowChoice(choice: ApprovalChoice) {
+  const kind = choice.id.split(":")[0].split("@")[0].toLowerCase();
+  return choice.style === "primary" || kind.startsWith("allow") || kind === "approve" || kind === "yes";
+}
+
+function ApprovalCredentialBox({
+  approval,
+  api,
+  notify,
+  disabled,
+  selectedCredId,
+  onSelectCred,
+  onCapturedAndApprove,
+}: {
+  approval: ApprovalRequest;
+  api: ConsoleApi;
+  notify: Notify;
+  disabled: boolean;
+  selectedCredId: string;
+  onSelectCred: (credentialId: string) => void;
+  onCapturedAndApprove: (credentialId: string) => Promise<void>;
+}) {
+  const selection = approval.credential_selection;
+  const [adding, setAdding] = useState(false);
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  if (!selection || approval.status !== "pending") return null;
+
+  async function submitNew(event: FormEvent) {
+    event.preventDefault();
+    if (!selection?.origin || saving || disabled) return;
+    if (!username) {
+      setError("请输入用户名或邮箱。");
+      return;
+    }
+    if (!password) {
+      setError("请输入密码。");
+      return;
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const result = await api.submitCredential({
+        kind: "browser_credentials",
+        session_id: approval.session_id,
+        page_url: selection.origin,
+        operation: "insert",
+        approval_id: approval.approval_id,
+        save_to_storage: true,
+        username,
+        password,
+      });
+      setUsername("");
+      setPassword("");
+      setAdding(false);
+      if (result.credential_id) {
+        onSelectCred(result.credential_id);
+        await onCapturedAndApprove(result.credential_id);
+      } else {
+        notify({ title: "安全凭据已保存", status: "success" });
+      }
+    } catch (err) {
+      setError(errorText(err, "保存账号凭据失败，请重试。"));
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="approval-cred-box">
+      <div className="approval-cred-head">
+        <strong>{selection.origin || "选择登录凭据"}</strong>
+        {selection.origin && !adding && (
+          <Button type="button" size="sm" variant="ghost" disabled={disabled}
+            onClick={() => { setAdding(true); setError(""); }}>
+            <KeyRound size={13} aria-hidden="true" />输入其他账号
+          </Button>
+        )}
+      </div>
+      {!!selection.candidates.length && !adding && (
+        <div className="approval-cred-list" role="radiogroup" aria-label="可用登录凭据">
+          {selection.candidates.map((cand) => {
+            const checked = selectedCredId === cand.credential_id;
+            return (
+              <label key={cand.credential_id} className={`approval-cred-option${checked ? " is-selected" : ""}`}>
+                <input
+                  type="radio"
+                  name={`cred-${approval.approval_id}`}
+                  checked={checked}
+                  disabled={disabled}
+                  onChange={() => onSelectCred(cand.credential_id)}
+                />
+                <span>{cand.label}</span>
+              </label>
+            );
+          })}
+        </div>
+      )}
+      {adding && selection.origin && (
+        <form className="approval-cred-new" onSubmit={(e) => void submitNew(e)} noValidate>
+          <input
+            type="text"
+            dir="ltr"
+            autoComplete="off"
+            placeholder="用户名或邮箱"
+            disabled={saving || disabled}
+            value={username}
+            onChange={(e) => { setUsername(e.target.value); if (error) setError(""); }}
+          />
+          <input
+            type="password"
+            dir="ltr"
+            autoComplete="new-password"
+            placeholder="密码"
+            disabled={saving || disabled}
+            value={password}
+            onChange={(e) => { setPassword(e.target.value); if (error) setError(""); }}
+          />
+          {error && <span className="cred-error" role="alert">{error}</span>}
+          <div className="approval-cred-new-actions">
+            <Button type="button" size="sm" variant="ghost" disabled={saving}
+              onClick={() => { setAdding(false); setUsername(""); setPassword(""); setError(""); }}>
+              取消
+            </Button>
+            <Button type="submit" size="sm" variant="primary" disabled={saving || disabled}>
+              {saving ? "提交中…" : "保存并允许一次"}
+            </Button>
+          </div>
+        </form>
+      )}
+    </div>
+  );
+}
+
 export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, events, readFailures, showLogs, onModeChange }: {
   approvals: Resource<ApprovalRequest[]>;
   api: ConsoleApi;
@@ -42,6 +178,7 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
 }) {
   const [filter, setFilter] = useState<ApprovalFilter>("all");
   const [processing, setProcessing] = useState<Record<string, string>>({});
+  const [selectedCreds, setSelectedCreds] = useState<Record<string, string>>({});
   const [togglingYolo, setTogglingYolo] = useState(false);
   const locked = useRef(new Set<string>());
   const yoloEnabled = yoloMode;
@@ -53,13 +190,17 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
     .sort((a, b) => Number(b.status === "pending") - Number(a.status === "pending")
       || Date.parse(b.created_at) - Date.parse(a.created_at));
 
-  async function decide(approval: ApprovalRequest, choice: ApprovalChoice) {
+  async function decide(
+    approval: ApprovalRequest,
+    choice: ApprovalChoice,
+    extra?: { credential_id?: string; captured_credential?: boolean },
+  ) {
     const id = approval.approval_id;
     if (locked.current.has(id)) return;
     locked.current.add(id);
     setProcessing((current) => ({ ...current, [id]: choice.id }));
     try {
-      const { approval: saved } = await api.decide(id, choice.id);
+      const { approval: saved } = await api.decide(id, choice.id, extra);
       onDecided(saved);
       notify({
         title: saved.status === "approved" ? "审批已批准" : saved.status === "denied" ? "审批已拒绝" : "决定已提交",
@@ -140,6 +281,11 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
               const selected = processing[approval.approval_id];
               const busy = selected !== undefined;
               const choices = approval.choices.length ? approval.choices : defaultChoices;
+              const credSel = approval.credential_selection;
+              const activeCredId = selectedCreds[approval.approval_id]
+                ?? credSel?.candidates[0]?.credential_id
+                ?? "";
+              const allowOnceChoice = choices.find((choice) => isAllowChoice(choice)) ?? choices[0];
               return (
                 <ApprovalCard key={approval.approval_id} className="approval-panel"
                   title={approval.title} description={approval.description} status={busy ? "submitting" : statuses[approval.status]}
@@ -149,16 +295,40 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
                       <time dateTime={approval.created_at}>{stampLabel(approval.created_at)}</time>
                     </div>
                   } result={approval.description || <></>}
-                  decisionActions={<div className="approval-actions">
-                    {choices.map((choice) => (
-                      <Button key={choice.id} size="sm" className="action-button"
-                        variant={choice.style === "primary" ? "primary" : "outline"}
-                        data-danger={choice.style === "danger" || undefined}
-                        disabled={busy || !!approvals.error || togglingYolo} onClick={() => void decide(approval, choice)}>
-                        {selected === choice.id ? "正在提交…" : choiceLabel(choice)}
-                      </Button>
-                    ))}
-                  </div>} />
+                  decisionActions={<>
+                    <ApprovalCredentialBox
+                      approval={approval}
+                      api={api}
+                      notify={notify}
+                      disabled={busy || !!approvals.error || togglingYolo}
+                      selectedCredId={activeCredId}
+                      onSelectCred={(cid) => setSelectedCreds((prev) => ({ ...prev, [approval.approval_id]: cid }))}
+                      onCapturedAndApprove={async (cid) => {
+                        if (allowOnceChoice) {
+                          await decide(approval, allowOnceChoice, { credential_id: cid, captured_credential: true });
+                        }
+                      }}
+                    />
+                    <div className="approval-actions">
+                      {choices.map((choice) => {
+                        const allow = isAllowChoice(choice);
+                        const missingRequiredCred = Boolean(credSel?.required && allow && !activeCredId);
+                        return (
+                          <Button key={choice.id} size="sm" className="action-button"
+                            variant={choice.style === "primary" ? "primary" : "outline"}
+                            data-danger={choice.style === "danger" || undefined}
+                            disabled={busy || !!approvals.error || togglingYolo || missingRequiredCred}
+                            onClick={() => void decide(
+                              approval,
+                              choice,
+                              allow && activeCredId ? { credential_id: activeCredId } : undefined,
+                            )}>
+                            {selected === choice.id ? "正在提交…" : choiceLabel(choice)}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  </>} />
               );
             })}
           </div>

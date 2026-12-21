@@ -803,6 +803,85 @@ export interface MuseChoiceGroup {
   selected: string | null;
 }
 
+export type CredentialCardKind = "browser_credentials" | "verification_code" | "api_key" | "password";
+export type CredentialCaptureMode = "sign_in" | "verification_code" | "create_password";
+export type CredentialAuthMethod = "login" | "email" | "otp";
+
+export interface CredentialPasswordRules {
+  recipe?: string | null;
+  min_length?: number | null;
+  max_length?: number | null;
+  use_special?: string | null;
+}
+
+export interface MuseCredentialCard {
+  card_id: string;
+  host_message_id?: string | null;
+  kind: CredentialCardKind;
+  capture_mode?: CredentialCaptureMode | null;
+  title: string;
+  subtitle: string;
+  page_url?: string | null;
+  origin?: string | null;
+  service_name?: string | null;
+  connector_id?: string | null;
+  username_label?: string | null;
+  password_label?: string | null;
+  verification_code_label?: string | null;
+  display_name_label?: string | null;
+  auth_method?: CredentialAuthMethod | null;
+  credential_id?: string | null;
+  saved_credential_id?: string | null;
+  replaces_credential_id?: string | null;
+  account_hint?: string | null;
+  create_account_available?: boolean;
+  password_rules?: CredentialPasswordRules | null;
+  save_supported?: boolean;
+  completed: boolean;
+  completed_method?: string | null;
+  state_version?: number;
+  state_data?: Record<string, unknown>;
+  persist_state?: boolean;
+  capture_authorization?: string | null;
+  spec?: string | null;
+  spec_hosts?: string[];
+}
+
+export interface CredentialSubmitRequest {
+  kind: CredentialCardKind;
+  session_id?: SessionId;
+  card_id?: string | null;
+  persist_state?: boolean;
+  state_version?: number;
+  state_data?: Record<string, unknown>;
+  page_url?: string | null;
+  service_name?: string | null;
+  auth_method?: CredentialAuthMethod | null;
+  credential_id?: string | null;
+  replaces_credential_id?: string | null;
+  new_account?: boolean;
+  operation?: "insert" | null;
+  approval_id?: string | null;
+  save_to_storage?: boolean;
+  capture_authorization?: string | null;
+  spec?: string | null;
+  username?: string;
+  password?: string;
+  verification_code?: string;
+  api_key?: string;
+  display_name?: string;
+}
+
+export interface CredentialSubmitResult {
+  ok: boolean;
+  kind: CredentialCardKind;
+  credential_id: string | null;
+  target: string;
+  saved_to_storage: boolean;
+  state_persisted: boolean;
+  message: string;
+}
+
 export interface MuseMessage {
   seq: number;
   message_id: string;
@@ -811,6 +890,7 @@ export interface MuseMessage {
   text: string;
   attachments: Attachment[];
   choices?: MuseChoiceGroup[];
+  credential_cards?: MuseCredentialCard[];
   is_commentary: boolean;
   created_at: string;
 }
@@ -821,6 +901,7 @@ export interface MuseReply {
   messages: MuseMessage[];
   attachments: Attachment[];
   choices?: MuseChoiceGroup[];
+  credential_cards?: MuseCredentialCard[];
   commentaries: string[];
   last_seq: number;
   timed_out: boolean;
@@ -835,6 +916,19 @@ export interface ApprovalChoice {
   style: "primary" | "danger" | "default";
 }
 
+export interface ApprovalCredentialCandidate {
+  credential_id: string;
+  label: string;
+  decision_options: string[];
+}
+
+export interface ApprovalCredentialSelection {
+  origin: string | null;
+  required: boolean;
+  optional: boolean;
+  candidates: ApprovalCredentialCandidate[];
+}
+
 export interface ApprovalRequest {
   approval_id: string;
   title: string;
@@ -842,6 +936,7 @@ export interface ApprovalRequest {
   category: string;
   status: "pending" | "approved" | "denied" | "expired";
   choices: ApprovalChoice[];
+  credential_selection?: ApprovalCredentialSelection | null;
   session_id: SessionId;
   created_at: string;
   decided_at: string | null;

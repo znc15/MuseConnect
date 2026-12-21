@@ -13,6 +13,7 @@ import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shi
 import { MessageBubble, MessageBubbleContent } from "@/components/agents/message-bubble";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { markdownRemarkPlugins, useMarkdownComponents } from "@/components/console/chat-markdown";
+import { InlineCredentialCards } from "@/components/console/credential-card";
 import { Busy, EmptyState, Mark, Trouble, type Notify } from "@/components/console/primitives";
 import { SessionActions } from "@/components/console/session-actions";
 import { copyText } from "@/components/console/copy";
@@ -22,7 +23,9 @@ import { sessionKey, type useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource, type Resource } from "@/hooks/use-resource";
 import { ApiError, errorText, type ChatAction, type ConsoleApi } from "@/lib/api";
 import { normalizeChatMarkdown } from "@/lib/chat-markdown";
-import type { Attachment, MuseChoiceGroup, MuseMessage, MuseReply, MuseSession, SessionId } from "@/lib/contracts";
+import type {
+  Attachment, CredentialSubmitResult, MuseChoiceGroup, MuseCredentialCard, MuseMessage, MuseReply, MuseSession, SessionId,
+} from "@/lib/contracts";
 import { dayLabel, fileSize, sessionTitle, stampLabel, timeLabel } from "@/lib/presentation";
 import { cn } from "@/lib/utils";
 
@@ -87,13 +90,14 @@ function replyMessages(reply: MuseReply, outgoing: Turn) {
   const items = [...reply.messages];
   let lastAnswer = items.length - 1;
   while (lastAnswer >= 0 && (items[lastAnswer].role !== "assistant" || items[lastAnswer].is_commentary)) lastAnswer--;
-  if (lastAnswer === -1 && (reply.text || reply.attachments.length || reply.choices?.length)) {
+  if (lastAnswer === -1 && (reply.text || reply.attachments.length || reply.choices?.length || reply.credential_cards?.length)) {
     items.push({
       session_id: reply.session_id, message_id: `reply-${outgoingId(outgoing)}`, seq: reply.last_seq,
       role: "assistant", text: reply.text, attachments: reply.attachments, choices: reply.choices ?? [],
+      credential_cards: reply.credential_cards ?? [],
       is_commentary: false, created_at: new Date().toISOString(),
     });
-  } else if (lastAnswer >= 0 && (reply.attachments.length || reply.choices?.length)) {
+  } else if (lastAnswer >= 0 && (reply.attachments.length || reply.choices?.length || reply.credential_cards?.length)) {
     const item = items[lastAnswer];
     const attachments = [...item.attachments];
     const primaryAttachments = items.flatMap((message) => message.attachments);
@@ -101,7 +105,9 @@ function replyMessages(reply: MuseReply, outgoing: Turn) {
       (existing) => existing.filename === file.filename && existing.url === file.url,
     )));
     const choices = item.choices?.length ? item.choices : (reply.choices ?? []);
-    items[lastAnswer] = { ...item, attachments, choices };
+    const hasCards = items.some((message) => !message.is_commentary && !!message.credential_cards?.length);
+    const credential_cards = hasCards ? (item.credential_cards ?? []) : (reply.credential_cards ?? []);
+    items[lastAnswer] = { ...item, attachments, choices, credential_cards };
   }
   return items;
 }
@@ -255,18 +261,22 @@ interface MessageActions {
 }
 
 const Message = memo(function Message({
-  item, api, pendingState, onPickChoice, choicesDisabled, copy, quote, regenerate,
+  item, api, notify, pendingState, onPickChoice, onCredentialSubmitted, choicesDisabled, credentialsDisabled, copy, quote, regenerate,
 }: MessageActions & {
   item: MuseMessage;
   api: ConsoleApi;
+  notify: Notify;
   pendingState?: Turn["state"];
   onPickChoice?: (option: string) => void;
+  onCredentialSubmitted?: (card: MuseCredentialCard, result: CredentialSubmitResult) => void;
   choicesDisabled?: boolean;
+  credentialsDisabled?: boolean;
 }) {
   const own = item.role === "user";
   const name = own ? "你" : item.role === "assistant" ? "Muse" : "系统";
   const components = useMarkdownComponents(api.mediaUrl);
   const choices = item.choices ?? [];
+  const credentialCards = item.credential_cards ?? [];
   return (
     <article className={cn("chat-message", own && "chat-message-own", item.is_commentary && "chat-commentary")}>
       {!own && (item.role === "assistant" ? <Mark className="message-avatar" /> : <span className="system-avatar"><AtSign size={16} /></span>)}
@@ -296,6 +306,16 @@ const Message = memo(function Message({
             {!own && !item.is_commentary && !!choices.length && (
               <MessageChoices choices={choices} onPick={onPickChoice} disabled={choicesDisabled} />
             )}
+            {!own && !item.is_commentary && !!credentialCards.length && (
+              <InlineCredentialCards
+                cards={credentialCards}
+                sessionId={item.session_id}
+                api={api}
+                notify={notify}
+                disabled={credentialsDisabled}
+                onSubmitted={onCredentialSubmitted}
+              />
+            )}
           </MessageBubbleContent>
         </MessageBubble>
       </div>
@@ -304,11 +324,13 @@ const Message = memo(function Message({
 });
 
 const MessageDays = memo(function MessageDays({
-  items, api, onPickChoice, pending, copy, quote, regenerate,
+  items, api, notify, onPickChoice, onCredentialSubmitted, pending, copy, quote, regenerate,
 }: MessageActions & {
   items: MuseMessage[];
   api: ConsoleApi;
+  notify: Notify;
   onPickChoice: (option: string) => void;
+  onCredentialSubmitted: (card: MuseCredentialCard, result: CredentialSubmitResult) => void;
   pending: Turn[];
 }) {
   const pendingStates = new Map(pending.map((turn) => [outgoingId(turn), turn.state]));
@@ -322,9 +344,11 @@ const MessageDays = memo(function MessageDays({
     return (
       <div key={id} className="message-entry">
         {divider && <div className="chat-date">{date}</div>}
-        <Message item={item} api={api} onPickChoice={onPickChoice} copy={copy} quote={quote}
+        <Message item={item} api={api} notify={notify} onPickChoice={onPickChoice}
+          onCredentialSubmitted={onCredentialSubmitted} copy={copy} quote={quote}
           regenerate={item === last && item.role === "assistant" && !item.is_commentary ? regenerate : undefined}
-          pendingState={pendingStates.get(id)} choicesDisabled={!quote || !!pending.length} />
+          pendingState={pendingStates.get(id)} choicesDisabled={!quote || !!pending.length}
+          credentialsDisabled={!quote} />
       </div>
     );
   });
@@ -716,6 +740,30 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
   messagesRef.current = messages;
   sendRef.current = send;
   const pickChoice = useCallback((text: string) => void sendRef.current({ text, files: [] }, "action"), []);
+  const credentialRefreshTimer = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (credentialRefreshTimer.current !== null) window.clearTimeout(credentialRefreshTimer.current);
+  }, [key]);
+  const handleCredentialSubmitted = useCallback((submittedCard: MuseCredentialCard) => {
+    updateConversation((chat) => ({
+      ...chat,
+      messages: chat.messages?.map((msg) => !msg.credential_cards?.length ? msg : {
+        ...msg,
+        credential_cards: msg.credential_cards.map((card) => (
+          (submittedCard.card_id && card.card_id === submittedCard.card_id)
+          || (!submittedCard.card_id && card.kind === submittedCard.kind
+            && card.page_url === submittedCard.page_url && card.service_name === submittedCard.service_name)
+        ) ? { ...card, completed: true, completed_method: "password" } : card),
+      }),
+    }));
+    followTail.current = true;
+    setReload((version) => version + 1);
+    if (credentialRefreshTimer.current !== null) window.clearTimeout(credentialRefreshTimer.current);
+    credentialRefreshTimer.current = window.setTimeout(() => {
+      credentialRefreshTimer.current = null;
+      setReload((version) => version + 1);
+    }, 1500);
+  }, [updateConversation]);
 
   const railProps = {
     sessions, currentKey: key, select, creating: creating || managing, createOpen, setCreateOpen, createTitle,
@@ -829,10 +877,10 @@ export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onS
                 {loadingEarlier ? "正在加载…" : earlierError ? "重试加载" : "加载更早消息"}
               </Button>
             </div>}
-            {selected && !!messages?.length && <MessageDays items={messages} api={api} pending={pending}
+            {selected && !!messages?.length && <MessageDays items={messages} api={api} notify={notify} pending={pending}
               copy={copyMessage} quote={writable ? quote : undefined}
               regenerate={writable && !replying && !reading && !failedRead ? requestRegenerate : undefined}
-              onPickChoice={pickChoice} />}
+              onPickChoice={pickChoice} onCredentialSubmitted={handleCredentialSubmitted} />}
             {sendNotes.map((note) => (
               <div className="chat-send-note" key={note.id}>
                 <Trouble>
