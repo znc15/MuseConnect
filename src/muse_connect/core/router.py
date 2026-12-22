@@ -1571,6 +1571,10 @@ class MessageRouter:
                     buttons=choice_buttons,
                 ):
                     return False
+                if not item.is_commentary:
+                    self._remember_choices(
+                        binding.conversation_key, item.choices, session_id=binding.muse_session_id
+                    )
             except Exception as exc:
                 if message.channel != ChannelType.DINGTALK:
                     await self.store.record_activity(
@@ -1600,6 +1604,34 @@ class MessageRouter:
         base = text.strip()
         return f"{base}\n\n{notice}" if base else notice
 
+    @staticmethod
+    def _open_options(choices: list[MuseChoiceGroup] | None) -> list[str]:
+        options: list[str] = []
+        for group in choices or []:
+            if group.selected:
+                continue
+            for item in group.options:
+                cleaned = item.strip()
+                if cleaned and cleaned not in options:
+                    options.append(cleaned)
+        return options
+
+    def _remember_choices(
+        self,
+        conversation_key: str,
+        choices: list[MuseChoiceGroup] | None,
+        *,
+        session_id: str | None,
+    ) -> None:
+        """Let `/pick N` refer to these options. Call only once they were delivered."""
+        options = self._open_options(choices)
+        if not options:
+            return
+        self._chat_choices.pop(conversation_key, None)
+        self._chat_choices[conversation_key] = (session_id, options)
+        if len(self._chat_choices) > _APPROVAL_CARD_LIMIT:
+            self._chat_choices.pop(next(iter(self._chat_choices)))
+
     def _format_choices_for_channel(
         self,
         channel: ChannelType,
@@ -1609,21 +1641,9 @@ class MessageRouter:
         *,
         session_id: str | None,
     ) -> tuple[str, list[list[dict[str, str]]] | None]:
-        options: list[str] = []
-        for group in choices or []:
-            if group.selected:
-                continue
-            for item in group.options:
-                cleaned = item.strip()
-                if cleaned and cleaned not in options:
-                    options.append(cleaned)
+        options = self._open_options(choices)
         if not options:
             return text, None
-
-        self._chat_choices.pop(conversation_key, None)
-        self._chat_choices[conversation_key] = (session_id, options)
-        if len(self._chat_choices) > _APPROVAL_CARD_LIMIT:
-            self._chat_choices.pop(next(iter(self._chat_choices)))
 
         base_text = text.strip() or "请选择以下选项："
         if channel in _BUTTON_CHANNELS:
@@ -2170,6 +2190,7 @@ class MessageRouter:
                     thread_id=target["thread_id"],
                     buttons=choice_buttons,
                 )
+                self._remember_choices(target_key, choices, session_id=session_id)
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
             return PushDeliveryItem(**target, ok=error is None, error=error)
@@ -2280,6 +2301,9 @@ class MessageRouter:
                 scope=binding.scope,
                 thread_id=parse_thread_id_from_conversation_key(binding.conversation_key),
                 buttons=buttons,
+            )
+            self._remember_choices(
+                binding.conversation_key, message.choices, session_id=binding.muse_session_id
             )
         except Exception as exc:
             await self._report_reply_failure(channel, message, exc)

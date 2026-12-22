@@ -7,6 +7,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -384,16 +385,30 @@ async def test_options_only_answer_the_session_that_asked(
         assert sent[-1] == ("给主对话", None)
         # Without a card, /pick must also use the options shown last, not older ones.
         batches = [("oc_private", "子会话选项", second), ("ou_admin", "主对话选项", None)]
+        target = {"channel": ChannelType.FEISHU, "scope": ChatScope.PRIVATE, "thread_id": None}
+        target |= {"label": "", "source": "admin"}
+
+        async def push(owner: str, option: str, session_id: str | None) -> int:
+            result = await router._deliver_push(
+                [target | {"chat_id": owner}],
+                "选哪个？",
+                choices=[MuseChoiceGroup(options=[option])],
+                session_id=session_id,
+            )
+            return result["sent_count"]
+
         for order in (batches, batches[::-1]):
-            for owner, option, session_id in order:
-                router._format_choices_for_channel(
-                    ChannelType.FEISHU,
-                    f"feishu:private:{owner}",
-                    "",
-                    [MuseChoiceGroup(options=[option])],
-                    session_id=session_id,
-                )
+            for batch in order:
+                assert await push(*batch) == 1
             await command("/pick 1", "m3")
             assert sent[-1] == order[-1][1:]
+
+        # Options that never arrived must not replace the ones the user can see.
+        assert await push(*batches[0]) == 1
+        with monkeypatch.context() as broken:
+            broken.setattr(router, "_deliver", AsyncMock(side_effect=RuntimeError))
+            assert await push(*batches[1]) == 0
+        await command("/pick 1", "m4")
+        assert sent[-1] == batches[0][1:]
         binding = await router.store.get_binding("feishu:private:oc_private")
         assert binding.muse_session_id == second
