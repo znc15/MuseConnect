@@ -238,8 +238,8 @@ class MessageRouter:
         self._notified_approvals: dict[str, None] = {}
         self._yolo_retries: dict[str, tuple[int, float]] = {}
         self.approval_monitor: ApprovalMonitor | None = None
-        self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
-        self._chat_choices: dict[str, list[str]] = {}
+        self._pick_tokens: dict[str, tuple[str, str, str, str, str | None]] = {}
+        self._chat_choices: dict[str, tuple[str | None, list[str]]] = {}
         self._group_context: OrderedDict[str, deque[tuple[str, str]]] = OrderedDict()
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
@@ -578,13 +578,30 @@ class MessageRouter:
                 await self.store.upsert_binding(binding)
 
             if command == "/pick":
-                picked, base_text, is_token = self._resolve_pick(
+                picked, base_text, is_token, asked_in = self._resolve_pick(
                     key, argument, alias_key=self._pick_alias_key(message)
                 )
+                if picked is not None and asked_in != binding.muse_session_id:
+                    if is_admin and not is_group:
+                        # Answer the session that asked (a push comes from the main chat),
+                        # without switching the chat's own binding. Admins may open any session.
+                        binding = binding.model_copy(update={"muse_session_id": asked_in})
+                    else:
+                        picked = None
                 if picked is None:
-                    await self._say(
-                        adapter, message, "该选项已失效或编号无效，请直接回复选项文字。"
-                    )
+                    notice = "该选项已失效或编号无效，请直接回复选项文字。"
+                    if base_text:
+                        notice = "这些选项来自另一个 Muse 会话，未提交。请切回原会话后直接回复选项文字。"
+                        if "callback_query" in message.raw and message.message_id:
+                            await self._edit(
+                                adapter,
+                                message.chat_id,
+                                message.message_id,
+                                f"{base_text}\n\n已失效：会话已切换",
+                                message.scope,
+                                buttons=[],
+                            )
+                    await self._say(adapter, message, notice)
                     return False
                 if (
                     is_token
@@ -1538,6 +1555,7 @@ class MessageRouter:
                 binding.conversation_key,
                 item_text,
                 None if item.is_commentary else item.choices,
+                session_id=binding.muse_session_id,
             )
             try:
                 if not await self._say(
@@ -1584,6 +1602,8 @@ class MessageRouter:
         conversation_key: str,
         text: str,
         choices: list[MuseChoiceGroup] | None,
+        *,
+        session_id: str | None,
     ) -> tuple[str, list[list[dict[str, str]]] | None]:
         options: list[str] = []
         for group in choices or []:
@@ -1597,7 +1617,7 @@ class MessageRouter:
             return text, None
 
         self._chat_choices.pop(conversation_key, None)
-        self._chat_choices[conversation_key] = options
+        self._chat_choices[conversation_key] = (session_id, options)
         if len(self._chat_choices) > _APPROVAL_CARD_LIMIT:
             self._chat_choices.pop(next(iter(self._chat_choices)))
 
@@ -1608,7 +1628,13 @@ class MessageRouter:
             buttons: list[list[dict[str, str]]] = []
             for idx, option in enumerate(options, 1):
                 token = f"{batch_id}_{idx}"
-                self._pick_tokens[token] = (conversation_key, batch_id, option, base_text)
+                self._pick_tokens[token] = (
+                    conversation_key,
+                    batch_id,
+                    option,
+                    base_text,
+                    session_id,
+                )
                 if len(self._pick_tokens) > _APPROVAL_CARD_LIMIT * 2:
                     self._pick_tokens.pop(next(iter(self._pick_tokens)))
                 buttons.append([{"text": option, "callback_data": f"pick:{token}"}])
@@ -1627,24 +1653,25 @@ class MessageRouter:
 
     def _resolve_pick(
         self, conversation_key: str, argument: str, *, alias_key: str | None = None
-    ) -> tuple[str | None, str, bool]:
+    ) -> tuple[str | None, str, bool, str | None]:
+        """Return the option, its message, whether a button was used, and the session that asked."""
         raw = argument.strip()
         if not raw:
-            return None, "", False
+            return None, "", False, None
         entry = self._pick_tokens.get(raw)
         if entry is not None:
-            owner_key, batch_id, option, base_text = entry
+            owner_key, batch_id, option, base_text, session_id = entry
             if owner_key not in (conversation_key, alias_key):
-                return None, "", True
+                return None, "", True, None
             for token in [k for k, v in self._pick_tokens.items() if v[1] == batch_id]:
                 self._pick_tokens.pop(token, None)
-            return option, base_text, True
+            return option, base_text, True, session_id
         if raw.isascii() and raw.isdecimal():
             index = int(raw)
-            options = self._chat_choices.get(conversation_key) or []
+            session_id, options = self._chat_choices.get(conversation_key) or (None, [])
             if 1 <= index <= len(options):
-                return options[index - 1], "", False
-        return None, "", False
+                return options[index - 1], "", False, session_id
+        return None, "", False, None
 
     @staticmethod
     async def _edit(
@@ -2106,6 +2133,7 @@ class MessageRouter:
         attachments: list[Attachment] | None = None,
         *,
         choices: list[MuseChoiceGroup] | None = None,
+        session_id: str | None = None,
         manual: bool = False,
     ) -> dict[str, Any]:
         async def deliver(target: dict[str, Any]) -> PushDeliveryItem:
@@ -2119,7 +2147,7 @@ class MessageRouter:
                     target["channel"], target["scope"], target["chat_id"], target_thread
                 )
                 delivery_text, choice_buttons = self._format_choices_for_channel(
-                    target["channel"], target_key, text, choices
+                    target["channel"], target_key, text, choices, session_id=session_id
                 )
                 await self._deliver(
                     adapter,
@@ -2229,7 +2257,7 @@ class MessageRouter:
             message.text, message.credential_cards, session_id=message.session_id
         )
         text, buttons = self._format_choices_for_channel(
-            channel, binding.conversation_key, base_text, message.choices
+            channel, binding.conversation_key, base_text, message.choices, session_id=binding.muse_session_id
         )
         try:
             await self._deliver(
@@ -2269,7 +2297,7 @@ class MessageRouter:
         if config.include_source_prefix and text:
             text = f"{_PUSH_PREFIX}\n{text}"
         result = await self._deliver_push(
-            targets, text, message.attachments, choices=message.choices
+            targets, text, message.attachments, choices=message.choices, session_id=message.session_id
         )
         await self._record_push("Muse 主动消息", result, message=message)
 
@@ -2296,7 +2324,7 @@ class MessageRouter:
         if config.include_source_prefix and text:
             text = f"[Muse 子对话推送 · {_literal_label(binding.muse_session_title)}]\n{text}"
         result = await self._deliver_push(
-            [target], text, message.attachments, choices=message.choices
+            [target], text, message.attachments, choices=message.choices, session_id=message.session_id
         )
         await self._record_push("Muse 子对话主动消息", result, message=message, binding=binding)
 

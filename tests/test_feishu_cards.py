@@ -24,6 +24,7 @@ from muse_connect.models import (
     ApprovalRequest,
     ChannelType,
     ChatScope,
+    InboundMessage,
     MuseChoiceGroup,
     MuseMessage,
     MuseReply,
@@ -122,7 +123,9 @@ async def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _approval(muse: MockMuseGateway) -> ApprovalRequest:
-    approval = muse.enqueue_approval("读取知识库？", "Muse 想查看 <at id=all></at>\nHost：example-host")
+    approval = muse.enqueue_approval(
+        "读取知识库？", "Muse 想查看 <at id=all></at>\nHost：example-host"
+    )
     choices = [
         ApprovalChoice(id="allow_once", label="Allow for this task", style="primary"),
         ApprovalChoice(id="allow_always:site", label="Always allow this site", style="primary"),
@@ -212,6 +215,7 @@ async def test_pushed_options_become_buttons_and_answer_once(rig: Any, monkeypat
         "feishu:private:ou_admin",  # Proactive pushes address the user by open_id.
         "是你在登录吗？",
         [MuseChoiceGroup(options=["是我", long])],
+        session_id=None,
     )
     await router._deliver(
         router.channels.get(ChannelType.FEISHU), "ou_admin", text, buttons=buttons
@@ -296,3 +300,73 @@ async def test_long_content_is_never_hidden_behind_buttons(rig: Any) -> None:
     )
     assert [kind for kind, _, _ in api.posts][-1] == "interactive"
     assert "第 0 行" in api.posts[0][1]["text"] and len(api.posts) > 2
+
+
+@pytest.mark.parametrize("address", ["oc_private", "ou_admin"])
+@pytest.mark.parametrize("admin", [True, False])
+async def test_options_only_answer_the_session_that_asked(
+    rig: Any, monkeypatch: Any, address: str, admin: bool
+) -> None:
+    api, _, router, muse, click = rig
+    sent: list[tuple[str, str | None]] = []
+
+    async def reply(text: str, *, session_id: str | None = None, **_: Any) -> MuseReply:
+        sent.append((text, session_id))
+        return MuseReply(text="好的", messages=[MuseMessage(text="好的")])
+
+    monkeypatch.setattr(muse, "send_message", reply)
+    if not admin:
+        monkeypatch.setattr(router, "_is_admin", lambda *_: False)
+        monkeypatch.setattr(router, "_allowlists", lambda _: (set(), {"ou_admin"}, set()))
+
+    async def command(text: str, message_id: str) -> str:
+        await router.handle_inbound(
+            InboundMessage(
+                channel=ChannelType.FEISHU,
+                chat_id="oc_private",
+                user_id="ou_admin",
+                message_id=message_id,
+                text=text,
+            )
+        )
+        binding = await router.store.get_binding("feishu:private:oc_private")
+        assert binding and binding.muse_session_id
+        return binding.muse_session_id
+
+    async def ask(session_id: str | None, option: str) -> tuple[str, dict[str, Any]]:
+        text, buttons = router._format_choices_for_channel(
+            ChannelType.FEISHU,
+            f"feishu:private:{address}",
+            "选哪个？",
+            [MuseChoiceGroup(options=[option])],
+            session_id=session_id,
+        )
+        adapter = router.channels.get(ChannelType.FEISHU)
+        await router._deliver(adapter, address, text, buttons=buttons)
+        return f"om_{len(api.posts)}", _buttons(api.posts[-1][1])[0]
+
+    first = await command("/new A", "m1")
+    old_id, old = await ask(first, "只给 A")
+    second = await command("/new B", "m2")
+
+    await click(_click(old, old_id, event_id="old"))
+    settled = json.dumps(api.patches[-1][1], ensure_ascii=False)
+    assert api.patches[-1][0] == old_id
+    if admin:
+        assert sent == [("只给 A", first)] and "✓ 已选择：只给 A" in settled
+    else:
+        assert not sent and "另一个 Muse 会话" in api.posts[-1][1]["text"]
+        assert "已失效" in settled and "已选择" not in settled
+    sent.clear()
+
+    new_id, new = await ask(second, "给 B")
+    await click(_click(new, new_id, event_id="new"))
+    assert sent == [("给 B", second)]
+    assert "✓ 已选择：给 B" in json.dumps(api.patches[-1][1], ensure_ascii=False)
+
+    if admin:  # A push from the main chat is answered there, and the chat stays on B.
+        main_id, main = await ask(None, "给主对话")
+        await click(_click(main, main_id, event_id="main"))
+        assert sent[-1] == ("给主对话", None)
+        binding = await router.store.get_binding("feishu:private:oc_private")
+        assert binding.muse_session_id == second
