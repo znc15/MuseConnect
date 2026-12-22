@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from secrets import token_hex
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
@@ -139,6 +140,8 @@ _APPROVAL_STATUS = {
 _APPROVAL_REACTIONS = {"👍", "👌", "🔥", "🎉", "❤", "❤️"}
 _REJECTION_REACTIONS = {"👎", "🤬", "😢", "💩"}
 _APPROVAL_CARD_LIMIT = 200
+# Channels whose buttons come back as callbacks and whose cards can be edited in place.
+_BUTTON_CHANNELS = frozenset({ChannelType.TELEGRAM, ChannelType.FEISHU})
 _THINKING = "Muse 正在思考…"
 _AUTH_ALERT = "Muse Cookie 已失效或未配置。请在 Web 控制台更新 hatch_sess。"
 _MUSE_FAILURE = "Muse 请求失败，请稍后重试或在 Web 控制台检查连接。"
@@ -235,7 +238,6 @@ class MessageRouter:
         self._notified_approvals: dict[str, None] = {}
         self._yolo_retries: dict[str, tuple[int, float]] = {}
         self.approval_monitor: ApprovalMonitor | None = None
-        self._pick_seq = 0
         self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
         self._chat_choices: dict[str, list[str]] = {}
         self._group_context: OrderedDict[str, deque[tuple[str, str]]] = OrderedDict()
@@ -576,7 +578,9 @@ class MessageRouter:
                 await self.store.upsert_binding(binding)
 
             if command == "/pick":
-                picked, base_text, is_token = self._resolve_pick(key, argument)
+                picked, base_text, is_token = self._resolve_pick(
+                    key, argument, alias_key=self._pick_alias_key(message)
+                )
                 if picked is None:
                     await self._say(
                         adapter, message, "该选项已失效或编号无效，请直接回复选项文字。"
@@ -584,7 +588,7 @@ class MessageRouter:
                     return False
                 if (
                     is_token
-                    and message.channel == ChannelType.TELEGRAM
+                    and message.channel in _BUTTON_CHANNELS
                     and "callback_query" in message.raw
                     and message.message_id
                 ):
@@ -597,10 +601,14 @@ class MessageRouter:
                         message.scope,
                         buttons=[],
                     )
+                # Feishu needs the card's ID to keep the answer inside a group thread.
+                keep_id = "callback_query" not in message.raw or (
+                    message.channel == ChannelType.FEISHU
+                )
                 synthetic = message.model_copy(
                     update={
                         "text": picked,
-                        "message_id": "" if "callback_query" in message.raw else message.message_id,
+                        "message_id": message.message_id if keep_id else "",
                         "reply_to_message_id": None,
                         "reply_to_text": "",
                         "reply_to_sender": "",
@@ -1594,9 +1602,9 @@ class MessageRouter:
             self._chat_choices.pop(next(iter(self._chat_choices)))
 
         base_text = text.strip() or "请选择以下选项："
-        if channel == ChannelType.TELEGRAM:
-            self._pick_seq += 1
-            batch_id = f"b{self._pick_seq}"
+        if channel in _BUTTON_CHANNELS:
+            # Random, so a card from before a restart can never match a newer batch.
+            batch_id = f"b{token_hex(4)}"
             buttons: list[list[dict[str, str]]] = []
             for idx, option in enumerate(options, 1):
                 token = f"{batch_id}_{idx}"
@@ -1610,14 +1618,23 @@ class MessageRouter:
         suffix = f"可选项（直接回复选项文字，或发送 /pick 序号）：\n{numbered}"
         return f"{base_text}\n\n{suffix}", None
 
-    def _resolve_pick(self, conversation_key: str, argument: str) -> tuple[str | None, str, bool]:
+    @staticmethod
+    def _pick_alias_key(message: InboundMessage) -> str | None:
+        """Feishu pushes address a private chat by open_id, but its callbacks by chat ID."""
+        if message.channel == ChannelType.FEISHU and message.scope == ChatScope.PRIVATE:
+            return make_route_id(message.channel, message.scope, message.user_id, None)
+        return None
+
+    def _resolve_pick(
+        self, conversation_key: str, argument: str, *, alias_key: str | None = None
+    ) -> tuple[str | None, str, bool]:
         raw = argument.strip()
         if not raw:
             return None, "", False
         entry = self._pick_tokens.get(raw)
         if entry is not None:
             owner_key, batch_id, option, base_text = entry
-            if owner_key != conversation_key:
+            if owner_key not in (conversation_key, alias_key):
                 return None, "", True
             for token in [k for k, v in self._pick_tokens.items() if v[1] == batch_id]:
                 self._pick_tokens.pop(token, None)
@@ -1946,7 +1963,10 @@ class MessageRouter:
             for key, pending in tuple(self._approval_messages.items()):
                 if pending == approval_id:
                     del self._approval_messages[key]
-                    if key[0] == ChannelType.TELEGRAM:
+                    if source_key and key[0] == source_key[0] == ChannelType.FEISHU:
+                        if key[2] == source_key[2]:
+                            continue  # Same card, addressed by open_id instead of chat ID.
+                    if key[0] in _BUTTON_CHANNELS:
                         cards.setdefault(key, ChatScope.PRIVATE)
             original = self._approval_requests.pop(approval_id, None)
             edited = False
@@ -2462,7 +2482,7 @@ class MessageRouter:
                 return
             if status := self._settled_approvals.get(approval.approval_id):
                 # Another admin can decide while this copy is still being delivered.
-                if adapter.channel_type == ChannelType.TELEGRAM:
+                if adapter.channel_type in _BUTTON_CHANNELS:
                     await self._edit(
                         adapter,
                         chat_id,
