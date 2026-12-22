@@ -208,22 +208,22 @@ async def test_non_telegram_im_formats_numbered_options_and_supports_pick_comman
         _env_file=None,
         MUSE_CONNECT_DATA_DIR=tmp_path,
         MUSE_CONNECT_MOCK=True,
-        FEISHU_ENABLED=True,
-        FEISHU_ADMIN_USERS="ou_admin",
+        WECOM_ENABLED=True,
+        WECOM_ADMIN_USERS="ou_admin",
     )
     store = StateStore(Path(":memory:"))
     await store.initialize()
     muse = MockMuseGateway(settings)
     await muse.connect()
     channels = ChannelRegistry()
-    feishu = _RecordingAdapter(ChannelType.FEISHU)
-    channels.register(feishu)
+    wecom = _RecordingAdapter(ChannelType.WECOM)
+    channels.register(wecom)
     router = MessageRouter(settings, muse, store, channels)
 
     try:
         await router.handle_inbound(
             InboundMessage(
-                channel=ChannelType.FEISHU,
+                channel=ChannelType.WECOM,
                 chat_id="oc_chat_1",
                 user_id="ou_admin",
                 scope=ChatScope.PRIVATE,
@@ -232,15 +232,15 @@ async def test_non_telegram_im_formats_numbered_options_and_supports_pick_comman
                 mentioned_bot=True,
             )
         )
-        assert len(feishu.sent) == 1
-        assert not feishu.sent[0].buttons
-        assert "1. 是我本人操作的" in feishu.sent[0].text
-        assert "2. 不是我操作的" in feishu.sent[0].text
-        assert "/pick" in feishu.sent[0].text
+        assert len(wecom.sent) == 1
+        assert not wecom.sent[0].buttons
+        assert "1. 是我本人操作的" in wecom.sent[0].text
+        assert "2. 不是我操作的" in wecom.sent[0].text
+        assert "/pick" in wecom.sent[0].text
 
         await router.handle_inbound(
             InboundMessage(
-                channel=ChannelType.FEISHU,
+                channel=ChannelType.WECOM,
                 chat_id="oc_chat_1",
                 user_id="ou_admin",
                 scope=ChatScope.PRIVATE,
@@ -249,8 +249,8 @@ async def test_non_telegram_im_formats_numbered_options_and_supports_pick_comman
                 mentioned_bot=True,
             )
         )
-        assert len(feishu.sent) == 2
-        assert "不是我操作的" in feishu.sent[1].text
+        assert len(wecom.sent) == 2
+        assert "不是我操作的" in wecom.sent[1].text
     finally:
         await store.close()
 

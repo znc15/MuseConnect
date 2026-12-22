@@ -160,6 +160,18 @@ class ChannelAdapter(ABC):
         thread_id: str | None = None,
     ) -> str | None:
         """Send a human approval prompt card/message to the user."""
+        return await self.send(
+            OutboundMessage(
+                channel=self.channel_type,
+                chat_id=chat_id,
+                scope=scope,
+                thread_id=thread_id,
+                text=self.approval_text(approval),
+            )
+        )
+
+    def approval_text(self, approval: ApprovalRequest) -> str:
+        """Plain message carrying the /approve command, for channels without buttons."""
         from muse_connect.core.formatter import PLAIN_TEXT_CHANNELS, markdown_to_plain_text
 
         is_plain = self.channel_type in PLAIN_TEXT_CHANNELS
@@ -179,15 +191,7 @@ class ChannelAdapter(ABC):
         )
         if is_plain:
             body = markdown_to_plain_text(body)
-        return await self.send(
-            OutboundMessage(
-                channel=self.channel_type,
-                chat_id=chat_id,
-                scope=scope,
-                thread_id=thread_id,
-                text=body,
-            )
-        )
+        return body
 
     @abstractmethod
     def status(self) -> ChannelStatus:
