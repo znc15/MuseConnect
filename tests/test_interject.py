@@ -237,7 +237,7 @@ async def test_commands_keep_their_existing_route_during_a_turn(
     ready, release = pause_first_answer(context, monkeypatch)
     interject = AsyncMock(wraps=context.muse.interject)
     monkeypatch.setattr(context.muse, "interject", interject)
-    context.router._chat_choices["qq:private:10"] = ["picked"]
+    context.router._chat_choices["qq:private:10"] = (None, ["picked"])
     async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
         tasks.create_task(context.router.handle_inbound(inbound("first")))
         await ready.wait()
