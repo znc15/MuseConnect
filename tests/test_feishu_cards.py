@@ -382,5 +382,18 @@ async def test_options_only_answer_the_session_that_asked(
         main_id, main = await ask(None, "给主对话")
         await click(_click(main, main_id, event_id="main"))
         assert sent[-1] == ("给主对话", None)
+        # Without a card, /pick must also use the options shown last, not older ones.
+        batches = [("oc_private", "子会话选项", second), ("ou_admin", "主对话选项", None)]
+        for order in (batches, batches[::-1]):
+            for owner, option, session_id in order:
+                router._format_choices_for_channel(
+                    ChannelType.FEISHU,
+                    f"feishu:private:{owner}",
+                    "",
+                    [MuseChoiceGroup(options=[option])],
+                    session_id=session_id,
+                )
+            await command("/pick 1", "m3")
+            assert sent[-1] == order[-1][1:]
         binding = await router.store.get_binding("feishu:private:oc_private")
         assert binding.muse_session_id == second
