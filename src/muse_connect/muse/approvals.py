@@ -9,7 +9,7 @@ from time import monotonic
 
 from muse_connect.core.diagnostics import MuseRequestError
 from muse_connect.models import ApprovalRequest, utc_now
-from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
+from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError, MuseGatewayError
 from muse_connect.store import StateStore
 
 READ_TIMEOUT = 5
@@ -39,6 +39,10 @@ class ApprovalDecisionError(MuseRequestError):
             timeout=timeout,
             status=status,
         )
+
+
+class ApprovalChoiceError(MuseGatewayError):
+    """The approval has ended or no longer offers this choice; the message is user-facing."""
 
 
 def retry_delay(failures: int) -> int:

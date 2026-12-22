@@ -30,6 +30,7 @@ from muse_connect.models import (
     MuseReply,
     OutboundMessage,
 )
+from muse_connect.muse.approvals import ApprovalChoiceError
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.store import StateStore
 from tests.test_qqbot_feishu import (
@@ -174,6 +175,19 @@ async def test_only_admin_can_click_an_approval(rig: Any) -> None:
     assert muse._approvals[approval.approval_id].status == "pending" and not api.patches
     await click(_click(allow, "om_1", user="ou_stranger", event_id="e2"))
     assert muse._approvals[approval.approval_id].status == "pending"
+
+
+async def test_a_closed_approval_says_so(rig: Any, monkeypatch: Any) -> None:
+    api, _, router, muse, click = rig
+    approval = _approval(muse)
+    await router.handle_approval_event(approval)
+
+    async def closed(*_: Any, **__: Any) -> None:
+        raise ApprovalChoiceError("该审批已结束或不存在。")
+
+    monkeypatch.setattr(muse, "decide_approval", closed)
+    await click(_click(_buttons(api.posts[0][1])[0], "om_1"))
+    assert "已结束" in api.posts[-1][1]["text"]
 
 
 async def test_failures_fall_back_to_text(rig: Any) -> None:
