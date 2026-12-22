@@ -53,7 +53,7 @@ from muse_connect.models import (
     VoiceMode,
     utc_now,
 )
-from muse_connect.muse.approvals import ApprovalMonitor, retry_delay
+from muse_connect.muse.approvals import ApprovalChoiceError, ApprovalMonitor, retry_delay
 from muse_connect.muse.base import (
     MuseAuthError,
     MuseClient,
@@ -1290,12 +1290,16 @@ class MessageRouter:
             return False
         approval_id, choice = parts
         callback = message if "callback_query" in message.raw else None
-        result = await self._resolve_approval(
-            approval_id,
-            _DECISIONS.get(choice.lower(), choice),
-            channel=message.channel,
-            source=callback,
-        )
+        try:
+            result = await self._resolve_approval(
+                approval_id,
+                _DECISIONS.get(choice.lower(), choice),
+                channel=message.channel,
+                source=callback,
+            )
+        except ApprovalChoiceError as exc:
+            await self._say(adapter, message, str(exc))
+            return False
         if result is None:
             if callback is None:
                 await self._say(adapter, message, "正在处理这条审批。")

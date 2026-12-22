@@ -23,6 +23,7 @@ from muse_connect.config import Settings
 from muse_connect.models import Attachment, AttachmentKind, PollEventsResult
 from muse_connect.muse import gateway as gateway_module
 from muse_connect.muse import media as media_module
+from muse_connect.muse.approvals import ApprovalChoiceError
 from muse_connect.muse.base import MuseAuthError, MuseGatewayError
 from muse_connect.muse.gateway import (
     MuseGateway,
@@ -1322,6 +1323,44 @@ async def test_gateway_approval_shapes_revision_and_choice_scope(settings, wire)
     ]
     await gateway.decide_approval("approval-1", "approve")
     assert wire.call_json.call_args.kwargs["body"]["decision"] == "allow_once"
+
+
+async def test_gateway_approval_submits_a_scope_only_the_list_knows(settings, wire):
+    row = {"approval_id": "approval-1", "status": "pending", "requested_at_ms": AT_MS}
+    listed = row | {
+        "decision_options": [
+            {"kind": "allow_once", "label_text": "Allow for this task"},
+            {
+                "kind": "allow_always",
+                "label": {"kind": "allow_always_scoped", "scope": "destination"},
+                "label_text": "Always allow this site",
+            },
+            {"kind": "deny", "label_text": "Deny"},
+        ]
+    }
+    detail = row | {
+        "message_revision": 0,
+        "decision_options": ["allow_once", "allow_session", "allow_always", "deny"],
+    }
+    wire.responses.update(
+        {
+            "egress.approvals": {"pending_approvals": [listed]},
+            "egress.approval": {"approval": detail},
+            "egress.approval.decide": {"ok": True},
+        }
+    )
+    gateway = MuseGateway(settings)
+    (approval,) = await gateway.list_pending_approvals()
+    assert [c.id for c in approval.choices] == ["allow_once", "allow_always:destination", "deny"]
+    for choice in approval.choices:
+        await gateway.decide_approval("approval-1", choice.id)
+        body = wire.call_json.call_args.kwargs["body"]
+        assert body["decision"] == choice.id.partition(":")[0]
+        assert body.get("always_scope") == (
+            "destination" if choice.id.startswith("allow_always") else None
+        )
+    with pytest.raises(ApprovalChoiceError):
+        await gateway.decide_approval("approval-1", "allow_always:everything")
 
 
 async def test_cancelled_sdk_read_keeps_transport_serialized(settings, wire):
