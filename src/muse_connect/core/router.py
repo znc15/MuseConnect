@@ -1672,7 +1672,15 @@ class MessageRouter:
             return option, base_text, True, session_id
         if raw.isascii() and raw.isdecimal():
             index = int(raw)
-            session_id, options = self._chat_choices.get(conversation_key) or (None, [])
+            # Entries are re-inserted when shown, so the last match is what the user saw last.
+            session_id, options = next(
+                (
+                    entry
+                    for owner, entry in reversed(self._chat_choices.items())
+                    if owner in (conversation_key, alias_key)
+                ),
+                (None, []),
+            )
             if 1 <= index <= len(options):
                 return options[index - 1], "", False, session_id
         return None, "", False, None

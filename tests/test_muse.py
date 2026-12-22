@@ -1356,11 +1356,29 @@ async def test_gateway_approval_submits_a_scope_only_the_list_knows(settings, wi
         await gateway.decide_approval("approval-1", choice.id)
         body = wire.call_json.call_args.kwargs["body"]
         assert body["decision"] == choice.id.partition(":")[0]
+        assert body["expected_message_revision"] == 0  # From the detail; the list has none.
         assert body.get("always_scope") == (
             "destination" if choice.id.startswith("allow_always") else None
         )
     with pytest.raises(ApprovalChoiceError):
         await gateway.decide_approval("approval-1", "allow_always:everything")
+
+    # The detail decides what is still allowed, whatever an outdated list row says.
+    submitted = wire.call_json.call_count
+    for change in ({"decision_options": ["deny"]}, {"status": "approved"}):
+        wire.responses["egress.approval"] = {"approval": detail | change}
+        with pytest.raises(ApprovalChoiceError):
+            await gateway.decide_approval("approval-1", "allow_always:destination")
+    wire.responses["egress.approval"] = {"approval": detail}
+    newer = listed | {"requested_at_ms": AT_MS + 1, "decision_options": ["allow_always", "deny"]}
+    for rows in ([listed | {"message_revision": 1}], [listed, newer], [newer, listed], []):
+        wire.responses["egress.approvals"] = {"pending_approvals": rows}
+        with pytest.raises(ApprovalChoiceError):
+            await gateway.decide_approval("approval-1", "allow_always:destination")
+    assert not any(
+        item.args[0] == "egress.approval.decide"
+        for item in wire.call_json.call_args_list[submitted:]
+    )
 
 
 async def test_cancelled_sdk_read_keeps_transport_serialized(settings, wire):
