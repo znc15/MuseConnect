@@ -23,6 +23,7 @@ from muse_connect.config import Settings
 from muse_connect.models import Attachment, AttachmentKind, PollEventsResult
 from muse_connect.muse import gateway as gateway_module
 from muse_connect.muse import media as media_module
+from muse_connect.muse.approvals import ApprovalChoiceError
 from muse_connect.muse.base import MuseAuthError, MuseGatewayError
 from muse_connect.muse.gateway import (
     MuseGateway,
@@ -1322,6 +1323,62 @@ async def test_gateway_approval_shapes_revision_and_choice_scope(settings, wire)
     ]
     await gateway.decide_approval("approval-1", "approve")
     assert wire.call_json.call_args.kwargs["body"]["decision"] == "allow_once"
+
+
+async def test_gateway_approval_submits_a_scope_only_the_list_knows(settings, wire):
+    row = {"approval_id": "approval-1", "status": "pending", "requested_at_ms": AT_MS}
+    listed = row | {
+        "decision_options": [
+            {"kind": "allow_once", "label_text": "Allow for this task"},
+            {
+                "kind": "allow_always",
+                "label": {"kind": "allow_always_scoped", "scope": "destination"},
+                "label_text": "Always allow this site",
+            },
+            {"kind": "deny", "label_text": "Deny"},
+        ]
+    }
+    detail = row | {
+        "message_revision": 0,
+        "decision_options": ["allow_once", "allow_session", "allow_always", "deny"],
+    }
+    wire.responses.update(
+        {
+            "egress.approvals": {"pending_approvals": [listed]},
+            "egress.approval": {"approval": detail},
+            "egress.approval.decide": {"ok": True},
+        }
+    )
+    gateway = MuseGateway(settings)
+    (approval,) = await gateway.list_pending_approvals()
+    assert [c.id for c in approval.choices] == ["allow_once", "allow_always:destination", "deny"]
+    for choice in approval.choices:
+        await gateway.decide_approval("approval-1", choice.id)
+        body = wire.call_json.call_args.kwargs["body"]
+        assert body["decision"] == choice.id.partition(":")[0]
+        assert body["expected_message_revision"] == 0  # From the detail; the list has none.
+        assert body.get("always_scope") == (
+            "destination" if choice.id.startswith("allow_always") else None
+        )
+    with pytest.raises(ApprovalChoiceError):
+        await gateway.decide_approval("approval-1", "allow_always:everything")
+
+    # The detail decides what is still allowed, whatever an outdated list row says.
+    submitted = wire.call_json.call_count
+    for change in ({"decision_options": ["deny"]}, {"status": "approved"}):
+        wire.responses["egress.approval"] = {"approval": detail | change}
+        with pytest.raises(ApprovalChoiceError):
+            await gateway.decide_approval("approval-1", "allow_always:destination")
+    wire.responses["egress.approval"] = {"approval": detail}
+    newer = listed | {"requested_at_ms": AT_MS + 1, "decision_options": ["allow_always", "deny"]}
+    for rows in ([listed | {"message_revision": 1}], [listed, newer], [newer, listed], []):
+        wire.responses["egress.approvals"] = {"pending_approvals": rows}
+        with pytest.raises(ApprovalChoiceError):
+            await gateway.decide_approval("approval-1", "allow_always:destination")
+    assert not any(
+        item.args[0] == "egress.approval.decide"
+        for item in wire.call_json.call_args_list[submitted:]
+    )
 
 
 async def test_cancelled_sdk_read_keeps_transport_serialized(settings, wire):

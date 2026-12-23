@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from secrets import token_hex
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
@@ -52,7 +53,7 @@ from muse_connect.models import (
     VoiceMode,
     utc_now,
 )
-from muse_connect.muse.approvals import ApprovalMonitor, retry_delay
+from muse_connect.muse.approvals import ApprovalChoiceError, ApprovalMonitor, retry_delay
 from muse_connect.muse.base import (
     MuseAuthError,
     MuseClient,
@@ -139,6 +140,8 @@ _APPROVAL_STATUS = {
 _APPROVAL_REACTIONS = {"👍", "👌", "🔥", "🎉", "❤", "❤️"}
 _REJECTION_REACTIONS = {"👎", "🤬", "😢", "💩"}
 _APPROVAL_CARD_LIMIT = 200
+# Channels whose buttons come back as callbacks and whose cards can be edited in place.
+_BUTTON_CHANNELS = frozenset({ChannelType.TELEGRAM, ChannelType.FEISHU})
 _THINKING = "Muse 正在思考…"
 _AUTH_ALERT = "Muse Cookie 已失效或未配置。请在 Web 控制台更新 hatch_sess。"
 _MUSE_FAILURE = "Muse 请求失败，请稍后重试或在 Web 控制台检查连接。"
@@ -235,9 +238,8 @@ class MessageRouter:
         self._notified_approvals: dict[str, None] = {}
         self._yolo_retries: dict[str, tuple[int, float]] = {}
         self.approval_monitor: ApprovalMonitor | None = None
-        self._pick_seq = 0
-        self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
-        self._chat_choices: dict[str, list[str]] = {}
+        self._pick_tokens: dict[str, tuple[str, str, str, str, str | None]] = {}
+        self._chat_choices: dict[str, tuple[str | None, list[str]]] = {}
         self._group_context: OrderedDict[str, deque[tuple[str, str]]] = OrderedDict()
 
     def _allowlists(self, channel: ChannelType) -> tuple[set[str], set[str], set[str]]:
@@ -576,15 +578,34 @@ class MessageRouter:
                 await self.store.upsert_binding(binding)
 
             if command == "/pick":
-                picked, base_text, is_token = self._resolve_pick(key, argument)
+                picked, base_text, is_token, asked_in = self._resolve_pick(
+                    key, argument, alias_key=self._pick_alias_key(message)
+                )
+                if picked is not None and asked_in != binding.muse_session_id:
+                    if is_admin and not is_group:
+                        # Answer the session that asked (a push comes from the main chat),
+                        # without switching the chat's own binding. Admins may open any session.
+                        binding = binding.model_copy(update={"muse_session_id": asked_in})
+                    else:
+                        picked = None
                 if picked is None:
-                    await self._say(
-                        adapter, message, "该选项已失效或编号无效，请直接回复选项文字。"
-                    )
+                    notice = "该选项已失效或编号无效，请直接回复选项文字。"
+                    if base_text:
+                        notice = "这些选项来自另一个 Muse 会话，未提交。请切回原会话后直接回复选项文字。"
+                        if "callback_query" in message.raw and message.message_id:
+                            await self._edit(
+                                adapter,
+                                message.chat_id,
+                                message.message_id,
+                                f"{base_text}\n\n已失效：会话已切换",
+                                message.scope,
+                                buttons=[],
+                            )
+                    await self._say(adapter, message, notice)
                     return False
                 if (
                     is_token
-                    and message.channel == ChannelType.TELEGRAM
+                    and message.channel in _BUTTON_CHANNELS
                     and "callback_query" in message.raw
                     and message.message_id
                 ):
@@ -597,10 +618,14 @@ class MessageRouter:
                         message.scope,
                         buttons=[],
                     )
+                # Feishu needs the card's ID to keep the answer inside a group thread.
+                keep_id = "callback_query" not in message.raw or (
+                    message.channel == ChannelType.FEISHU
+                )
                 synthetic = message.model_copy(
                     update={
                         "text": picked,
-                        "message_id": "" if "callback_query" in message.raw else message.message_id,
+                        "message_id": message.message_id if keep_id else "",
                         "reply_to_message_id": None,
                         "reply_to_text": "",
                         "reply_to_sender": "",
@@ -1265,12 +1290,16 @@ class MessageRouter:
             return False
         approval_id, choice = parts
         callback = message if "callback_query" in message.raw else None
-        result = await self._resolve_approval(
-            approval_id,
-            _DECISIONS.get(choice.lower(), choice),
-            channel=message.channel,
-            source=callback,
-        )
+        try:
+            result = await self._resolve_approval(
+                approval_id,
+                _DECISIONS.get(choice.lower(), choice),
+                channel=message.channel,
+                source=callback,
+            )
+        except ApprovalChoiceError as exc:
+            await self._say(adapter, message, str(exc))
+            return False
         if result is None:
             if callback is None:
                 await self._say(adapter, message, "正在处理这条审批。")
@@ -1530,6 +1559,7 @@ class MessageRouter:
                 binding.conversation_key,
                 item_text,
                 None if item.is_commentary else item.choices,
+                session_id=binding.muse_session_id,
             )
             try:
                 if not await self._say(
@@ -1541,6 +1571,10 @@ class MessageRouter:
                     buttons=choice_buttons,
                 ):
                     return False
+                if not item.is_commentary:
+                    self._remember_choices(
+                        binding.conversation_key, item.choices, session_id=binding.muse_session_id
+                    )
             except Exception as exc:
                 if message.channel != ChannelType.DINGTALK:
                     await self.store.record_activity(
@@ -1570,13 +1604,8 @@ class MessageRouter:
         base = text.strip()
         return f"{base}\n\n{notice}" if base else notice
 
-    def _format_choices_for_channel(
-        self,
-        channel: ChannelType,
-        conversation_key: str,
-        text: str,
-        choices: list[MuseChoiceGroup] | None,
-    ) -> tuple[str, list[list[dict[str, str]]] | None]:
+    @staticmethod
+    def _open_options(choices: list[MuseChoiceGroup] | None) -> list[str]:
         options: list[str] = []
         for group in choices or []:
             if group.selected:
@@ -1585,22 +1614,51 @@ class MessageRouter:
                 cleaned = item.strip()
                 if cleaned and cleaned not in options:
                     options.append(cleaned)
-        if not options:
-            return text, None
+        return options
 
+    def _remember_choices(
+        self,
+        conversation_key: str,
+        choices: list[MuseChoiceGroup] | None,
+        *,
+        session_id: str | None,
+    ) -> None:
+        """Let `/pick N` refer to these options. Call only once they were delivered."""
+        options = self._open_options(choices)
+        if not options:
+            return
         self._chat_choices.pop(conversation_key, None)
-        self._chat_choices[conversation_key] = options
+        self._chat_choices[conversation_key] = (session_id, options)
         if len(self._chat_choices) > _APPROVAL_CARD_LIMIT:
             self._chat_choices.pop(next(iter(self._chat_choices)))
 
+    def _format_choices_for_channel(
+        self,
+        channel: ChannelType,
+        conversation_key: str,
+        text: str,
+        choices: list[MuseChoiceGroup] | None,
+        *,
+        session_id: str | None,
+    ) -> tuple[str, list[list[dict[str, str]]] | None]:
+        options = self._open_options(choices)
+        if not options:
+            return text, None
+
         base_text = text.strip() or "请选择以下选项："
-        if channel == ChannelType.TELEGRAM:
-            self._pick_seq += 1
-            batch_id = f"b{self._pick_seq}"
+        if channel in _BUTTON_CHANNELS:
+            # Random, so a card from before a restart can never match a newer batch.
+            batch_id = f"b{token_hex(4)}"
             buttons: list[list[dict[str, str]]] = []
             for idx, option in enumerate(options, 1):
                 token = f"{batch_id}_{idx}"
-                self._pick_tokens[token] = (conversation_key, batch_id, option, base_text)
+                self._pick_tokens[token] = (
+                    conversation_key,
+                    batch_id,
+                    option,
+                    base_text,
+                    session_id,
+                )
                 if len(self._pick_tokens) > _APPROVAL_CARD_LIMIT * 2:
                     self._pick_tokens.pop(next(iter(self._pick_tokens)))
                 buttons.append([{"text": option, "callback_data": f"pick:{token}"}])
@@ -1610,24 +1668,42 @@ class MessageRouter:
         suffix = f"可选项（直接回复选项文字，或发送 /pick 序号）：\n{numbered}"
         return f"{base_text}\n\n{suffix}", None
 
-    def _resolve_pick(self, conversation_key: str, argument: str) -> tuple[str | None, str, bool]:
+    @staticmethod
+    def _pick_alias_key(message: InboundMessage) -> str | None:
+        """Feishu pushes address a private chat by open_id, but its callbacks by chat ID."""
+        if message.channel == ChannelType.FEISHU and message.scope == ChatScope.PRIVATE:
+            return make_route_id(message.channel, message.scope, message.user_id, None)
+        return None
+
+    def _resolve_pick(
+        self, conversation_key: str, argument: str, *, alias_key: str | None = None
+    ) -> tuple[str | None, str, bool, str | None]:
+        """Return the option, its message, whether a button was used, and the session that asked."""
         raw = argument.strip()
         if not raw:
-            return None, "", False
+            return None, "", False, None
         entry = self._pick_tokens.get(raw)
         if entry is not None:
-            owner_key, batch_id, option, base_text = entry
-            if owner_key != conversation_key:
-                return None, "", True
+            owner_key, batch_id, option, base_text, session_id = entry
+            if owner_key not in (conversation_key, alias_key):
+                return None, "", True, None
             for token in [k for k, v in self._pick_tokens.items() if v[1] == batch_id]:
                 self._pick_tokens.pop(token, None)
-            return option, base_text, True
+            return option, base_text, True, session_id
         if raw.isascii() and raw.isdecimal():
             index = int(raw)
-            options = self._chat_choices.get(conversation_key) or []
+            # Entries are re-inserted when shown, so the last match is what the user saw last.
+            session_id, options = next(
+                (
+                    entry
+                    for owner, entry in reversed(self._chat_choices.items())
+                    if owner in (conversation_key, alias_key)
+                ),
+                (None, []),
+            )
             if 1 <= index <= len(options):
-                return options[index - 1], "", False
-        return None, "", False
+                return options[index - 1], "", False, session_id
+        return None, "", False, None
 
     @staticmethod
     async def _edit(
@@ -1946,7 +2022,10 @@ class MessageRouter:
             for key, pending in tuple(self._approval_messages.items()):
                 if pending == approval_id:
                     del self._approval_messages[key]
-                    if key[0] == ChannelType.TELEGRAM:
+                    if source_key and key[0] == source_key[0] == ChannelType.FEISHU:
+                        if key[2] == source_key[2]:
+                            continue  # Same card, addressed by open_id instead of chat ID.
+                    if key[0] in _BUTTON_CHANNELS:
                         cards.setdefault(key, ChatScope.PRIVATE)
             original = self._approval_requests.pop(approval_id, None)
             edited = False
@@ -2086,6 +2165,7 @@ class MessageRouter:
         attachments: list[Attachment] | None = None,
         *,
         choices: list[MuseChoiceGroup] | None = None,
+        session_id: str | None = None,
         manual: bool = False,
     ) -> dict[str, Any]:
         async def deliver(target: dict[str, Any]) -> PushDeliveryItem:
@@ -2099,7 +2179,7 @@ class MessageRouter:
                     target["channel"], target["scope"], target["chat_id"], target_thread
                 )
                 delivery_text, choice_buttons = self._format_choices_for_channel(
-                    target["channel"], target_key, text, choices
+                    target["channel"], target_key, text, choices, session_id=session_id
                 )
                 await self._deliver(
                     adapter,
@@ -2110,6 +2190,7 @@ class MessageRouter:
                     thread_id=target["thread_id"],
                     buttons=choice_buttons,
                 )
+                self._remember_choices(target_key, choices, session_id=session_id)
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
             return PushDeliveryItem(**target, ok=error is None, error=error)
@@ -2209,7 +2290,7 @@ class MessageRouter:
             message.text, message.credential_cards, session_id=message.session_id
         )
         text, buttons = self._format_choices_for_channel(
-            channel, binding.conversation_key, base_text, message.choices
+            channel, binding.conversation_key, base_text, message.choices, session_id=binding.muse_session_id
         )
         try:
             await self._deliver(
@@ -2220,6 +2301,9 @@ class MessageRouter:
                 scope=binding.scope,
                 thread_id=parse_thread_id_from_conversation_key(binding.conversation_key),
                 buttons=buttons,
+            )
+            self._remember_choices(
+                binding.conversation_key, message.choices, session_id=binding.muse_session_id
             )
         except Exception as exc:
             await self._report_reply_failure(channel, message, exc)
@@ -2249,7 +2333,7 @@ class MessageRouter:
         if config.include_source_prefix and text:
             text = f"{_PUSH_PREFIX}\n{text}"
         result = await self._deliver_push(
-            targets, text, message.attachments, choices=message.choices
+            targets, text, message.attachments, choices=message.choices, session_id=message.session_id
         )
         await self._record_push("Muse 主动消息", result, message=message)
 
@@ -2276,7 +2360,7 @@ class MessageRouter:
         if config.include_source_prefix and text:
             text = f"[Muse 子对话推送 · {_literal_label(binding.muse_session_title)}]\n{text}"
         result = await self._deliver_push(
-            [target], text, message.attachments, choices=message.choices
+            [target], text, message.attachments, choices=message.choices, session_id=message.session_id
         )
         await self._record_push("Muse 子对话主动消息", result, message=message, binding=binding)
 
@@ -2462,7 +2546,7 @@ class MessageRouter:
                 return
             if status := self._settled_approvals.get(approval.approval_id):
                 # Another admin can decide while this copy is still being delivered.
-                if adapter.channel_type == ChannelType.TELEGRAM:
+                if adapter.channel_type in _BUTTON_CHANNELS:
                     await self._edit(
                         adapter,
                         chat_id,

@@ -31,8 +31,9 @@ from websockets.uri import parse_uri
 
 from muse_connect.channels.base import ChannelAdapter
 from muse_connect.config import Settings
-from muse_connect.core.formatter import split_message
+from muse_connect.core.formatter import split_message, telegram_approval_text
 from muse_connect.models import (
+    ApprovalRequest,
     Attachment,
     AttachmentKind,
     ChannelStatus,
@@ -51,6 +52,18 @@ _FEISHU_ROOT = "https://open.feishu.cn"
 _LARK_ROOT = "https://open.larksuite.com"
 _IM = "/open-apis/im/v1"
 _MESSAGE_EVENT = "im.message.receive_v1"
+_CARD_EVENT = "card.action.trigger"
+_CARD_TEXT_LIMIT = 6000  # Feishu caps a whole card at 30 KB.
+_BUTTON_LABEL_LIMIT = 20
+_SETTLED_STATUS = re.compile(r"\n*\*\*([^*\n]+)\*\*\s*\Z")
+_CARD_MENTION = re.compile(r"<(?=/?(?:at|person)\b)", re.IGNORECASE)
+_CHOICE_LABELS = {
+    "allow for this task": "本次任务允许",
+    "allow once": "仅本次允许",
+    "always allow this site": "始终允许此站点",
+    "always allow": "始终允许",
+    "deny": "拒绝",
+}
 _MENTION = re.compile(r"@_user_\d+\b")
 _REACTIONS = {"👀": "EYES", "👍": "THUMBSUP", "😢": "CRY"}
 _RESOURCE_KINDS = {
@@ -287,6 +300,93 @@ def _post_content(content: dict[str, Any], bot_open_id: str) -> tuple[str, list[
                 pieces.append(_string(element.get("text")))
         lines.append("".join(pieces))
     return "\n".join(filter(None, lines)), list(dict.fromkeys(images)), mentioned
+
+
+def _card_command(data: str) -> str | None:
+    prefix, _, body = data.partition(":")
+    if prefix == "approve":
+        approval_id, _, choice = body.partition(":")
+        if approval_id and choice:
+            return f"/approve {approval_id} {choice}"
+    if prefix == "pick" and body:
+        return f"/pick {body}"
+    return None
+
+
+def _card(
+    text: str,
+    buttons: list[list[dict[str, str]]],
+    *,
+    scope: ChatScope,
+    thread_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a JSON 2.0 card; the first `### ` line, if any, becomes the header."""
+    title, body = "", text.strip()
+    if body.startswith("### "):
+        title, _, body = body[4:].partition("\n")
+    status = ""
+    if title and not buttons and (match := _SETTLED_STATUS.search(body)):
+        body, status = body[: match.start()], match[1]
+    if len(body) > _CARD_TEXT_LIMIT:
+        # Only edits get here: `send` and `send_approval` never put long text in a card.
+        body = body[:_CARD_TEXT_LIMIT] + "\n…（内容过长，后面已省略）"
+    options = [button for row in buttons for button in row]
+    picks = [button for button in options if button["callback_data"].startswith("pick:")]
+    # Long options would be cut off inside a button, so list them in full above.
+    listed = any(len(button["text"]) > _BUTTON_LABEL_LIMIT for button in picks)
+    if listed:
+        body += "\n\n" + "\n".join(f"{i}. {b['text']}" for i, b in enumerate(picks, 1))
+    elements: list[dict[str, Any]] = []
+    if body.strip() and title:
+        # An approval must show exactly what was requested, so nothing in it is rendered.
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": body.strip()}})
+    elif body.strip():
+        elements.append({"tag": "markdown", "content": _CARD_MENTION.sub("&#60;", body.strip())})
+    if status:
+        elements.append({"tag": "markdown", "content": f"**{status}**"})
+    for index, button in enumerate(options, 1):
+        label = button["text"]
+        if listed:
+            label = f"{index}. {label}"
+            if len(label) > _BUTTON_LABEL_LIMIT:
+                label = label[: _BUTTON_LABEL_LIMIT - 1] + "…"
+        element: dict[str, Any] = {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label[:100]},
+            "type": button.get("style", "default"),
+            "width": "fill",
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": {
+                        "data": button["callback_data"],
+                        "scope": scope.value,
+                        "thread_id": thread_id or "",
+                    },
+                }
+            ],
+        }
+        if confirm := button.get("confirm"):
+            element["confirm"] = {
+                "title": {"tag": "plain_text", "content": label[:100]},
+                "text": {"tag": "plain_text", "content": confirm},
+            }
+        elements.append(element)
+    if picks:
+        elements.append(
+            {"tag": "markdown", "content": "也可以直接打字回复。", "text_size": "notation"}
+        )
+    card: dict[str, Any] = {
+        "schema": "2.0",
+        "config": {"update_multi": True, "enable_forward": False},
+        "body": {"elements": elements},
+    }
+    if title:
+        card["header"] = {
+            "title": {"tag": "plain_text", "content": title.strip()},
+            "template": "orange" if options else "grey",
+        }
+    return card
 
 
 def _event_bytes(
@@ -594,10 +694,13 @@ class FeishuAdapter(ChannelAdapter):
                 continue
             if payload is None:
                 continue  # A fragmented event is acknowledged once its last part arrives.
-            ack = replace(frame, payload=b'{"code":200}')
-            await socket.send(encode_feishu_frame(ack))
-            if event := _json_object(payload):
-                self._queue_event(event)
+            event = _json_object(payload)
+            response = self._queue_event(event) if event else None
+            body = b'{"code":200}'
+            if response is not None:
+                data = base64.b64encode(json.dumps(response, ensure_ascii=False).encode())
+                body = json.dumps({"code": 200, "data": data.decode()}).encode()
+            await socket.send(encode_feishu_frame(replace(frame, payload=body)))
 
     async def handle_webhook(
         self, raw_body: bytes, headers: dict[str, str]
@@ -645,17 +748,74 @@ class FeishuAdapter(ChannelAdapter):
             if not (challenge := _string(payload.get("challenge"))):
                 return 400, {"error": "invalid challenge"}
             return 200, {"challenge": challenge}
-        if header.get("event_type") == _MESSAGE_EVENT:
+        if header.get("event_type") in (_MESSAGE_EVENT, _CARD_EVENT):
             if not verification and not signed:
                 return 401, {"error": "invalid signature" if encrypt_key else "invalid token"}
-            self._queue_event(payload)
+            response = self._queue_event(payload)
+            if response is not None:
+                return 200, response
         return 200, {"ok": True}
 
-    def _queue_event(self, payload: dict[str, Any]) -> None:
-        if _object(payload.get("header")).get("event_type") == _MESSAGE_EVENT:
-            task = asyncio.create_task(self._handle_event_payload(payload))
-            self._inbound_tasks.add(task)
-            task.add_done_callback(self._inbound_tasks.discard)
+    def _queue_event(self, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """Start handling an event. Returns the callback response for a card click."""
+        event_type = _object(payload.get("header")).get("event_type")
+        response = None
+        if event_type == _MESSAGE_EVENT:
+            work = self._handle_event_payload(payload)
+        elif event_type == _CARD_EVENT:
+            message, response = self._card_click(payload)
+            if message is None:
+                return response
+            work = self._emit_click(message)
+        else:
+            return None
+        task = asyncio.create_task(work)
+        self._inbound_tasks.add(task)
+        task.add_done_callback(self._inbound_tasks.discard)
+        return response
+
+    def _card_click(self, payload: dict[str, Any]) -> tuple[InboundMessage | None, dict[str, Any]]:
+        def toast(kind: str, content: str) -> dict[str, Any]:
+            return {"toast": {"type": kind, "content": content}}
+
+        event = _object(payload.get("event"))
+        context = _object(event.get("context"))
+        value = _object(_object(event.get("action")).get("value"))
+        data = _string(value.get("data"))
+        command = _card_command(data)
+        user_id = _string(_object(event.get("operator")).get("open_id"))
+        chat_id = _string(context.get("open_chat_id"))
+        message_id = _string(context.get("open_message_id"))
+        if not (command and user_id and chat_id and message_id):
+            return None, toast("error", "这个按钮已失效")
+        # A choice is answered once; an approval may be retried after a failure, and the
+        # router already ignores clicks on a settled one.
+        once = f"pick:{message_id}" if data.startswith("pick:") else ""
+        event_id = _string(_object(payload.get("header")).get("event_id"))
+        if self._duplicate(event_id, once):
+            return None, toast("info", "已提交过，请稍候")
+        message = InboundMessage(
+            channel=self.channel_type,
+            chat_id=chat_id,
+            user_id=user_id,
+            scope=(
+                ChatScope.PRIVATE
+                if value.get("scope") == ChatScope.PRIVATE.value
+                else ChatScope.GROUP
+            ),
+            message_id=message_id,
+            thread_id=_string(value.get("thread_id")) or None,
+            text=command,
+            mentioned_bot=True,
+            raw={"callback_query": {"data": data}},
+        )
+        return message, toast("info", "已收到，正在提交")
+
+    async def _emit_click(self, message: InboundMessage) -> None:
+        try:
+            await self.emit_inbound(message)
+        except Exception as exc:
+            logger.warning("Feishu card handler failed (%s)", type(exc).__name__)
 
     def _duplicate(self, event_id: str, message_id: str) -> bool:
         keys = [
@@ -792,7 +952,7 @@ class FeishuAdapter(ChannelAdapter):
             )
             query = {"receive_id_type": receive_id_type}
 
-        async def post_message(message_type: str, content: dict[str, str]) -> None:
+        async def post_message(message_type: str, content: dict[str, Any]) -> None:
             nonlocal first_id
             result = await self._api(
                 "POST",
@@ -807,13 +967,97 @@ class FeishuAdapter(ChannelAdapter):
             )
             first_id = first_id or _string(_object(result.get("data")).get("message_id")) or None
 
-        for chunk in split_message(message.text, 3800):
+        text = message.text
+        if message.buttons and len(text) > _CARD_TEXT_LIMIT:
+            for chunk in split_message(text, 3800):
+                await post_message("text", {"text": chunk})
+            text = "请选择："
+        if message.buttons:
+            card = _card(text, message.buttons, scope=message.scope, thread_id=message.thread_id)
+            try:
+                await post_message("interactive", card)
+                text = ""
+            except _FeishuError as exc:
+                logger.warning("Feishu card rejected, sending text instead: %s", exc)
+                text = message.metadata.get("fallback_text") or "\n".join(
+                    [
+                        f"{text}\n\n可选项（直接回复选项文字，或发送 /pick 序号）：",
+                        *(
+                            f"{i}. {button['text']}"
+                            for i, button in enumerate(
+                                (b for row in message.buttons for b in row), 1
+                            )
+                        ),
+                    ]
+                )
+        for chunk in split_message(text, 3800):
             if chunk.strip():
                 await post_message("text", {"text": chunk})
         for attachment in message.attachments:
             msg_type, key = await self._upload_attachment(attachment)
             await post_message(msg_type, {f"{msg_type}_key": key})
         return first_id
+
+    async def send_approval(
+        self,
+        chat_id: str,
+        approval: ApprovalRequest,
+        *,
+        scope: ChatScope = ChatScope.PRIVATE,
+        thread_id: str | None = None,
+    ) -> str | None:
+        if len(approval.title) + len(approval.description) > _CARD_TEXT_LIMIT:
+            return await super().send_approval(chat_id, approval, scope=scope, thread_id=thread_id)
+        choices = [(choice.id, choice.label) for choice in approval.choices] or [
+            ("approve", "仅本次允许"),
+            ("deny", "拒绝"),
+        ]
+        buttons = []
+        for choice_id, label in choices:
+            button = {
+                "text": _CHOICE_LABELS.get(label.strip().lower(), label),
+                "callback_data": f"approve:{approval.approval_id}:{choice_id}",
+            }
+            if choice_id.startswith(("deny", "reject", "block")):
+                button["style"] = "danger"
+            elif choice_id.startswith("allow_always"):
+                button["confirm"] = "以后同类请求将不再询问，确定吗？"
+            elif choice_id.startswith(("allow", "approve")):
+                button["style"] = "primary_filled"
+            buttons.append([button])
+        return await self.send(
+            OutboundMessage(
+                channel=self.channel_type,
+                chat_id=chat_id,
+                scope=scope,
+                thread_id=thread_id,
+                text=telegram_approval_text(approval),
+                buttons=buttons,
+                metadata={"fallback_text": self.approval_text(approval)},
+            )
+        )
+
+    async def edit_progress(
+        self,
+        chat_id: str,
+        message_id: str,
+        text: str,
+        *,
+        scope: ChatScope = ChatScope.PRIVATE,
+        buttons: list[list[dict[str, str]]] | None = None,
+    ) -> bool:
+        card = _card(text, buttons or [], scope=scope)
+        try:
+            await self._api(
+                "PATCH",
+                f"{_IM}/messages/{quote(message_id, safe='')}",
+                "update card",
+                json={"content": json.dumps(card, ensure_ascii=False)},
+            )
+        except (_FeishuError, ProxyRequiredError) as exc:
+            logger.warning("Feishu card update failed: %s", exc)
+            return False
+        return True
 
     async def _upload_attachment(self, attachment: Attachment) -> tuple[str, str]:
         image = attachment.kind == AttachmentKind.IMAGE

@@ -55,6 +55,7 @@ from muse_connect.models import (
 )
 from muse_connect.muse.approvals import (
     READ_TIMEOUT,
+    ApprovalChoiceError,
     ApprovalDecisionError,
     ApprovalReadError,
     UnavailableApprovals,
@@ -1516,7 +1517,7 @@ class MuseGateway(MuseClient):
             detail = _object(response.get("approval", response))
             parsed = _parse_approval(detail, int(time.time() * 1000))
             if parsed is None or parsed[0].approval_id != approval_id:
-                raise MuseGatewayError("该审批已结束或不存在。")
+                raise ApprovalChoiceError("该审批已结束或不存在。")
             approval, row = parsed
             option = _approval_choices(row).get(decision)
             if option is None:
@@ -1526,8 +1527,29 @@ class MuseGateway(MuseClient):
                 option = next(
                     (o for o in row["options"] if o["kind"] == alias and not o.get("scope")), None
                 )
+            bare_kind = decision.partition(":")[0]
+            if option is None and any(
+                o["kind"] == bare_kind and not o.get("scope") for o in row["options"]
+            ):
+                # The detail may name bare kinds only ("allow_always") while the list, which
+                # users choose from, carries the scope ("destination") needed to submit it.
+                # The detail stays the authority on which kinds are allowed and the revision.
+                listed = _object(gw.call_json("egress.approvals", body={}, timeout=READ_TIMEOUT))
+                rows = listed.get("pending_approvals") or listed.get("pending") or []
+                same = [
+                    item
+                    for item in (rows if isinstance(rows, list) else [])
+                    if _object(item).get("approval_id") == approval_id
+                ]
+                # Several rows can share an ID; like the list itself, trust only the newest.
+                newest = max(same, key=lambda item: _int(item.get("requested_at_ms")), default=None)
+                candidate = _parse_approval(newest, int(time.time() * 1000))
+                if candidate and candidate[1]["revision"] in (None, row["revision"]):
+                    found = _approval_choices(candidate[1]).get(decision)
+                    if found is not None and found["kind"] == bare_kind:
+                        option = found
             if option is None:
-                raise MuseGatewayError("审批选项已变化，请刷新后重新选择。")
+                raise ApprovalChoiceError("审批选项已变化，请刷新后重新选择。")
 
             kind, scope = option["kind"], option.get("scope")
             body = {"approval_id": approval_id, "decision": kind, "notification_channel": "ui"}
