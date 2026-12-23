@@ -66,6 +66,11 @@ class MuseClient(ABC):
     async def close(self) -> None:
         """Close gateway resources cleanly."""
 
+    async def reconnect(self) -> GatewayStatus:
+        """Close any existing upstream session and establish a fresh gateway connection."""
+        await self.close()
+        return await self.connect()
+
     @abstractmethod
     async def get_status(self, refresh: bool = False) -> GatewayStatus:
         """Return current connection & auth status."""

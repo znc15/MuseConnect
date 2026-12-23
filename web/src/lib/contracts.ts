@@ -31,6 +31,18 @@ export interface GatewayStatus {
   last_error: string | null;
   cookie_present: boolean;
   last_checked_at: string | null;
+  connected_at?: string | null;
+  last_reconnect_at?: string | null;
+  reconnect_count?: number;
+}
+
+export interface StatusWatcher {
+  poll_interval_sec: number;
+  last_poll_at: string | null;
+  last_error: string | null;
+  watched_sessions: number;
+  forwarded_count: number;
+  consecutive_failures: number;
 }
 
 export interface MuseQuota {
@@ -660,6 +672,7 @@ export interface Status {
   version: string;
   mock_mode: boolean;
   gateway: GatewayStatus;
+  watcher?: StatusWatcher;
   channels: ChannelStatus[];
   media: {
     stt_configured: boolean;

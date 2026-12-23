@@ -487,7 +487,7 @@ function SendPanel({ api, notify }: { api: ConsoleApi; notify: Notify }) {
 
 export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: Notify; onUpdated: () => void }) {
   const { data, loading, error, refresh, update } = useResource(api.getPushConfig);
-  const [operation, setOperation] = useState<ConfigEdit["kind"] | "poll">();
+  const [operation, setOperation] = useState<ConfigEdit["kind"] | "poll" | "reconnect">();
   const busy = loading || !!operation;
 
   async function save(edit: ConfigEdit) {
@@ -541,6 +541,24 @@ export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: 
     }
   }
 
+  async function reconnect() {
+    if (busy) return;
+    setOperation("reconnect");
+    try {
+      const result = await api.reconnectGateway();
+      notify({
+        title: result.ok ? "Muse 网关已重新连接" : "重连未完成",
+        description: result.ok ? undefined : result.gateway.last_error || "请检查网络或重新登录。",
+        status: result.ok ? "success" : "error",
+      });
+      await refresh();
+    } catch (failure) {
+      notify({ title: "重连网关失败", description: errorText(failure), status: "error" });
+    } finally {
+      setOperation(undefined);
+    }
+  }
+
   return (
     <div className="page push-page">
       <header className="page-heading push-heading">
@@ -549,6 +567,10 @@ export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: 
           <p>自动将 Muse 主动消息、定时任务输出与子对话通知转发至已开启的 IM 渠道，或直接主动下发通知。</p>
         </div>
         <div className="page-actions">
+          <Button variant="outline" size="sm" className="action-button" disabled={busy || !data}
+            aria-busy={operation === "reconnect"} onClick={() => void reconnect()}>
+            <ActionIcon icon={RefreshCw} busy={operation === "reconnect"} />重连网关
+          </Button>
           <Button variant="outline" size="sm" className="action-button" disabled={busy || !data}
             aria-busy={operation === "poll"} onClick={() => void poll()}>
             <ActionIcon icon={RadioTower} busy={operation === "poll"} />立即检测一次

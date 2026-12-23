@@ -880,6 +880,9 @@ class AccountManager:
             if old:
                 await old.close()
 
+    def mark_authenticated(self, key: str) -> None:
+        self._expired.discard(key)
+
     async def verify(self, key: str):
         async with self.use(key) as ctx:
             status = await ctx.muse.get_status(refresh=True)

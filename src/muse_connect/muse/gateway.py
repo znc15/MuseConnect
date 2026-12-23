@@ -109,7 +109,13 @@ _NOISE_MAX_CHUNKS = 256
 _NOISE_MAX_ASSEMBLY = 0x1000000  # 16 MiB
 _MAIL_DISABLED_CODES = ("email_not_enabled", "email_upstream_rejected", "emailMailboxNotFound")
 _TRANSIENT_GATEWAY_STATUSES = frozenset({-1, 502, 503, 504})
+_GATEWAY_HTTP_5XX = frozenset({502, 503, 504})
+_SDK_GATEWAY_CLASS = sdk.Gateway
 _T = TypeVar("_T")
+
+
+def _format_transient_reason(exc: Exception) -> str:
+    return f"HTTP {exc.status}" if isinstance(exc, sdk.GatewayError) else type(exc).__name__
 
 
 def _send_envelope_chunked(gw: Any, service_id: int, frame_bytes: bytes) -> None:
@@ -517,6 +523,8 @@ class MuseGateway(MuseClient):
         self._gateway: sdk.Gateway | None = None
         self._gateway_proxy: str | None = None
         self._quota_login: tuple[str, str] | None = None
+        self._reconnect_count = 0
+        self._last_reconnect_at: datetime | None = None
         self._status = GatewayStatus(
             cookie_present=bool(
                 profile_cookie or settings.muse_cookie.strip() or settings.cookies_file.is_file()
@@ -657,15 +665,32 @@ class MuseGateway(MuseClient):
         self.login_expired = False
         self._gateway_proxy = proxy
         self._quota_login = (gw.vm_id, header)
+        now = utc_now()
         self._status = GatewayStatus(
             connected=True,
             authenticated=True,
             cookie_present=True,
             vm_id=gw.vm_id,
             identity=identity,
-            last_checked_at=utc_now(),
+            last_checked_at=now,
+            connected_at=now,
+            last_reconnect_at=self._last_reconnect_at,
+            reconnect_count=self._reconnect_count,
         )
         return self._status.model_copy()
+
+    def _record_reconnect(self) -> None:
+        now = utc_now()
+        self._reconnect_count += 1
+        self._last_reconnect_at = now
+        self._status = self._status.model_copy(
+            update={
+                "last_error": None,
+                "last_checked_at": now,
+                "last_reconnect_at": now,
+                "reconnect_count": self._reconnect_count,
+            }
+        )
 
     def _ensure_gateway(self) -> sdk.Gateway:
         path = self.settings.cookies_file
@@ -693,8 +718,12 @@ class MuseGateway(MuseClient):
                 cookie_present=bool(
                     self._profile_cookie or path.is_file() or self.settings.muse_cookie.strip()
                 ),
+                vm_id=self._status.vm_id,
+                identity=self._status.identity,
                 last_error=str(exc),
                 last_checked_at=utc_now(),
+                last_reconnect_at=self._last_reconnect_at,
+                reconnect_count=self._reconnect_count,
             )
             if isinstance(exc, MuseAuthError):
                 self.login_expired = self._status.cookie_present
@@ -707,6 +736,23 @@ class MuseGateway(MuseClient):
             isinstance(exc, sdk.GatewayError)
             and _int(exc.status) in _TRANSIENT_GATEWAY_STATUSES
         )
+
+    @staticmethod
+    def _is_gateway_http_5xx(exc: Exception) -> bool:
+        return isinstance(exc, sdk.GatewayError) and _int(exc.status) in _GATEWAY_HTTP_5XX
+
+    def _wake_vm(self, vm_id: str, cookies: str, *, proxy: str | None) -> bool:
+        """Best-effort VM wake when an already-upgraded Noise tunnel returns HTTP 502/503/504."""
+        if not vm_id or not cookies:
+            return False
+        try:
+            with _proxy_environment(proxy):
+                access_token = sdk.fetch_access_token(cookies)
+                status_code, _ = sdk.wake_vm(cookies, access_token, vm_id)
+            return 200 <= status_code < 300
+        except Exception as exc:
+            _LOG.debug("Muse best-effort VM wake failed (%s)", type(exc).__name__)
+            return False
 
     def _rpc_failed(self, operation: str, exc: Exception) -> MuseError:
         error = _upstream_error(operation, exc)
@@ -740,19 +786,40 @@ class MuseGateway(MuseClient):
                 and not self._turns
                 and (self._is_transient_reset(exc) or isinstance(exc, OSError))
             ):
-                _LOG.warning(
-                    "Muse %s遇到失效连接（%s），正在重连后重试一次。",
-                    operation,
-                    f"HTTP {exc.status}" if isinstance(exc, sdk.GatewayError) else type(exc).__name__,
-                )
+                reason = _format_transient_reason(exc)
+                login = self._quota_login
+                proxy = self._gateway_proxy
+                real_sdk = isinstance(gw, _SDK_GATEWAY_CLASS)
                 self._close_sync()
                 try:
                     gw = self._ensure_gateway()
-                    return fn(gw)
+                    result = fn(gw)
                 except MuseError:
+                    _LOG.warning("Muse %s遇到失效连接（%s），自动重连失败。", operation, reason)
                     raise
                 except Exception as retry_exc:
+                    if real_sdk and login is not None and self._is_gateway_http_5xx(retry_exc):
+                        self._wake_vm(login[0], login[1], proxy=proxy)
+                    _LOG.warning(
+                        "Muse %s遇到失效连接（%s），重连后重试仍失败（%s）。",
+                        operation,
+                        reason,
+                        _format_transient_reason(retry_exc),
+                    )
                     raise self._rpc_failed(operation, retry_exc) from None
+                self._record_reconnect()
+                _LOG.info("Muse %s遇到失效连接（%s），已自动重连并恢复。", operation, reason)
+                return result
+            if (
+                not reused
+                and not self._turns
+                and isinstance(gw, _SDK_GATEWAY_CLASS)
+                and self._quota_login is not None
+                and self._is_gateway_http_5xx(exc)
+            ):
+                self._wake_vm(
+                    self._quota_login[0], self._quota_login[1], proxy=self._gateway_proxy
+                )
             raise self._rpc_failed(operation, exc) from None
 
     async def _rpc(
@@ -776,6 +843,15 @@ class MuseGateway(MuseClient):
 
     async def close(self) -> None:
         await self._work(self._close_sync)
+
+    async def reconnect(self) -> GatewayStatus:
+        def reopen() -> GatewayStatus:
+            self._close_sync()
+            self._ensure_gateway()
+            self._record_reconnect()
+            return self._status.model_copy()
+
+        return await self._work(reopen)
 
     async def reload_proxy(self, _config: Any = None) -> None:
         def reconnect() -> None:
@@ -1535,7 +1611,12 @@ class MuseGateway(MuseClient):
                 # users choose from, carries the scope ("destination") needed to submit it.
                 # The detail stays the authority on which kinds are allowed and the revision.
                 listed = _object(gw.call_json("egress.approvals", body={}, timeout=READ_TIMEOUT))
-                rows = listed.get("pending_approvals") or listed.get("pending") or []
+                rows = (
+                    listed.get("pending_approvals")
+                    or listed.get("pending")
+                    or listed.get("approvals")
+                    or []
+                )
                 same = [
                     item
                     for item in (rows if isinstance(rows, list) else [])

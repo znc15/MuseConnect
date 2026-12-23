@@ -248,8 +248,10 @@
   padding: 21px 23px 0;
   overflow: hidden;
 }
-.gateway-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.gateway-head { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; min-width: 0; }
 .gateway-head h2 { font-size: 16px; letter-spacing: -0.018em; font-weight: 770; line-height: 1.3; }
+.gateway-reconnect { margin-left: auto; background: var(--accent-4); border-color: var(--accent-7); color: var(--accent-12); }
+.gateway-reconnect:hover:not(:disabled) { background: var(--accent-5); }
 .gateway-icon { display: grid; place-items: center; width: 42px; height: 42px; flex: none; color: var(--accent-12); background: var(--accent-4); border: 0.5px solid var(--accent-6); border-radius: var(--radius-xl); }
 .gateway-status-line { display: flex; align-items: center; gap: 7px; margin-top: 5px; color: var(--accent-12); font-size: 12px; font-weight: 600; }
 .gateway-led { width: 7px; height: 7px; border-radius: var(--radius-xl); background: var(--warning); }
@@ -270,7 +272,9 @@
 .map-port[data-online="true"] { fill: var(--success); stroke: var(--accent-3); }
 .gateway-error { display: flex; gap: 8px; margin: 0 0 12px; color: var(--destructive); font-size: 14px; overflow-wrap: anywhere; }
 .gateway-error svg { flex: none; margin-top: 1px; }
-.gateway-foot { display: flex; align-items: center; justify-content: space-between; padding: 10px 0 11px; border-top: 0.5px solid var(--accent-6); color: var(--neutral-11); font-size: 12px; }
+.gateway-foot { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 10px 0 11px; border-top: 0.5px solid var(--accent-6); color: var(--neutral-11); font-size: 12px; }
+.gateway-foot-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
+.gateway-foot-reconnects { color: var(--accent-11); font-weight: 600; }
 .gateway-foot time { font-family: var(--font-mono); color: var(--accent-12); }
 .overview-channels { display: grid; gap: 10px; margin-top: 16px; }
 .overview-channels-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }

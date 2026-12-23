@@ -177,6 +177,7 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     accountAction: (id: string, action: AccountAction, body: object = {}) =>
       post<AccountResponse>(`/api/accounts/${encodeURIComponent(id)}/${action}`, body),
     status: (signal?: AbortSignal) => get<Status>("/api/status", signal),
+    reconnectGateway: () => post<{ ok: boolean; gateway: GatewayStatus }>("/api/gateway/reconnect", {}),
     getSettings: (signal?: AbortSignal) => get<SettingsView>("/api/settings", signal),
     updateSettings: (patch: Record<string, unknown>) => put<SettingsUpdateResponse>("/api/settings", patch),
     resetSettings: (section?: string) => post<SettingsUpdateResponse>("/api/settings/reset", section === undefined ? {} : { section }),

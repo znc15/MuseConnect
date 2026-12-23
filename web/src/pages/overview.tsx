@@ -9,7 +9,7 @@ import { quotaStale, remaining, type Accounts } from "@/components/console/accou
 import { useResource, type Resource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import { channelLabel, channelState, imChannels, imPlatforms } from "@/lib/channels";
-import type { ChannelStatus, GatewayStatus, ImChannel, MuseAccount, Status } from "@/lib/contracts";
+import type { ChannelStatus, GatewayStatus, ImChannel, MuseAccount, Status, StatusWatcher } from "@/lib/contracts";
 import { cookieStatus, stampLabel, timeLabel } from "@/lib/presentation";
 import { ttsProviderLabels } from "@/lib/settings-fields";
 
@@ -41,10 +41,14 @@ function SignalMap({ connected, channels }: { connected: boolean; channels: Chan
   );
 }
 
-function Gateway({ gateway, channels, account, manage }: {
-  gateway: GatewayStatus; channels: ChannelStatuses; account?: MuseAccount; manage: () => void;
+function Gateway({ gateway, watcher, channels, account, manage, reconnecting, onReconnect }: {
+  gateway: GatewayStatus; watcher?: StatusWatcher; channels: ChannelStatuses; account?: MuseAccount;
+  manage: () => void; reconnecting: boolean; onReconnect: () => void;
 }) {
   const cookie = cookieStatus(gateway);
+  const watcherError = watcher?.last_error && watcher.last_error !== gateway.last_error
+    ? watcher.last_error : null;
+  const reconnectCount = gateway.reconnect_count ?? 0;
   return (
     <section className="gateway-panel" aria-labelledby="gateway-title">
       <div className="gateway-head">
@@ -57,6 +61,17 @@ function Gateway({ gateway, channels, account, manage }: {
             {gateway.mock_mode && <span className="gateway-mode">Mock</span>}
           </div>
         </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="action-button gateway-reconnect"
+          disabled={reconnecting || !gateway.cookie_present}
+          aria-busy={reconnecting}
+          onClick={onReconnect}
+        >
+          <RefreshCw size={14} className={reconnecting ? "motion-safe:animate-spin" : ""} aria-hidden="true" />
+          {reconnecting ? "重连中…" : "重新连接"}
+        </Button>
       </div>
       <div className="gateway-main">
         <dl className="gateway-data">
@@ -68,6 +83,7 @@ function Gateway({ gateway, channels, account, manage }: {
         <SignalMap connected={gateway.connected} channels={channels} />
       </div>
       {gateway.last_error && <div className="gateway-error" role="alert"><CircleAlert size={16} />{gateway.last_error}</div>}
+      {watcherError && <div className="gateway-error" role="alert"><CircleAlert size={16} />主动轮询异常：{watcherError}</div>}
       {account?.quota && <button type="button" className="gateway-quota" onClick={manage}>
         <span>{gateway.mock_mode ? "模拟周额度" : "本周剩余"}{quotaStale(account) ? "（上次）" : ""}</span>
         <span className="quota-track"><span style={{ width: `${account.quota.remaining_percent}%` }} /></span>
@@ -77,10 +93,24 @@ function Gateway({ gateway, channels, account, manage }: {
         周额度读取失败，查看详情
       </button>}
       <div className="gateway-foot">
-        <span>上次检查</span>
-        {gateway.last_checked_at
-          ? <time dateTime={gateway.last_checked_at} title={stampLabel(gateway.last_checked_at)}>{timeLabel(gateway.last_checked_at)}</time>
-          : <span>尚未检查</span>}
+        <div className="gateway-foot-meta">
+          <span>
+            上次检查{" "}
+            {gateway.last_checked_at
+              ? <time dateTime={gateway.last_checked_at} title={stampLabel(gateway.last_checked_at)}>{timeLabel(gateway.last_checked_at)}</time>
+              : "尚未检查"}
+          </span>
+          {watcher?.last_poll_at && <span>
+            主动轮询{" "}
+            <time dateTime={watcher.last_poll_at} title={stampLabel(watcher.last_poll_at)}>{timeLabel(watcher.last_poll_at)}</time>
+          </span>}
+        </div>
+        {reconnectCount > 0 && <span
+          className="gateway-foot-reconnects"
+          title={gateway.last_reconnect_at ? `最近重连：${stampLabel(gateway.last_reconnect_at)}` : undefined}
+        >
+          已重连 {reconnectCount} 次
+        </span>}
       </div>
     </section>
   );
@@ -239,6 +269,7 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
 }) {
   const account = accounts.current;
   const [triggering, setTriggering] = useState<"proactive" | "approval" | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const data = status.data;
   const channels = new Map(data?.channels.map((channel) => [channel.channel, channel]));
   // Status lists registered adapters; settings also report platforms with no adapter running.
@@ -254,6 +285,25 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
     void status.refresh();
     if (account?.cookie_present) void accounts.quota(account.id);
     if (missing.length) void settings.refresh();
+  }
+
+  async function reconnect() {
+    if (reconnecting) return;
+    setReconnecting(true);
+    try {
+      const result = await api.reconnectGateway();
+      notify({
+        title: result.ok ? "Muse 网关已重新连接" : "重连未完成",
+        description: result.ok ? undefined : result.gateway.last_error || "请检查网络或重新登录。",
+        status: result.ok ? "success" : "error",
+      });
+      await status.refresh();
+    } catch (error) {
+      notify({ title: "重连网关失败", description: errorText(error), status: "error" });
+      void status.refresh();
+    } finally {
+      setReconnecting(false);
+    }
   }
 
   async function trigger(kind: "proactive" | "approval") {
@@ -282,7 +332,15 @@ export function OverviewPage({ status, api, notify, go, accounts }: {
       {!!status.error && <Trouble retry={() => void status.refresh()}>{errorText(status.error, "读取网关状态失败。")}</Trouble>}
       {!data && status.loading && <Busy>正在读取网关状态</Busy>}
       {data && <>
-        <Gateway gateway={data.gateway} channels={channels} account={account} manage={() => go("cookie")} />
+        <Gateway
+          gateway={data.gateway}
+          watcher={data.watcher}
+          channels={channels}
+          account={account}
+          manage={() => go("cookie")}
+          reconnecting={reconnecting}
+          onReconnect={() => void reconnect()}
+        />
         <ImOverview channels={channels} api={api} notify={notify} go={go} />
         <Capabilities status={data} go={go} />
         {data.mock_mode && (

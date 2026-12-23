@@ -86,6 +86,7 @@ def _preview_png() -> bytes:
 class MockMuseGateway(MuseClient):
     def __init__(self, settings: Settings, *, profile_id: str = "") -> None:
         self.settings = settings
+        now = utc_now()
         self._status = GatewayStatus(
             connected=True,
             authenticated=True,
@@ -93,7 +94,8 @@ class MockMuseGateway(MuseClient):
             cookie_present=True,
             vm_id=f"vm-mock-{profile_id}" if profile_id else "vm-mock-01",
             identity=f"demo-{profile_id[:6]}@muse.ai" if profile_id else "demo@muse.ai",
-            last_checked_at=utc_now(),
+            last_checked_at=now,
+            connected_at=now,
         )
         self._seq = 0
         demo_session_id = "mock-research"
@@ -147,12 +149,31 @@ class MockMuseGateway(MuseClient):
         return msg
 
     async def connect(self) -> GatewayStatus:
+        now = utc_now()
         self._status.connected = self._status.authenticated = True
-        self._status.last_checked_at = utc_now()
+        self._status.last_error = None
+        self._status.last_checked_at = now
+        if self._status.connected_at is None:
+            self._status.connected_at = now
         return self._status.model_copy()
 
     async def close(self) -> None:
         self._status.connected = self._status.authenticated = False
+
+    async def reconnect(self) -> GatewayStatus:
+        now = utc_now()
+        self._status = self._status.model_copy(
+            update={
+                "connected": True,
+                "authenticated": True,
+                "last_error": None,
+                "last_checked_at": now,
+                "connected_at": now,
+                "last_reconnect_at": now,
+                "reconnect_count": self._status.reconnect_count + 1,
+            }
+        )
+        return self._status.model_copy()
 
     async def get_status(self, refresh: bool = False) -> GatewayStatus:
         return await self.connect() if refresh else self._status.model_copy()

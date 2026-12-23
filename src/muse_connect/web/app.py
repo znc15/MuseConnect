@@ -553,6 +553,8 @@ def create_app(
                 path = request.url.path
                 if path.endswith("/decide"):
                     code = "APPROVAL_DECIDE_FAILED"
+                elif path == "/api/gateway/reconnect":
+                    code = "GATEWAY_RECONNECT_FAILED"
                 elif path == "/api/chat/send":
                     code = "CHAT_SEND_FAILED"
                 elif path == "/api/chats/messages":
@@ -898,10 +900,24 @@ def create_app(
                     pending = len(await context.muse.list_pending_approvals())
                 except MuseError:
                     pending = None
+        watcher = context.watcher
+        last_poll_at = getattr(watcher, "last_poll_at", None)
         return {
             "version": __version__,
             "mock_mode": settings.muse_connect_mock,
             "gateway": gateway,
+            "watcher": {
+                "poll_interval_sec": getattr(
+                    watcher, "poll_interval", settings.muse_watch_interval_sec
+                ),
+                "last_poll_at": (
+                    last_poll_at.isoformat().replace("+00:00", "Z") if last_poll_at else None
+                ),
+                "last_error": getattr(watcher, "last_error", None),
+                "watched_sessions": getattr(watcher, "watched_sessions_count", 0),
+                "forwarded_count": getattr(watcher, "forwarded_count", 0),
+                "consecutive_failures": getattr(watcher, "_failures", 0),
+            },
             "channels": channel_statuses(),
             "media": media_status(),
             "push_targets": push_manager.config.channels,
@@ -915,6 +931,24 @@ def create_app(
             ),
             "active_bindings_count": len(await context.store.list_bindings()),
         }
+
+    @api.post("/gateway/reconnect")
+    async def reconnect_gateway(
+        request: Request,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
+        gateway = await context.muse.reconnect()
+        if gateway.authenticated:
+            accounts.mark_authenticated(account_id(request))
+            if wake := getattr(context.watcher, "wake", None):
+                wake()
+            await context.store.record_activity(
+                level="success",
+                kind="network",
+                title="已手动重连 Muse 网关",
+                channel="web",
+            )
+        return {"ok": gateway.connected and gateway.authenticated, "gateway": gateway}
 
     @api.get("/settings")
     async def get_settings() -> dict[str, Any]:

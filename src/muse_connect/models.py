@@ -291,6 +291,9 @@ class GatewayStatus(BaseModel):
     last_error: str | None = None
     cookie_present: bool = False
     last_checked_at: datetime | None = None
+    connected_at: datetime | None = None
+    last_reconnect_at: datetime | None = None
+    reconnect_count: int = 0
 
 
 class ActivityEvent(BaseModel):

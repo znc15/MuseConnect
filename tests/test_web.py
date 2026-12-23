@@ -138,6 +138,7 @@ def test_health_and_verify_contract(web: tuple[TestClient, AppContext]) -> None:
     ("method", "url", "body"),
     [
         ("GET", "/api/status", None),
+        ("POST", "/api/gateway/reconnect", {}),
         ("POST", "/api/cookie", {"cookie": "anything"}),
         ("GET", "/api/chats", None),
         ("POST", "/api/chats", {"title": "新对话"}),
@@ -245,6 +246,14 @@ def test_status_reports_live_config_pending_approvals_and_bindings(
         "version": __version__,
         "mock_mode": True,
         "gateway": context.muse.status_value.model_dump(mode="json"),
+        "watcher": {
+            "poll_interval_sec": 2.5,
+            "last_poll_at": None,
+            "last_error": None,
+            "watched_sessions": 0,
+            "forwarded_count": 0,
+            "consecutive_failures": 0,
+        },
         "channels": [
             {"channel": "qq", "enabled": True, "connected": True, "detail": "Ready", "extra": {}},
             {
@@ -791,3 +800,67 @@ def test_cli_run_login_status_and_doctor_use_correct_settings(
         for check in ("Python", "muse-cli", "ffmpeg", "Cookie 文件", "代理", "QQ", "Telegram")
     )
     assert "user:secret" not in output
+
+
+def test_gateway_reconnect_endpoint_and_status_watcher_telemetry(
+    web: tuple[TestClient, AppContext],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, context = web
+    wakes = 0
+
+    def wake() -> None:
+        nonlocal wakes
+        wakes += 1
+
+    context.watcher.wake = wake
+    context.watcher.last_poll_at = datetime(2026, 12, 23, 8, 30, tzinfo=UTC)
+    context.watcher.last_error = None
+    context.watcher.watched_sessions_count = 3
+    context.watcher.forwarded_count = 5
+
+    status_resp = client.get("/api/status", headers=_HEADERS)
+    assert status_resp.status_code == 200
+    status_data = status_resp.json()
+    assert status_data["watcher"] == {
+        "poll_interval_sec": 2.5,
+        "last_poll_at": "2026-12-23T08:30:00Z",
+        "last_error": None,
+        "watched_sessions": 3,
+        "forwarded_count": 5,
+        "consecutive_failures": 0,
+    }
+
+    reconnected_status = GatewayStatus(
+        connected=True,
+        authenticated=True,
+        cookie_present=True,
+        vm_id="vm-demo",
+        identity="demo@muse.ai",
+        reconnect_count=1,
+    )
+
+    async def fake_reconnect() -> GatewayStatus:
+        return reconnected_status
+
+    monkeypatch.setattr(context.muse, "reconnect", fake_reconnect)
+    ok = client.post("/api/gateway/reconnect", headers=_HEADERS, json={})
+    assert ok.status_code == 200
+    assert ok.json()["ok"] is True
+    assert ok.json()["gateway"]["reconnect_count"] == 1
+    assert wakes == 1
+
+    activities = client.get("/api/activities", headers=_HEADERS).json()["activities"]
+    assert any(item["title"] == "已手动重连 Muse 网关" for item in activities)
+
+    async def auth_fail() -> GatewayStatus:
+        raise MuseAuthError("expired")
+
+    monkeypatch.setattr(context.muse, "reconnect", auth_fail)
+    assert client.post("/api/gateway/reconnect", headers=_HEADERS, json={}).status_code == 401
+
+    async def gateway_fail() -> GatewayStatus:
+        raise MuseGatewayError("502")
+
+    monkeypatch.setattr(context.muse, "reconnect", gateway_fail)
+    assert client.post("/api/gateway/reconnect", headers=_HEADERS, json={}).status_code == 502

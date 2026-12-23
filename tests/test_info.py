@@ -984,7 +984,11 @@ def test_info_upload_files_endpoint_uploads_and_lists_workspace_files(info_api):
     assert "report.pdf" in listed_names and "notes.txt" in listed_names
 
 
-async def test_gateway_transient_502_closes_stale_socket_and_retries_once(settings, monkeypatch):
+async def test_gateway_transient_502_closes_stale_socket_and_retries_once(
+    settings, monkeypatch, caplog
+):
+    import logging
+
     from tests.test_muse import Wire
 
     wires: list[Wire] = []
@@ -1002,6 +1006,7 @@ async def test_gateway_transient_502_closes_stale_socket_and_retries_once(settin
     try:
         await gateway.connect()
         assert len(wires) == 1
+        assert (await gateway.get_status()).connected_at is not None
 
         def stale_502(method, **kwargs):
             if method == "tasks.list":
@@ -1009,18 +1014,33 @@ async def test_gateway_transient_502_closes_stale_socket_and_retries_once(settin
             return wires[0].respond(method, **kwargs)
 
         wires[0].call_json.side_effect = stale_502
-        tasks = await gateway.list_tasks()
+        with caplog.at_level(logging.INFO, logger="muse_connect.muse.gateway"):
+            tasks = await gateway.list_tasks()
         assert [t.task_id for t in tasks] == ["daily"]
         assert len(wires) == 2
         wires[0].close.assert_called_once()
-        assert (await gateway.get_status()).connected is True
+        status = await gateway.get_status()
+        assert status.connected is True
+        assert status.reconnect_count == 1
+        assert status.last_reconnect_at is not None
+        assert any(
+            r.levelno == logging.INFO and "已自动重连并恢复" in r.message for r in caplog.records
+        )
+        assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+
+        # Manual reconnect closes the live socket and opens a fresh one.
+        reconnected = await gateway.reconnect()
+        assert len(wires) == 3
+        wires[1].close.assert_called_once()
+        assert reconnected.connected is True
+        assert reconnected.reconnect_count == 2
 
         def persistent_502(method, **kwargs):
             if method == "tasks.list":
                 raise sdk.GatewayError(502, "still waking")
             return wires[-1].respond(method, **kwargs)
 
-        wires[1].call_json.side_effect = persistent_502
+        wires[2].call_json.side_effect = persistent_502
 
         def open_failing_wire(*_args, **_kwargs):
             w = open_wire()
@@ -1028,12 +1048,60 @@ async def test_gateway_transient_502_closes_stale_socket_and_retries_once(settin
             return w
 
         monkeypatch.setattr(sdk, "Gateway", open_failing_wire)
-        with pytest.raises(MuseGatewayError):
+        caplog.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger="muse_connect.muse.gateway"),
+            pytest.raises(MuseGatewayError),
+        ):
             await gateway.list_tasks()
-        assert len(wires) == 3
-        wires[1].close.assert_called_once()
+        assert len(wires) == 4
         wires[2].close.assert_called_once()
+        wires[3].close.assert_called_once()
         assert gateway._gateway is None
         assert gateway._status.connected is False
+        assert any("重连后重试仍失败" in r.message for r in caplog.records)
+    finally:
+        await gateway.close()
+
+
+async def test_gateway_in_tunnel_502_triggers_best_effort_vm_wake(settings, monkeypatch):
+    from muse_connect.muse import gateway as gateway_module
+    from tests.test_muse import Wire
+
+    class RealShapeWire(Wire, gateway_module._SDK_GATEWAY_CLASS):
+        def __init__(self) -> None:
+            Wire.__init__(self)
+
+    woken: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(sdk, "Gateway", lambda *_a, **_kw: RealShapeWire())
+    monkeypatch.setattr(sdk, "fetch_access_token", lambda cookies: f"at:{cookies}")
+    monkeypatch.setattr(
+        sdk,
+        "wake_vm",
+        lambda cookies, access_token, vm_id: woken.append((vm_id, access_token, cookies))
+        or (200, {"ok": True}),
+    )
+    settings.cookies_file.parent.mkdir(parents=True, exist_ok=True)
+    settings.cookies_file.write_text('{"hatch_sess": "token"}', encoding="utf-8")
+    gateway = MuseGateway(settings)
+    try:
+        await gateway.connect()
+        assert gateway._gateway is not None
+        gateway._gateway.call_json.side_effect = sdk.GatewayError(502, "vm daemon sleeping")
+
+        def open_502(*_a, **_kw):
+            w = RealShapeWire()
+            w.call_json.side_effect = lambda method, **kw: (
+                (_ for _ in ()).throw(sdk.GatewayError(502, "still waking"))
+                if method == "tasks.list"
+                else w.respond(method, **kw)
+            )
+            return w
+
+        monkeypatch.setattr(sdk, "Gateway", open_502)
+        with pytest.raises(MuseGatewayError):
+            await gateway.list_tasks()
+        assert len(woken) == 1
+        assert woken[0][0] == "vm-unit-test"
     finally:
         await gateway.close()
