@@ -376,6 +376,16 @@ def _card(
         elements.append(
             {"tag": "markdown", "content": "也可以直接打字回复。", "text_size": "notation"}
         )
+    elif options and options[0]["callback_data"].startswith("approve:"):
+        approval_id = options[0]["callback_data"].split(":", 2)[1]
+        if approval_id:
+            elements.append(
+                {
+                    "tag": "markdown",
+                    "content": f"若按钮未响应，可回复 `/approve {approval_id} allow_once` 或 `deny`。",
+                    "text_size": "notation",
+                }
+            )
     card: dict[str, Any] = {
         "schema": "2.0",
         "config": {"update_multi": True, "enable_forward": False},

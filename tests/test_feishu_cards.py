@@ -153,6 +153,9 @@ async def test_approval_card_click_settles_once(rig: Any) -> None:
         "拒绝",
     ]
     assert "confirm" in always and "confirm" not in allow and deny["type"] == "danger"
+    notation = card["body"]["elements"][-1]
+    assert notation["tag"] == "markdown" and notation["text_size"] == "notation"
+    assert f"/approve {approval.approval_id}" in notation["content"]
 
     assert (await click(_click(deny, "om_1")))["toast"]["type"] == "info"
     assert muse._approvals[approval.approval_id].status == "denied"
