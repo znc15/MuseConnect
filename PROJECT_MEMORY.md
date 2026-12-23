@@ -1,5 +1,16 @@
 # MuseConnect 项目接续
 
+## 2026-12-23 处理 GitHub PR #9（飞书交互卡片）与 Issue #10（502 自愈、连接状态与手动重连）
+
+- **PR #9 审查合入与补齐（`channels/feishu.py`、`channels/base.py`、`core/router.py`、`muse/approvals.py`、`muse/gateway.py`、`tests/test_feishu_cards.py`）**：
+  - 核对飞书官方 `lark-oapi` 长连接 PBBP2 协议与代码逻辑：PR #9 将飞书审批与 Muse 选项组件升级为 JSON 2.0 交互卡片，长连接与 Webhook 均接入 `card.action.trigger` 回调、toast 应答与失败降级，并将 `/pick` 批次号改为随机值、按原 Muse 会话回投选项，修复 `egress.approval` 缺失范围字段导致「始终允许此站点」提交失败的问题。
+  - 本地 `--no-ff` 合入 `main`（保留作者 5 笔提交），补充两处细节：待处理飞书审批卡底部增加 `notation` 提示（展示 `/approve <id> allow_once` 或 `deny` 命令，兼容尚未订阅 `card.action.trigger` 的升级用户，结单后自动移除）；`decide_approval` 补查列表的 `approvals` 键。
+- **Issue #10 根因核查与修复（`muse/gateway.py`、`muse/base.py`、`muse/mock.py`、`models.py`、`web/app.py`、`web/accounts.py`、`web/src/pages/overview.tsx`、`web/src/pages/push.tsx`、`web/src/lib/contracts.ts`、`web/src/lib/api.ts`、`web/src/styles/console.css`）**：
+  - 核查上游 `muse-cli`（0.3.33 至 0.3.35）源码差异，确认 `gateway.py` 与 `routes.json` 无协议变更；日志 `Muse 读取主动消息遇到失效连接（HTTP 502），正在重连后重试一次。` 仅在复用已有 Noise WebSocket 连接（`reused=True`）时触发，属于上游 `hatch.metaaivm.com` / 个人 VM 隧道周期性返回 502 后的自动重连。此前重连成功不记日志导致日志持续呈现告警，且对已建立 WS（101）后隧道内持续 502 未触发 `wake_vm`。
+  - 改进 `_on_gateway`：重连恢复后以 `INFO` 记录「已自动重连并恢复」并累计 `reconnect_count` 与 `last_reconnect_at`；仅在重连失败时记 `WARNING`，并对真实 SDK 隧道内持续 502/503/504 触发尽力而为的 `wake_vm`；新增 `MuseClient.reconnect()` 与多账号隔离的 `POST /api/gateway/reconnect`（唤醒对应账号 watcher 并写入活动日志）；`GET /api/status` 增加 `watcher` 轮询状态与 `gateway` 重连遥测。
+  - 控制台总览卡片与主动推送页新增「重新连接 / 重连网关」按钮，总览页脚展示「上次检查」「主动轮询」与「已重连 N 次」。
+- **验证与当前状态**：`uv run ruff check src tests` 0 错误；全量 pytest **1,409 通过 / 1 跳过**；前端 `npm run typecheck`、`npm run test` **32 项通过**、`npm run build` 全绿；隔离 Mock 实例（127.0.0.1:18766）浏览器实测桌面亮色、390px 移动端及 `/push` 页面，点击「重新连接」正常弹出成功提示并更新计数，0 水平溢出，控制台 0 报错。已在本地 `main` 提交，待确认后推送远端（自动关闭并标记 PR #9 为 Merged）、回复 Issue #10 及决定是否发布 `v0.11.7`。
+
 ## 2026-12-21 v0.11.6 Muse 安全凭据卡片支持（对话内联输入与审批凭据选择）
 
 - **上游协议与后端实现（`muse/credentials.py`、`models.py`、`muse/gateway.py`、`muse/base.py`、`muse/mock.py`、`web/app.py`、`web/diagnostics.py`、`core/router.py`）**：
