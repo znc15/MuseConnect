@@ -1,6 +1,6 @@
 # MuseConnect 项目接续
 
-## 2026-12-25 修复 Issue #10 根本诱因：流式草稿永久阻塞读取游标与无界历史回溯
+## 2026-12-25 v0.11.8 修复 Issue #10 根本诱因：流式草稿永久阻塞读取游标与无界历史回溯
 
 - **根因定位**：根据 Issue #10 上报者实测反馈，`muse:main_last_seq` 曾停在 `46822`（而最新事件已到 `53388`），导致主动推送持续 6 天无法读取新消息。核心缺陷有两处：
   1. `MuseGateway._poll_session_events` 遇到 `status=None` 的流式草稿时直接 `break` 停住 `safe_cursor`，若该草稿因对话中断或压缩永远不再落盘完成态，游标会永久卡死（重启容器后仍加载同一旧游标继续卡死）。
@@ -10,7 +10,7 @@
   - `MuseGateway._poll_session_events` 为流式草稿增加双重超时跳过机制：观察静默超时（`_DRAFT_STALE_TIMEOUT_SEC = 180s`，文本/更新时间/附件变化即重置计时，不误杀正常流式输出）与同会话服务端时间戳差跳过（`_DRAFT_GAP_TIMEOUT_MS = 300_000ms`，重启后遇到比最新事件早 5 分钟以上的遗留草稿立即跳过，无时钟偏移风险）；同时对向后翻页设置上限（`_MAX_POLL_PAGES = 20`，约 1,000 条），超限时自动将游标快进至最新位置（若最新事件恰为活跃草稿则停在前一位），避免重启或长期离线后积压刷屏或死循环翻页。
   - `MuseWatcher._poll_session` 累计 `skipped_drafts_count`、追踪 `_in_flight_since`，在跳过超时草稿或自动快进游标时写入告警活动日志（`WATCH_DRAFT_SKIPPED`、`WATCH_CURSOR_FAST_FORWARDED`）；`GET /api/status` 与 `web/diagnostics.py` 新增 `main_cursor` / `main_last_seq`、`has_in_flight`、`skipped_drafts_count` 及对应标题/事件码白名单。
 - **前端展示（`web/src/lib/contracts.ts`、`web/src/pages/overview.tsx`）**：总览页网关卡片页脚新增「主对话游标 `#N`」显示。
-- **验证与状态**：`uv run ruff check src tests` 0 错误；全量 pytest **1,412 通过 / 1 跳过**（`tests/test_watcher_proactive.py` 新增 3 项专项回归覆盖流式增长重置计时、3 分钟超时跳过、5 分钟时间戳差重启即跳与 20 页快进含尾部活跃草稿，`tests/test_web.py` 同步校验 `/api/status`）；前端 `tsc --noEmit`、`npm run test` **32 项通过**与 Vite 构建全绿；隔离 Mock 实例（127.0.0.1:18768）验证 `/api/status` 返回 `main_cursor: 1` 等新字段（Chrome 远程调试未授权，未做可视化截图复核）。已本地提交至 `main`，待确认后推送、决定是否发版 `v0.11.8` 及回复关闭 Issue #10。
+- **验证与发布**：`uv run ruff check src tests` 0 错误；全量 pytest **1,412 通过 / 1 跳过**（`tests/test_watcher_proactive.py` 新增 3 项专项回归覆盖流式增长重置计时、3 分钟超时跳过、5 分钟时间戳差重启即跳与 20 页快进含尾部活跃草稿，`tests/test_web.py` 同步校验 `/api/status`）；前端 `tsc --noEmit`、`npm run test` **32 项通过**与 Vite 构建全绿；隔离 Mock 实例（127.0.0.1:18768）验证 `/api/status` 返回 `main_cursor: 1` 等新字段（Chrome 远程调试未授权，未做可视化截图复核）。已升级至 `v0.11.8`，推送 `main` 并打标签 `v0.11.8`（[v0.11.8 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.8)），回复并关闭 Issue #10。
 
 ## 2026-12-23 v0.11.7 合入 PR #9（飞书交互卡片）并修复 Issue #10（502 自愈、连接状态与手动重连）
 
