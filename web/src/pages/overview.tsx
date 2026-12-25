@@ -104,6 +104,9 @@ function Gateway({ gateway, watcher, channels, account, manage, reconnecting, on
             主动轮询{" "}
             <time dateTime={watcher.last_poll_at} title={stampLabel(watcher.last_poll_at)}>{timeLabel(watcher.last_poll_at)}</time>
           </span>}
+          {watcher?.main_cursor != null && <span>
+            主对话游标 <span className="technical">#{watcher.main_cursor}</span>
+          </span>}
         </div>
         {reconnectCount > 0 && <span
           className="gateway-foot-reconnects"

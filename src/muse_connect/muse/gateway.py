@@ -103,6 +103,9 @@ _PROXY_ENV = tuple(
 _NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
 _POLL_INTERVAL = 0.5
 _PAGE_SIZE = 50
+_MAX_POLL_PAGES = 20  # Cap backward chat.history scan per poll (~1,000 events).
+_DRAFT_STALE_TIMEOUT_SEC = 180.0  # Skip an unchanged streaming draft after 3 minutes.
+_DRAFT_GAP_TIMEOUT_MS = 300_000  # Skip an older draft once newer events are >= 5 min ahead.
 _MAX_INTERJECTION_EXTENSION_SEC = 240.0
 _NOISE_MAX_CHUNK = 65489
 _NOISE_MAX_CHUNKS = 256
@@ -111,6 +114,7 @@ _MAIL_DISABLED_CODES = ("email_not_enabled", "email_upstream_rejected", "emailMa
 _TRANSIENT_GATEWAY_STATUSES = frozenset({-1, 502, 503, 504})
 _GATEWAY_HTTP_5XX = frozenset({502, 503, 504})
 _SDK_GATEWAY_CLASS = sdk.Gateway
+_monotonic = time.monotonic
 _T = TypeVar("_T")
 
 
@@ -294,6 +298,19 @@ def _time_ms(value: Any) -> datetime | None:
         with suppress(ValueError, OverflowError, OSError):
             return datetime.fromtimestamp(value / 1000, tz=UTC)
     return None
+
+
+def _event_timestamp_ms(event: dict[str, Any]) -> int:
+    payload = _object(event.get("payload"))
+    for candidate in (
+        payload.get("display_text_updated_at_ms"),
+        event.get("display_text_updated_at_ms"),
+        event.get("occurred_at_ms"),
+    ):
+        value = _int(candidate)
+        if value > 0:
+            return value
+    return 0
 
 
 def _role(event: dict[str, Any]) -> Literal["user", "assistant", "system"] | None:
@@ -520,6 +537,9 @@ class MuseGateway(MuseClient):
         self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
         self._turns: dict[str | None, _ActiveTurn] = {}
         self._followups = ReplyWindows()
+        self._draft_seen: OrderedDict[
+            tuple[str | None, int], tuple[tuple[str, str, int, int], float]
+        ] = OrderedDict()
         self._gateway: sdk.Gateway | None = None
         self._gateway_proxy: str | None = None
         self._quota_login: tuple[str, str] | None = None
@@ -660,6 +680,7 @@ class MuseGateway(MuseClient):
     ) -> GatewayStatus:
         if self._status.vm_id != gw.vm_id:
             self._followups = ReplyWindows()
+            self._draft_seen.clear()
         self._close_sync()
         self._gateway = gw
         self.login_expired = False
@@ -1442,6 +1463,54 @@ class MuseGateway(MuseClient):
             session_id, after_seq, include_quoted=include_quoted, stop_at_draft=True
         )
 
+    def _is_stale_draft(
+        self,
+        session_id: str | None,
+        seq: int,
+        event: dict[str, Any],
+        *,
+        latest_ts_ms: int,
+        now: float,
+    ) -> bool:
+        """True when a streaming draft has stalled or belongs to an earlier abandoned turn."""
+        draft_ts_ms = _event_timestamp_ms(event)
+        if (
+            draft_ts_ms > 0
+            and latest_ts_ms > draft_ts_ms
+            and latest_ts_ms - draft_ts_ms >= _DRAFT_GAP_TIMEOUT_MS
+        ):
+            self._draft_seen.pop((session_id, seq), None)
+            return True
+        fingerprint = (
+            _message_id(event),
+            _event_text(event),
+            draft_ts_ms,
+            len(attachment_resources(event)),
+        )
+        key = (session_id, seq)
+        seen = self._draft_seen.get(key)
+        if seen is None or seen[0] != fingerprint:
+            self._draft_seen[key] = (fingerprint, now)
+            self._draft_seen.move_to_end(key)
+            while len(self._draft_seen) > 256:
+                self._draft_seen.popitem(last=False)
+            return False
+        if now - seen[1] >= _DRAFT_STALE_TIMEOUT_SEC:
+            self._draft_seen.pop(key, None)
+            return True
+        return False
+
+    def _prune_drafts(
+        self, session_id: str | None, safe_cursor: int, pending: dict[int, dict[str, Any]]
+    ) -> None:
+        stale_keys = [
+            key
+            for key in self._draft_seen
+            if key[0] == session_id and (key[1] <= safe_cursor or key[1] not in pending)
+        ]
+        for key in stale_keys:
+            self._draft_seen.pop(key, None)
+
     async def _poll_session_events(
         self,
         session_id: str | None,
@@ -1452,27 +1521,61 @@ class MuseGateway(MuseClient):
     ) -> PollEventsResult:
         before = None
         pending: dict[int, dict[str, Any]] = {}
+        pages = 0
+        truncated_history = False
         while True:
             events, more = await self._rpc(
                 "读取主动消息",
                 lambda gw, page=before: _history_page(gw, session_id, _PAGE_SIZE, before_seq=page),
                 retry_transient=True,
             )
+            pages += 1
             pending.update((_seq(event), event) for event in events if _seq(event) > after_seq)
             if not events or not more:
                 break
             oldest = _seq(events[0])
             if oldest <= after_seq or (before is not None and oldest >= before):
                 break
+            if pages >= _MAX_POLL_PAGES:
+                if oldest > after_seq + 1:
+                    truncated_history = True
+                break
             before = oldest
 
         messages = []
         safe_cursor = after_seq
         has_in_flight = False
+        skipped_stale_drafts = 0
+        ordered = sorted(pending.items())
+        if truncated_history and ordered:
+            latest_seq, latest_event = ordered[-1]
+            # If the newest event is currently an active streaming draft, stop one step
+            # before it so the next single-page poll delivers it once it completes.
+            if stop_at_draft and _streaming_draft(latest_event) and latest_seq - 1 > after_seq:
+                fast_cursor = latest_seq - 1
+                in_flight = True
+            else:
+                fast_cursor = latest_seq
+                in_flight = False
+            self._prune_drafts(session_id, fast_cursor, pending)
+            _LOG.warning(
+                "Muse 主动消息游标落后超过 %d 页（session=%s, after_seq=%d -> %d），"
+                "已自动快进至最新位置以避免积压阻塞。",
+                _MAX_POLL_PAGES,
+                session_id or "main",
+                after_seq,
+                fast_cursor,
+            )
+            return PollEventsResult(
+                messages=[],
+                safe_cursor=fast_cursor,
+                has_in_flight=in_flight,
+                truncated_history=True,
+            )
+
         tracking = stop_at_draft and self._followups.active(session_id, after_seq=after_seq)
         # Some streams finish a draft at a later sequence using the same message ID.
         # A superseded draft must not block the cursor forever.
-        ordered = sorted(pending.items())
         completed = {
             mid: seq
             for seq, event in ordered
@@ -1480,6 +1583,8 @@ class MuseGateway(MuseClient):
             and not _commentary(event)
             and (mid := _message_id(event))
         }
+        latest_ts_ms = max((_event_timestamp_ms(event) for _, event in ordered), default=0)
+        now = _monotonic()
         for seq, event in ordered:
             eligible = _role(event) == "assistant"
             window = None
@@ -1502,6 +1607,17 @@ class MuseGateway(MuseClient):
                 if completed.get(_message_id(event), 0) > seq:
                     safe_cursor = seq
                     continue
+                if self._is_stale_draft(
+                    session_id, seq, event, latest_ts_ms=latest_ts_ms, now=now
+                ):
+                    skipped_stale_drafts += 1
+                    _LOG.warning(
+                        "Muse 主动消息跳过超时未完成的流式草稿（session=%s, seq=%d）。",
+                        session_id or "main",
+                        seq,
+                    )
+                    safe_cursor = seq
+                    continue
                 # Keep this sequence and any later events available for the next poll.
                 has_in_flight = True
                 break
@@ -1522,8 +1638,13 @@ class MuseGateway(MuseClient):
                         ).strip()
                     messages.append(message)
             safe_cursor = seq
+        self._prune_drafts(session_id, safe_cursor, pending)
         return PollEventsResult(
-            messages=messages, safe_cursor=safe_cursor, has_in_flight=has_in_flight
+            messages=messages,
+            safe_cursor=safe_cursor,
+            has_in_flight=has_in_flight,
+            skipped_stale_drafts=skipped_stale_drafts,
+            truncated_history=truncated_history,
         )
 
     async def list_pending_approvals(self) -> list[ApprovalRequest]:

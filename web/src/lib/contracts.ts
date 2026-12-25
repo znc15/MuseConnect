@@ -43,6 +43,9 @@ export interface StatusWatcher {
   watched_sessions: number;
   forwarded_count: number;
   consecutive_failures: number;
+  main_cursor?: number | null;
+  has_in_flight?: boolean;
+  skipped_drafts_count?: number;
 }
 
 export interface MuseQuota {

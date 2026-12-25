@@ -454,6 +454,8 @@ class PollEventsResult(BaseModel):
     messages: list[MuseMessage] = Field(default_factory=list)
     safe_cursor: int = 0
     has_in_flight: bool = False
+    skipped_stale_drafts: int = 0
+    truncated_history: bool = False
 
 
 DeployMode = Literal["docker", "git_source", "pip"]

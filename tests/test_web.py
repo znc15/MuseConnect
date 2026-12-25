@@ -253,6 +253,9 @@ def test_status_reports_live_config_pending_approvals_and_bindings(
             "watched_sessions": 0,
             "forwarded_count": 0,
             "consecutive_failures": 0,
+            "main_cursor": None,
+            "has_in_flight": False,
+            "skipped_drafts_count": 0,
         },
         "channels": [
             {"channel": "qq", "enabled": True, "connected": True, "detail": "Ready", "extra": {}},
@@ -818,6 +821,8 @@ def test_gateway_reconnect_endpoint_and_status_watcher_telemetry(
     context.watcher.last_error = None
     context.watcher.watched_sessions_count = 3
     context.watcher.forwarded_count = 5
+    context.watcher.main_last_seq = 53388
+    context.watcher.skipped_drafts_count = 1
 
     status_resp = client.get("/api/status", headers=_HEADERS)
     assert status_resp.status_code == 200
@@ -829,6 +834,9 @@ def test_gateway_reconnect_endpoint_and_status_watcher_telemetry(
         "watched_sessions": 3,
         "forwarded_count": 5,
         "consecutive_failures": 0,
+        "main_cursor": 53388,
+        "has_in_flight": False,
+        "skipped_drafts_count": 1,
     }
 
     reconnected_status = GatewayStatus(

@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from muse_connect.core.diagnostics import failure_fields
 from muse_connect.models import (
@@ -79,6 +79,7 @@ class MuseWatcher:
         self.last_error: str | None = None
         self.watched_sessions_count: int = 1
         self.forwarded_count: int = 0
+        self.skipped_drafts_count: int = 0
         self._should_include_quoted = should_include_quoted
         self._should_watch_bound_sessions = should_watch_bound_sessions
         self._on_bound_session_message = on_bound_session_message
@@ -97,6 +98,7 @@ class MuseWatcher:
         self._stopping = False
         self._bound_tick = 0
         self._session_active: dict[str, datetime] = {}
+        self._in_flight_since: dict[str | None, datetime] = {}
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
@@ -197,6 +199,29 @@ class MuseWatcher:
         result = await self.muse.poll_session_events(sid, cursor, include_quoted=include_quoted)
         prefix = "main" if sid is None else f"session:{sid}"
         safe = result.safe_cursor
+        if result.skipped_stale_drafts:
+            self.skipped_drafts_count += result.skipped_stale_drafts
+            await self._network_event(
+                "已跳过超时未完成的 Muse 草稿",
+                "WATCH_DRAFT_SKIPPED",
+                sid,
+                level="warn",
+                detail=f"已跳过 {result.skipped_stale_drafts} 条超时未完成草稿，游标推进至 #{safe}。",
+                metadata={"count": result.skipped_stale_drafts, "seq": safe},
+            )
+        if result.truncated_history:
+            await self._network_event(
+                "Muse 读取游标已自动快进",
+                "WATCH_CURSOR_FAST_FORWARDED",
+                sid,
+                level="warn",
+                detail=f"历史消息跨度过大，读取游标已从 #{cursor} 同步至 #{safe}。",
+                metadata={"seq": safe},
+            )
+        if result.has_in_flight:
+            self._in_flight_since.setdefault(sid, utc_now())
+        else:
+            self._in_flight_since.pop(sid, None)
         deferred: set[str] = set()
         for msg in sorted(result.messages, key=lambda item: item.seq):
             if msg.seq <= cursor:
@@ -328,16 +353,29 @@ class MuseWatcher:
                 self._session_active[sid] = now
 
     async def _network_event(
-        self, title: str, code: str, sid: str | None = None, error: Exception | None = None
+        self,
+        title: str,
+        code: str,
+        sid: str | None = None,
+        error: Exception | None = None,
+        *,
+        level: Literal["info", "warn", "error", "success"] | None = None,
+        detail: str = "",
+        metadata: dict[str, Any] | None = None,
     ) -> None:
         # A full or temporarily locked database must not stop the polling task.
         with suppress(sqlite3.Error):
             await self.store.record_activity(
-                level="success" if error is None else "warn",
+                level=level or ("success" if error is None else "warn"),
                 kind="network",
                 title=title,
+                detail=detail,
                 session_id=sid,
-                metadata={"code": code, **(failure_fields(error) if error else {})},
+                metadata={
+                    "code": code,
+                    **(failure_fields(error) if error else {}),
+                    **(metadata or {}),
+                },
             )
 
     async def read_approvals(self) -> list[ApprovalRequest]:

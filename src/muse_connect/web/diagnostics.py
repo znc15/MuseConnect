@@ -29,6 +29,9 @@ _TITLES = {
     "Muse 消息轮询已恢复",
     "Muse 子对话轮询失败",
     "Muse 子对话轮询已恢复",
+    "已跳过超时未完成的 Muse 草稿",
+    "Muse 读取游标已自动快进",
+    "已手动重连 Muse 网关",
     "YOLO 模式已自动批准",
     "YOLO 正在等待审批确认",
     "Muse 未提供允许选项",
@@ -103,6 +106,9 @@ _CODES = {
     "WATCH_POLL_RECOVERED",
     "WATCH_SIDE_FAILED",
     "WATCH_SIDE_RECOVERED",
+    "WATCH_DRAFT_SKIPPED",
+    "WATCH_CURSOR_FAST_FORWARDED",
+    "GATEWAY_RECONNECT_FAILED",
     "MUSE_REPLY_TIMEOUT",
     "MUSE_REPLY_OK",
     "MUSE_REQUEST_FAILED",
@@ -225,6 +231,8 @@ async def support_report(
             reply_timeout_sec=context.settings.muse_reply_timeout_sec,
             poll_interval_sec=watcher.poll_interval,
             last_poll_at=getattr(watcher, "last_poll_at", None),
+            main_last_seq=getattr(watcher, "main_last_seq", None),
+            skipped_drafts_count=getattr(watcher, "skipped_drafts_count", 0),
             channels=[
                 {"channel": s.channel.value, "enabled": s.enabled, "connected": s.connected}
                 for s in context.channels.statuses()

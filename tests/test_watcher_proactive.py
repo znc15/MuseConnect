@@ -406,3 +406,116 @@ async def test_poll_now_delta_excludes_forwarding_from_an_in_progress_poll(mock_
         "last_poll_at": watcher.last_poll_at.isoformat(),
         "error": None,
     }
+
+
+async def test_stale_draft_skips_after_unchanged_timeout_and_resets_while_growing(
+    settings, wire, monkeypatch
+):
+    now = [100.0]
+    monkeypatch.setattr(gateway_module, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(gateway_module, "_DRAFT_STALE_TIMEOUT_SEC", 180.0)
+    history = wire.histories[None] = [
+        chat_event(10, "user", "请汇报"),
+        chat_event(11, text="正在整理", status=None),
+        chat_event(12, text="定时提醒", reply_to_message_id="msg-12"),
+    ]
+    gateway = MuseGateway(settings)
+
+    first = await gateway.poll_session_events(None, 10)
+    assert first.has_in_flight and first.safe_cursor == 10 and first.messages == []
+
+    # Active text growth resets the silence deadline so live streams are never cut short.
+    now[0] = 200.0
+    history[1] = chat_event(11, text="正在整理第二段", status=None)
+    growing = await gateway.poll_session_events(None, 10)
+    assert growing.has_in_flight and growing.safe_cursor == 10 and growing.messages == []
+
+    now[0] = 350.0
+    still_waiting = await gateway.poll_session_events(None, 10)
+    assert still_waiting.has_in_flight and still_waiting.safe_cursor == 10
+
+    now[0] = 381.0
+    recovered = await gateway.poll_session_events(None, 10)
+    assert not recovered.has_in_flight
+    assert recovered.skipped_stale_drafts == 1
+    assert recovered.safe_cursor == 12
+    assert [message.seq for message in recovered.messages] == [12]
+    assert not gateway._draft_seen
+
+
+async def test_historical_abandoned_draft_skips_immediately_by_timestamp_gap(
+    settings, store, wire
+):
+    wire.responses["egress.approvals"] = {"pending_approvals": []}
+    # A recently updated draft still holds the barrier even if its creation time is older.
+    fresh_draft = chat_event(11, text="刚更新过", status=None)
+    fresh_draft["payload"]["display_text_updated_at_ms"] = fresh_draft["occurred_at_ms"] + 350_000
+    later_push = chat_event(12, text="定时提醒", reply_to_message_id="msg-12")
+    later_push["occurred_at_ms"] += 360_000
+    wire.histories[None] = [chat_event(10, "user", "旧提问"), fresh_draft, later_push]
+    gateway = MuseGateway(settings)
+
+    still_fresh = await gateway.poll_session_events(None, 10)
+    assert still_fresh.has_in_flight and still_fresh.safe_cursor == 10
+
+    # Once an abandoned draft is >= 5 minutes behind a newer event, a restarted watcher
+    # immediately skips it without waiting for an in-memory silence timer.
+    abandoned = chat_event(11, text="中断的草稿", status=None)
+    wire.histories[None] = [chat_event(10, "user", "旧提问"), abandoned, later_push]
+    await store.set_kv(MAIN_CURSOR, "10")
+    watcher = make_watcher(MuseGateway(settings), store)
+
+    report = await watcher.poll_now()
+    assert report["ok"] and report["forwarded"] == 1
+    assert watcher.skipped_drafts_count == 1
+    assert await store.get_kv(MAIN_CURSOR) == "12"
+    assert [item.args[0].seq for item in watcher.on_proactive_message.await_args_list] == [12]
+    activities = await store.list_activities()
+    assert any(a.metadata.get("code") == "WATCH_DRAFT_SKIPPED" for a in activities)
+
+
+async def test_poll_caps_backward_pagination_and_fast_forwards_large_cursor_gap(
+    settings, store, wire, monkeypatch
+):
+    monkeypatch.setattr(gateway_module, "_PAGE_SIZE", 2)
+    monkeypatch.setattr(gateway_module, "_MAX_POLL_PAGES", 3)
+    wire.responses["egress.approvals"] = {"pending_approvals": []}
+    wire.histories[None] = [
+        chat_event(seq, text=f"历史消息 {seq}", reply_to_message_id=f"msg-{seq}")
+        for seq in range(1, 16)
+    ]
+    await store.set_kv(MAIN_CURSOR, "1")
+    watcher = make_watcher(MuseGateway(settings), store)
+
+    report = await watcher.poll_now()
+    assert report["ok"] and report["forwarded"] == 0
+    assert await store.get_kv(MAIN_CURSOR) == "15"
+    history_calls = [
+        item for item in wire.call_json.call_args_list if item.args == ("chat.history",)
+    ]
+    assert len(history_calls) == 3
+    activities = await store.list_activities()
+    assert any(a.metadata.get("code") == "WATCH_CURSOR_FAST_FORWARDED" for a in activities)
+
+    # New messages after fast-forward are fetched in a single page and delivered normally.
+    wire.call_json.reset_mock()
+    wire.histories[None].append(chat_event(16, text="最新提醒", reply_to_message_id="msg-16"))
+    follow = await watcher.poll_now()
+    assert follow["ok"] and follow["forwarded"] == 1
+    assert await store.get_kv(MAIN_CURSOR) == "16"
+    assert [
+        item for item in wire.call_json.call_args_list if item.args == ("chat.history",)
+    ] == [call("chat.history", body={"limit": 2}, timeout=None)]
+
+    # Fast-forward stops one step before a trailing active draft so it is delivered on completion.
+    wire.histories["side-gap"] = [
+        *[chat_event(seq, text=f"旧消息 {seq}") for seq in range(1, 15)],
+        chat_event(15, text="正在写", status=None),
+    ]
+    gateway = MuseGateway(settings)
+    fast = await gateway.poll_session_events("side-gap", 1)
+    assert fast.truncated_history and fast.has_in_flight and fast.safe_cursor == 14
+    wire.histories["side-gap"][-1] = chat_event(15, text="写完了")
+    done = await gateway.poll_session_events("side-gap", fast.safe_cursor)
+    assert not done.truncated_history and not done.has_in_flight and done.safe_cursor == 15
+    assert [m.seq for m in done.messages] == [15]
