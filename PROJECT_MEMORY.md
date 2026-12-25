@@ -1,15 +1,25 @@
 # MuseConnect 项目接续
 
+## 2026-12-25 修复 Issue #10 根本诱因：流式草稿永久阻塞读取游标与无界历史回溯
+
+- **根因定位**：根据 Issue #10 上报者实测反馈，`muse:main_last_seq` 曾停在 `46822`（而最新事件已到 `53388`），导致主动推送持续 6 天无法读取新消息。核心缺陷有两处：
+  1. `MuseGateway._poll_session_events` 遇到 `status=None` 的流式草稿时直接 `break` 停住 `safe_cursor`，若该草稿因对话中断或压缩永远不再落盘完成态，游标会永久卡死（重启容器后仍加载同一旧游标继续卡死）。
+  2. `_poll_session_events` 向上回溯 `chat.history` 无页数上限；一旦游标落后数千条事件，每 2.5 秒轮询都会连续翻页上百次后全部丢弃，持续冲击网关并放大上游 502。
+- **后端修复（`models.py`、`muse/gateway.py`、`muse/watcher.py`、`web/app.py`、`web/diagnostics.py`）**：
+  - `PollEventsResult` 新增 `skipped_stale_drafts` 与 `truncated_history` 字段（带默认值兼容旧契约）。
+  - `MuseGateway._poll_session_events` 为流式草稿增加双重超时跳过机制：观察静默超时（`_DRAFT_STALE_TIMEOUT_SEC = 180s`，文本/更新时间/附件变化即重置计时，不误杀正常流式输出）与同会话服务端时间戳差跳过（`_DRAFT_GAP_TIMEOUT_MS = 300_000ms`，重启后遇到比最新事件早 5 分钟以上的遗留草稿立即跳过，无时钟偏移风险）；同时对向后翻页设置上限（`_MAX_POLL_PAGES = 20`，约 1,000 条），超限时自动将游标快进至最新位置（若最新事件恰为活跃草稿则停在前一位），避免重启或长期离线后积压刷屏或死循环翻页。
+  - `MuseWatcher._poll_session` 累计 `skipped_drafts_count`、追踪 `_in_flight_since`，在跳过超时草稿或自动快进游标时写入告警活动日志（`WATCH_DRAFT_SKIPPED`、`WATCH_CURSOR_FAST_FORWARDED`）；`GET /api/status` 与 `web/diagnostics.py` 新增 `main_cursor` / `main_last_seq`、`has_in_flight`、`skipped_drafts_count` 及对应标题/事件码白名单。
+- **前端展示（`web/src/lib/contracts.ts`、`web/src/pages/overview.tsx`）**：总览页网关卡片页脚新增「主对话游标 `#N`」显示。
+- **验证与状态**：`uv run ruff check src tests` 0 错误；全量 pytest **1,412 通过 / 1 跳过**（`tests/test_watcher_proactive.py` 新增 3 项专项回归覆盖流式增长重置计时、3 分钟超时跳过、5 分钟时间戳差重启即跳与 20 页快进含尾部活跃草稿，`tests/test_web.py` 同步校验 `/api/status`）；前端 `tsc --noEmit`、`npm run test` **32 项通过**与 Vite 构建全绿；隔离 Mock 实例（127.0.0.1:18768）验证 `/api/status` 返回 `main_cursor: 1` 等新字段（Chrome 远程调试未授权，未做可视化截图复核）。已本地提交至 `main`，待确认后推送、决定是否发版 `v0.11.8` 及回复关闭 Issue #10。
+
 ## 2026-12-23 v0.11.7 合入 PR #9（飞书交互卡片）并修复 Issue #10（502 自愈、连接状态与手动重连）
 
 - **PR #9 审查合入与补齐（`channels/feishu.py`、`channels/base.py`、`core/router.py`、`muse/approvals.py`、`muse/gateway.py`、`tests/test_feishu_cards.py`）**：
   - 核对飞书官方 `lark-oapi` 长连接 PBBP2 协议与代码逻辑：PR #9 将飞书审批与 Muse 选项组件升级为 JSON 2.0 交互卡片，长连接与 Webhook 均接入 `card.action.trigger` 回调、toast 应答与失败降级，并将 `/pick` 批次号改为随机值、按原 Muse 会话回投选项，修复 `egress.approval` 缺失范围字段导致「始终允许此站点」提交失败的问题。
-  - 本地 `--no-ff` 合入 `main`（保留作者 5 笔提交），补充两处细节：待处理飞书审批卡底部增加 `notation` 提示（展示 `/approve <id> allow_once` 或 `deny` 命令，兼容尚未订阅 `card.action.trigger` 的升级用户，结单后自动移除）；`decide_approval` 补查列表的 `approvals` 键。
-- **Issue #10 根因核查与修复（`muse/gateway.py`、`muse/base.py`、`muse/mock.py`、`models.py`、`web/app.py`、`web/accounts.py`、`web/src/pages/overview.tsx`、`web/src/pages/push.tsx`、`web/src/lib/contracts.ts`、`web/src/lib/api.ts`、`web/src/styles/console.css`）**：
-  - 核查上游 `muse-cli`（0.3.33 至 0.3.35）源码差异，确认 `gateway.py` 与 `routes.json` 无协议变更；日志 `Muse 读取主动消息遇到失效连接（HTTP 502），正在重连后重试一次。` 仅在复用已有 Noise WebSocket 连接（`reused=True`）时触发，属于上游 `hatch.metaaivm.com` / 个人 VM 隧道周期性返回 502 后的自动重连。此前重连成功不记日志导致日志持续呈现告警，且对已建立 WS（101）后隧道内持续 502 未触发 `wake_vm`。
-  - 改进 `_on_gateway`：重连恢复后以 `INFO` 记录「已自动重连并恢复」并累计 `reconnect_count` 与 `last_reconnect_at`；仅在重连失败时记 `WARNING`，并对真实 SDK 隧道内持续 502/503/504 触发尽力而为的 `wake_vm`；新增 `MuseClient.reconnect()` 与多账号隔离的 `POST /api/gateway/reconnect`（唤醒对应账号 watcher 并写入活动日志）；`GET /api/status` 增加 `watcher` 轮询状态与 `gateway` 重连遥测。
-  - 控制台总览卡片与主动推送页新增「重新连接 / 重连网关」按钮，总览页脚展示「上次检查」「主动轮询」与「已重连 N 次」。
-- **验证与发布**：`uv run ruff check src tests` 0 错误；全量 pytest **1,409 通过 / 1 跳过**；前端 `npm run typecheck`、`npm run test` **32 项通过**、`npm run build` 全绿；隔离 Mock 实例（127.0.0.1:18766）浏览器实测桌面亮色、390px 移动端及 `/push` 页面，点击「重新连接」正常弹出成功提示并更新计数，0 水平溢出，控制台 0 报错。已升级至 `v0.11.7` 并推送 `main` 与标签 `v0.11.7` 触发发布流（[v0.11.7 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.7) / [与 v0.11.6 对比](https://github.com/znc15/MuseConnect/compare/v0.11.6...v0.11.7)），清理本地与远端历史分支 `fix/issue-6-tool-reliability` 仅保留 `main`，并回复 PR #9 与 Issue #10（Issue #10 保持开放待上报者验证反馈）。
+  - 本地 `--no-ff` 合入 `main`（保留作者 5 笔提交并清理其中的 AI `Co-Authored-By` trailer），补充两处细节：待处理飞书审批卡底部增加 `notation` 提示（展示 `/approve <id> allow_once` 或 `deny` 命令，兼容尚未订阅 `card.action.trigger` 的升级用户，结单后自动移除）；`decide_approval` 补查列表的 `approvals` 键。
+- **Issue #10 502 自愈与手动重连（`muse/gateway.py`、`muse/base.py`、`muse/mock.py`、`models.py`、`web/app.py`、`web/accounts.py`、`web/src/pages/overview.tsx`、`web/src/pages/push.tsx`、`web/src/lib/contracts.ts`、`web/src/lib/api.ts`、`web/src/styles/console.css`）**：
+  - 核查上游 `muse-cli`（0.3.33 至 0.3.35）源码差异，确认 `gateway.py` 与 `routes.json` 无协议变更；改进 `_on_gateway`：瞬态 502 重连恢复后以 `INFO` 记录「已自动重连并恢复」并累计 `reconnect_count` 与 `last_reconnect_at`，仅在重连失败时记 `WARNING`，并对真实 SDK 隧道内持续 502/503/504 触发尽力而为的 `wake_vm`；新增 `MuseClient.reconnect()` 与多账号隔离的 `POST /api/gateway/reconnect`；控制台总览与主动推送页新增「重新连接 / 重连网关」按钮。
+- **作者规范化与发布**：清理本地与远端旧分支仅保留 `main`，全仓占位作者统一归属 `LittleSheepQwQ <64775575+znc15@users.noreply.github.com>`（保留 `XiaoYi-Hi` 5 笔贡献）并更新本地 `.git/config`；发布 `v0.11.7`（[v0.11.7 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.11.7)），CI 与 Release 均绿。
 
 ## 2026-12-21 v0.11.6 Muse 安全凭据卡片支持（对话内联输入与审批凭据选择）
 
