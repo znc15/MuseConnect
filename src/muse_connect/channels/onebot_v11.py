@@ -49,6 +49,8 @@ logger = logging.getLogger(__name__)
 
 _ACTION_TIMEOUT = 15.0
 _GET_MSG_TIMEOUT = 3.0
+_LARGE_VIDEO_BYTES = 10 * 1024 * 1024
+_LARGE_VIDEO_UPLOAD_TIMEOUT = 300.0
 _MAX_TRACKED_GROUPS = 200
 _MAX_GROUP_HISTORY = 50
 _MAX_QUOTED_CACHE = 200
@@ -780,6 +782,15 @@ class OneBotV11Adapter(ChannelAdapter):
         )
 
     @staticmethod
+    def _is_large_video(attachment: Attachment) -> bool:
+        size = attachment.size_bytes or 0
+        if attachment.local_path and (path := Path(attachment.local_path)).is_file():
+            size = max(size, path.stat().st_size)
+        if attachment.data_b64:
+            size = max(size, len(attachment.data_b64) * 3 // 4)
+        return size > _LARGE_VIDEO_BYTES
+
+    @staticmethod
     async def _media_source(attachment: Attachment) -> str:
         if attachment.local_path and (path := Path(attachment.local_path)).is_file():
             return await _base64_file(path)
@@ -794,22 +805,42 @@ class OneBotV11Adapter(ChannelAdapter):
         target_key = "group_id" if target == "group" else "user_id"
         destination = {target_key: int(message.chat_id)}
         segments = [_text_segment(message.text)] if message.text else []
-        uploads: list[tuple[Path, str]] = []
+        uploads: list[tuple[str, str, float]] = []
         for attachment in message.attachments:
+            if (
+                attachment.kind == AttachmentKind.VIDEO
+                and self._is_large_video(attachment)
+                and (attachment.local_path or attachment.data_b64)
+            ):
+                # A large base64 video segment times out in
+                # send_private_msg; upload it as a file instead
+                # (upload_private_file / upload_group_file).
+                uploads.append(
+                    (
+                        await self._media_source(attachment),
+                        (attachment.filename or "video.mp4")
+                        if attachment.filename != "attachment"
+                        else Path(attachment.local_path or "video.mp4").name,
+                        _LARGE_VIDEO_UPLOAD_TIMEOUT,
+                    )
+                )
+                continue
             if attachment.kind in (
                 AttachmentKind.IMAGE,
                 AttachmentKind.VOICE,
                 AttachmentKind.AUDIO,
+                AttachmentKind.VIDEO,
             ):
-                segment = "image" if attachment.kind == AttachmentKind.IMAGE else "record"
+                segment = {AttachmentKind.IMAGE: "image", AttachmentKind.VIDEO: "video"}.get(attachment.kind, "record")
                 segments.append(
                     {"type": segment, "data": {"file": await self._media_source(attachment)}}
                 )
             elif attachment.local_path and (path := Path(attachment.local_path)).is_file():
                 uploads.append(
                     (
-                        path.resolve(),
+                        await _base64_file(path.resolve()),
                         path.name if attachment.filename == "attachment" else attachment.filename,
+                        120.0,
                     )
                 )
             elif attachment.url:
@@ -822,7 +853,7 @@ class OneBotV11Adapter(ChannelAdapter):
             if message.reply_to_message_id:
                 segments.insert(0, {"type": "reply", "data": {"id": message.reply_to_message_id}})
             result = await self._call_action(
-                f"send_{target}_msg", {**destination, "message": segments}
+                f"send_{target}_msg", {**destination, "message": segments}, timeout=120.0
             )
             if isinstance(result, dict) and result.get("message_id") is not None:
                 message_id = str(result["message_id"])
@@ -835,18 +866,12 @@ class OneBotV11Adapter(ChannelAdapter):
                         text=message.text.strip() or "[媒体消息]",
                         is_bot=True,
                     )
-        for path, name in uploads:
+        for file_source, name, upload_timeout in uploads:
             action = f"upload_{target}_file"
-            params = {**destination, "file": str(path), "name": name}
-            try:
-                result = await self._call_action(action, params)
-            except _OneBotActionError as exc:
-                if not exc.wording.startswith("识别URL失败"):
-                    raise
-                # NapCat rejected the path before uploading (e.g. a separate container).
-                result = await self._call_action(
-                    action, {**params, "file": await _base64_file(path)}
-                )
+            params = {**destination, "file": file_source, "name": name}
+            result = await self._call_action(
+                action, params, timeout=upload_timeout
+            )
             if (
                 message_id is None
                 and isinstance(result, dict)
