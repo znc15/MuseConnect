@@ -408,6 +408,83 @@ def test_idle_browser_expires_without_a_connected_tab(browser, monkeypatch):
     assert not cfg.cookies_file.exists()
 
 
+def test_login_window_opens_on_the_accounts_exit_but_stays_off_one_with_a_password(
+    browser, monkeypatch
+):
+    from muse_connect.muse.sdk_proxy import routed_proxy
+
+    _, client, driver, connect = browser
+    handshakes = []
+
+    def routed(cookies, vm_id=None):
+        handshakes.append(routed_proxy())
+        return connect(cookies, vm_id)
+
+    monkeypatch.setattr(sdk, "Gateway", routed)
+    assert (
+        client.post(
+            ROOT + "/start", json={"target": None, "proxy": "http://exit.example:8080"}
+        ).status_code
+        == 400
+    )
+    assert client.post(ROOT + "/start", json={"target": None, "proxy": 5}).status_code == 400
+    assert driver.opened == 0
+
+    driver.login = "hatch_sess=private-b"
+    opened = client.post(ROOT + "/start", json={"target": None, "proxy": "exit.example:1080"})
+    ticket = {"X-Muse-Login": opened.json()["ticket"]}
+    assert preview(client, ticket)["vm_id"] == "vm-b"
+    # Chrome resolves names at a socks5:// proxy; curl needs socks5h:// for the same.
+    assert driver.instances[-1].proxy == "socks5://exit.example:1080"
+    saved = confirm(client, ticket).json()
+    assert saved["accounts"][-1]["proxy"] == "exit.example:1080"
+    assert handshakes and set(handshakes) == {"socks5h://exit.example:1080"}
+
+    # A renewal uses the saved exit, whatever the request names.
+    again = client.post(
+        ROOT + "/start", json={"target": saved["id"], "proxy": "elsewhere.example:1"}
+    )
+    ticket = {"X-Muse-Login": again.json()["ticket"]}
+    wait_for(client, ticket, "waiting")
+    assert driver.instances[-1].proxy == "socks5://exit.example:1080"
+    # The exit changes while the window is open: that sign-in is void.
+    path = f"/api/accounts/{saved['id']}/proxy"
+    assert client.post(path, json={"proxy": "moved.example:1080"}).is_success
+    client.post(ROOT + "/verify", headers=ticket)
+    assert "代理配置已变化" in wait_for_failure(client, ticket)
+    assert set(handshakes) == {"socks5h://exit.example:1080", "socks5h://moved.example:1080"}
+
+    # Chrome cannot sign in to a proxy. With a password on the exit the window stays off it
+    # and follows the Muse rule, direct here; what follows the sign-in still uses the exit.
+    secret = "moved.example:1080:user:private"
+    assert client.post(path, json={"proxy": secret}).is_success
+    handshakes.clear()
+    again = client.post(ROOT + "/start", json={"target": saved["id"]})
+    assert again.status_code == 200 and "private" not in again.text
+    ticket = {"X-Muse-Login": again.json()["ticket"]}
+    assert preview(client, ticket)["vm_id"] == "vm-b"
+    assert driver.instances[-1].proxy is None
+    assert confirm(client, ticket).status_code == 200
+    assert handshakes and set(handshakes) == {"socks5h://user:private@moved.example:1080"}
+    # The same for an account that is being added.
+    fresh = client.post(
+        ROOT + "/start", json={"target": None, "proxy": "exit.example:1080:user:private"}
+    )
+    ticket = {"X-Muse-Login": fresh.json()["ticket"]}
+    wait_for(client, ticket, "waiting")
+    assert driver.instances[-1].proxy is None
+    assert client.post(ROOT + "/cancel", headers=ticket).status_code == 200
+
+
+def wait_for_failure(client, ticket):
+    for _ in range(140):
+        data = client.post(ROOT + "/status", headers=ticket).json()
+        if data["phase"] == "failed":
+            return data["error"]
+        time.sleep(0.012)
+    pytest.fail(f"Last state: {data}")
+
+
 def test_proxy_only_and_credentialed_proxies_do_not_fall_back_to_direct(tmp_path):
     from muse_connect.proxy import ProxyManager
 
@@ -419,6 +496,25 @@ def test_proxy_only_and_credentialed_proxies_do_not_fall_back_to_direct(tmp_path
             login_proxy(ProxyManager(settings))
         assert error.value.status_code == 409
         assert "private" not in error.value.detail
+
+
+def test_login_window_follows_the_muse_rule_when_the_exit_has_a_password(tmp_path):
+    from muse_connect.proxy import ProxyManager
+
+    def window(exit_, **env):
+        settings = isolated_settings(tmp_path, MUSE_CONNECT_MOCK=False, **env)
+        return login_proxy(ProxyManager(settings), exit_)
+
+    secret = "socks5h://user:private@exit.example:1080"
+    assert window("socks5h://exit.example:1080") == "socks5://exit.example:1080"
+    assert window(secret) is None
+    assert window(secret, MUSE_PROXY="http://localhost:8118") == "http://localhost:8118"
+    # Neither the exit nor the Muse rule can carry the window: no silent direct connection.
+    for env in ({"PROXY_ONLY": True}, {"MUSE_PROXY": "http://user:other@localhost:8118"}):
+        with pytest.raises(HTTPException) as error:
+            window(secret, **env)
+        assert error.value.status_code == 409 and "手动导入" in error.value.detail
+        assert "private" not in error.value.detail and "other" not in error.value.detail
 
 
 @pytest.mark.parametrize(

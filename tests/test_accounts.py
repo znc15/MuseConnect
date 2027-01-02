@@ -137,11 +137,11 @@ async def test_quota_respects_muse_proxy_policy(monkeypatch):
     send = Mock()
     monkeypatch.setattr(quota.requests, "request", send)
     proxy = Mock()
-    proxy.resolve.side_effect = ProxyRequiredError("blocked")
+    proxy.resolve_account.side_effect = ProxyRequiredError("blocked")
     with pytest.raises(QuotaError, match="代理"):
         await quota.fetch_quota("hatch_sess=private", proxy)
     send.assert_not_called()
-    proxy.resolve.side_effect = ["http://localhost:1234", None]
+    proxy.resolve_account.side_effect = ["http://localhost:1234", None]
     send.side_effect = [
         Mock(status_code=200, json=lambda: {"access_token": "quota-token"}),
         Mock(

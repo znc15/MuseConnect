@@ -499,9 +499,12 @@ class MuseGateway(MuseClient):
         proxy_manager: ProxyManager | None = None,
         profile_cookie: str | None = None,
         expected_vm: str = "",
+        account_proxy: str | None = None,
     ) -> None:
         self.settings = settings
         self._profile_cookie = profile_cookie
+        # One value, replaced whole: a worker thread never sees half of an update.
+        self._account_route: tuple[str | None, str] = (account_proxy or None, "")
         self.login_expired = False
         self._expected_vm = expected_vm
         self._proxy_manager = proxy_manager or ProxyManager(settings)
@@ -556,9 +559,21 @@ class MuseGateway(MuseClient):
             gw.close()
         self._status = self._status.model_copy(update={"connected": False, "authenticated": False})
 
+    @property
+    def account_proxy(self) -> str | None:
+        return self._account_route[0]
+
+    def set_account_proxy(self, proxy: str | None, *, error: str = "") -> None:
+        """Set this login's own exit. ``error`` marks a saved one that cannot be read."""
+        self._account_route = (proxy or None, error)
+
     def _resolve_proxy(self) -> str | None:
+        account_proxy, error = self._account_route
+        if error:
+            # Its exit is unknown: never fall back to the Muse rule or a direct connection.
+            raise MuseGatewayError(error)
         try:
-            return self._proxy_manager.resolve("muse", target_url="https://muse.ai/")
+            return self._proxy_manager.resolve_account(account_proxy, target_url="https://muse.ai/")
         except (ProxyRequiredError, ProxyValidationError) as exc:
             raise MuseGatewayError(str(exc)) from exc
 
@@ -859,6 +874,10 @@ class MuseGateway(MuseClient):
                 or self.settings.cookies_file.is_file()
                 or self.settings.muse_cookie.strip()
             ):
+                with suppress(MuseError):
+                    # A login on its own exit is not affected by another route's change.
+                    if self._gateway is not None and self._resolve_proxy() == self._gateway_proxy:
+                        return
                 self._close_sync()
                 with suppress(MuseError):
                     self._ensure_gateway()

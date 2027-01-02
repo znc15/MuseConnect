@@ -120,10 +120,12 @@ def _request(method: str, url: str, headers: dict[str, str], proxy: str | None) 
     return payload
 
 
-async def fetch_quota(cookie: str, proxy: ProxyManager) -> dict[str, Any]:
+async def fetch_quota(
+    cookie: str, proxy: ProxyManager, account_proxy: str | None = None
+) -> dict[str, Any]:
     try:
-        auth_proxy = proxy.resolve("muse", target_url=_AUTH)
-        api_proxy = proxy.resolve("muse", target_url=_SUBSCRIPTION)
+        auth_proxy = proxy.resolve_account(account_proxy, target_url=_AUTH)
+        api_proxy = proxy.resolve_account(account_proxy, target_url=_SUBSCRIPTION)
     except (ProxyRequiredError, ProxyValidationError):
         raise QuotaError("请先配置可用的 Muse 代理。") from None
     auth = await asyncio.to_thread(_request, "POST", _AUTH, sdk._hatch_headers(cookie), auth_proxy)

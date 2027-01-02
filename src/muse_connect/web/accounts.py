@@ -27,15 +27,25 @@ from muse_connect.muse.gateway import MuseGateway, _cookie_header, parse_cookie_
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.muse.quota import QuotaAuthError, QuotaError, decode_quota, fetch_quota
 from muse_connect.muse.watcher import MuseWatcher, WatcherGateway
-from muse_connect.proxy import ProxyManager
+from muse_connect.proxy import (
+    ProxyManager,
+    ProxyTestResponse,
+    ProxyValidationError,
+    mask_account_proxy,
+    merge_account_proxy,
+    proxy_has_auth,
+    validate_account_proxy,
+)
 from muse_connect.store import StateStore
 from muse_connect.web.routing import PRIMARY as PRIMARY
 from muse_connect.web.routing import Routing
 
 if TYPE_CHECKING:
+    from muse_connect.config import Settings
     from muse_connect.web.app import AppContext
 
 _KEY = "console:muse_profiles:v1"
+_EXIT_UNREADABLE = "无法读取此账号的代理，请重新设置代理。"
 
 
 @dataclass
@@ -63,6 +73,43 @@ def account_id(request: Request) -> str:
     if selected and query and selected != query:
         raise HTTPException(400, "请求中的账号不一致。")
     return selected or query or PRIMARY
+
+
+def _read_exit(record: dict, cipher: Callable[[], Fernet]) -> str:
+    """This account's own proxy, or "" when it follows the Muse rule."""
+    token = record.get("proxy")
+    if not token:
+        return ""
+    try:
+        return validate_account_proxy(cipher().decrypt(token.encode()).decode())
+    except (InvalidToken, ValueError, OSError, AttributeError):
+        # The caller must not connect: the intended exit is unknown.
+        raise HTTPException(409, _EXIT_UNREADABLE) from None
+
+
+def _proxy_input(value: Any, existing: str = "") -> str:
+    if not isinstance(value, str):
+        raise HTTPException(400, "请填写代理地址。")
+    try:
+        return merge_account_proxy(value, existing)
+    except ProxyValidationError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+async def apply_service_exit(muse: MuseClient, settings: Settings, store: StateStore) -> None:
+    """Give the service login its own exit before its first handshake."""
+    if not isinstance(muse, MuseGateway):
+        return
+    raw = await store.get_kv(_KEY)
+    record = (json.loads(raw) if raw else {}).get(PRIMARY) or {}
+    try:
+        proxy = _read_exit(
+            record, lambda: Fernet((settings.muse_config_dir / "profiles.key").read_bytes())
+        )
+    except HTTPException as exc:
+        muse.set_account_proxy(None, error=str(exc.detail))
+    else:
+        muse.set_account_proxy(proxy)
 
 
 def _label(value: Any) -> str:
@@ -104,6 +151,7 @@ class AccountManager:
         self.acp_owners = json.loads(await self.service.store.get_kv("acp:accounts") or "{}")
         records = await self._records()
         await self.routing.prune(set(records))
+        await apply_service_exit(self.service.muse, self.service.settings, self.service.store)
         # The initial login can originate from cookies.txt or the environment.
         # Retain its identity across an expired handshake and subsequent renewal.
         status = await self.service.muse.get_status()
@@ -117,6 +165,7 @@ class AccountManager:
                 continue
             try:
                 login = self._cookie(record)
+                proxy = self._exit(record)
             except HTTPException:
                 self._expired.add(key)
                 continue
@@ -125,6 +174,7 @@ class AccountManager:
                 proxy_manager=self.proxy,
                 profile_cookie=login,
                 expected_vm=record["vm_id"],
+                account_proxy=proxy,
             )
             workspace = await self._workspace(key, gateway, yolo=record.get("yolo", False))
             self._open[key] = workspace
@@ -503,6 +553,24 @@ class AccountManager:
         except (InvalidToken, KeyError, UnicodeError):
             raise HTTPException(409, "无法解密此账号，请检查密钥或重新登录。") from None
 
+    def _exit(self, record: dict) -> str:
+        return _read_exit(record, self._cipher)
+
+    def _exit_view(self, record: dict) -> dict:
+        try:
+            proxy = self._exit(record)
+        except HTTPException as exc:
+            return {"proxy": "", "proxy_has_auth": False, "proxy_error": str(exc.detail)}
+        return {
+            "proxy": mask_account_proxy(proxy),
+            "proxy_has_auth": proxy_has_auth(proxy),
+            "proxy_error": "",
+        }
+
+    async def exit_of(self, key: str) -> str:
+        """The account's own proxy URL, or "" when it follows the Muse rule."""
+        return self._exit(self._require(await self._records(), key))
+
     def _settings(self, key: str):
         base = self.service.settings
         directory = base.data_dir / ("mock-profiles" if self.mock else "profiles") / key
@@ -515,14 +583,18 @@ class AccountManager:
         )
 
     async def _login(
-        self, key: str, cookie: str, expected: str = ""
+        self, key: str, cookie: str, expected: str = "", proxy: str = ""
     ) -> tuple[MuseGateway | MockMuseGateway, GatewayStatus]:
         settings = self._settings(key)
         if self.mock:
             gateway = MockMuseGateway(settings, profile_id=key)
             return gateway, await gateway.update_cookie(cookie)
         gateway = MuseGateway(
-            settings, proxy_manager=self.proxy, profile_cookie=cookie, expected_vm=expected
+            settings,
+            proxy_manager=self.proxy,
+            profile_cookie=cookie,
+            expected_vm=expected,
+            account_proxy=proxy,
         )
         try:
             status = await gateway.verify_profile()
@@ -621,7 +693,9 @@ class AccountManager:
         if key not in self._open:
             record = self._require(await self._records(), key)
             try:
-                gateway, _ = await self._login(key, self._cookie(record), record["vm_id"])
+                gateway, _ = await self._login(
+                    key, self._cookie(record), record["vm_id"], self._exit(record)
+                )
             except MuseAuthError:
                 self._expired.add(key)
                 raise
@@ -736,15 +810,18 @@ class AccountManager:
                     "quota": record.get("quota") if quota_matches else None,
                     "quota_history": record.get("quota_history", []) if quota_matches else [],
                     "quota_error": record.get("quota_error", "") if quota_matches else "",
+                    **self._exit_view(record),
                 }
             )
         return result
 
     async def preview_login(
-        self, target: str | None, profile_id: str, cookie: str
+        self, target: str | None, profile_id: str, cookie: str, proxy: str = ""
     ) -> GatewayStatus:
         """Use a disposable connection. Never replace the running login during review."""
-        gateway, status = await self._login("" if target == PRIMARY else profile_id, cookie)
+        gateway, status = await self._login(
+            "" if target == PRIMARY else profile_id, cookie, proxy=proxy
+        )
         try:
             if not status.authenticated or not status.vm_id:
                 raise MuseAuthError("未获取 Muse 身份。")
@@ -775,12 +852,16 @@ class AccountManager:
         cookie = raw.strip() if self.mock else _cookie_header(parse_cookie_input(raw))
         if key == PRIMARY:
             raise HTTPException(400, "请从初始账号更新凭证。")
-        if key:
-            self._require(await self._records(), key)
         adding = key is None
+        # A new account signs in through the exit it will keep; a renewal through its saved one.
+        proxy = (
+            _proxy_input(body.get("proxy", ""))
+            if adding
+            else self._exit(self._require(await self._records(), key))
+        )
         key = key or new_id or uuid4().hex
         # Validate remotely before taking the registry lock or touching the active workspace.
-        gateway, status = await self._login(key, cookie)
+        gateway, status = await self._login(key, cookie, proxy=proxy)
         new = None
         async with self._lock:
             try:
@@ -788,6 +869,8 @@ class AccountManager:
                 if (adding and key in records) or (verified_vm and status.vm_id != verified_vm):
                     raise HTTPException(409, "登录身份已变化，请重新核对账号。")
                 record = {} if adding else self._require(records, key)
+                if not adding and self._exit(record) != proxy:
+                    raise HTTPException(409, "此账号的代理已变化，请重新登录。")
                 self._check_idle(key)
                 if record and status.vm_id != record["vm_id"]:
                     raise HTTPException(409, "登录的 Muse 身份不同，请选择添加账号。")
@@ -813,6 +896,8 @@ class AccountManager:
                     "identity": status.identity,
                     "last_checked_at": utc_now().isoformat(),
                 }
+                if adding and proxy:
+                    records[key]["proxy"] = cipher.encrypt(proxy.encode()).decode()
                 old = self._open.get(key)
                 if not old:
                     new = await self._workspace(key, gateway, yolo=record.get("yolo", False))
@@ -856,6 +941,48 @@ class AccountManager:
             records = await self._records()
             self._require(records, key)["label"] = _label(label)
             await self._write(records)
+
+    async def set_proxy(self, key: str, value: Any) -> None:
+        async with self._lock:
+            records = await self._records()
+            record = self._require(records, key)
+            try:
+                current = self._exit(record)
+            except HTTPException:
+                current = ""  # An unreadable exit can only be replaced or cleared.
+            proxy = _proxy_input(value, current)
+            if proxy:
+                cipher = self._cipher(create=len(records) == 1)
+                record["proxy"] = cipher.encrypt(proxy.encode()).decode()
+            else:
+                record.pop("proxy", None)
+            await self._write(records)
+            workspace = self._open.get(key)
+            ctx = self.service if key == PRIMARY else workspace.context if workspace else None
+            if ctx and isinstance(ctx.muse, MuseGateway):
+                ctx.muse.set_account_proxy(proxy)
+        if not ctx:
+            return
+        if isinstance(ctx.muse, MuseGateway):
+            # Leave the old exit now. A failed handshake keeps the account offline, never rerouted.
+            await ctx.muse.reload_proxy()
+        await ctx.store.record_activity(
+            kind="network",
+            title="已更新账号代理",
+            detail=mask_account_proxy(proxy) or "跟随 Muse 代理规则",
+            channel="web",
+        )
+
+    async def test_proxy(self, key: Any, value: Any) -> ProxyTestResponse:
+        """Probe a typed proxy before it is saved. An unchanged masked URL tests the saved one."""
+        if key is not None and not isinstance(key, str):
+            raise HTTPException(400, "请选择账号。")
+        record = self._require(await self._records(), key) if key else {}
+        try:
+            current = self._exit(record)
+        except HTTPException:
+            current = ""
+        return await self.proxy.test_account(_proxy_input(value, current))
 
     async def remove(self, key: str):
         if key == PRIMARY:
@@ -935,6 +1062,7 @@ class AccountManager:
         async with self._lock:
             records = await self._records()
             record = self._require(records, key)
+            proxy = self._exit(record)
             if key in self._refreshing:
                 raise HTTPException(409, "该账号的额度正在更新。")
             service = self.service.muse
@@ -967,7 +1095,7 @@ class AccountManager:
                         }
                     )
                 else:
-                    quota = await fetch_quota(cookie, self.proxy)
+                    quota = await fetch_quota(cookie, self.proxy, proxy)
             except QuotaError as exc:
                 quota, error = None, str(exc)
                 rejected = isinstance(exc, QuotaAuthError)

@@ -50,6 +50,7 @@ from muse_connect.proxy import (
     validate_proxy_url,
 )
 from muse_connect.store import StateStore
+from muse_connect.web.accounts import apply_service_exit
 from muse_connect.web.app import AppContext, create_app
 
 if TYPE_CHECKING:
@@ -409,6 +410,7 @@ def build_runtime(settings: Settings) -> FastAPI:
             await proxy_manager.load_from_store(store)
             await push_manager.load_from_store(store)
             stack.push_async_callback(muse.close)
+            await apply_service_exit(muse, settings, store)
             await muse.connect()
             stack.push_async_callback(_app.state.accounts.close)
             await _app.state.accounts.initialize()
@@ -438,9 +440,20 @@ async def _load_proxy_policy(settings: Settings) -> ProxyManager:
     return proxy_manager
 
 
+async def _load_service_exit(settings: Settings, muse: MuseClient) -> None:
+    if not settings.muse_connect_mock and settings.db_path.is_file():
+        store = StateStore(settings.db_path)
+        try:
+            await store.initialize(read_only=True)
+            await apply_service_exit(muse, settings, store)
+        finally:
+            await store.close()
+
+
 async def _check_gateway(settings: Settings, *, cookie: str | None = None) -> GatewayStatus:
     proxy_manager = await _load_proxy_policy(settings)
     muse = _build_gateway(settings, proxy_manager=proxy_manager)
+    await _load_service_exit(settings, muse)
     try:
         if cookie is not None:
             return await muse.update_cookie(cookie)

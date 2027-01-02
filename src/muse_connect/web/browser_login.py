@@ -17,7 +17,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
 from starlette.requests import HTTPConnection
 
 from muse_connect.muse.base import MuseAuthError, MuseError
-from muse_connect.web.accounts import PRIMARY, AccountManager, _label
+from muse_connect.web.accounts import PRIMARY, AccountManager, _label, _proxy_input
 from muse_connect.web.cdp_display import SCREEN_HEIGHT, SCREEN_WIDTH, CdpDisplay
 from muse_connect.web.login_display import (
     DEFAULT_DRIVER_URL,
@@ -144,6 +144,7 @@ class _Attempt:
     identity: str = ""
     vm_id: str = ""
     credential: str = field(default="", repr=False)
+    account_proxy: str = field(default="", repr=False)
     wake: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
 
@@ -262,8 +263,19 @@ class BrowserLogins:
                 await attempt.task
         self.active = None
 
+    async def _account_proxy(self, attempt: _Attempt) -> str:
+        """A saved account signs in through its saved exit; a new one through the chosen exit."""
+        if attempt.target is None:
+            return attempt.account_proxy
+        return await self.accounts.exit_of(attempt.target)
+
     async def start(
-        self, request: HTTPConnection, target: str | None, origin: str, automatic: bool
+        self,
+        request: HTTPConnection,
+        target: str | None,
+        origin: str,
+        automatic: bool,
+        account_proxy: str = "",
     ) -> dict:
         plan = self.resolve(request)
         if plan.error:
@@ -273,7 +285,10 @@ class BrowserLogins:
                 raise HTTPException(400, "请选择要更新的账号。")
             if not any(row["id"] == target for row in await self.accounts.list()):
                 raise HTTPException(404, "账号已移除，请重新选择。")
-        proxy = None if self.accounts.mock else login_proxy(self.accounts.proxy)
+            account_proxy = await self.accounts.exit_of(target)
+        else:
+            account_proxy = _proxy_input(account_proxy)
+        proxy = None if self.accounts.mock else login_proxy(self.accounts.proxy, account_proxy)
         if self.active:
             previous = self.active
             if previous.phase not in ("failed", "cancelled") and previous.remaining:
@@ -293,6 +308,7 @@ class BrowserLogins:
             vnc_target=plan.vnc_target,
             vnc_password=plan.vnc_password,
             display=plan.display(),
+            account_proxy=account_proxy,
         )
         self.active = attempt
         attempt.task = asyncio.create_task(self._run(attempt, proxy), name="muse-browser-login")
@@ -363,7 +379,10 @@ class BrowserLogins:
             while attempt.remaining and attempt.phase in ("waiting", "checking"):
                 explicit = attempt.phase == "checking"
                 if explicit or attempt.automatic:
-                    if window and login_proxy(self.accounts.proxy) != proxy:
+                    current = await self._account_proxy(attempt)
+                    if current != attempt.account_proxy or (
+                        window and login_proxy(self.accounts.proxy, current) != proxy
+                    ):
                         raise HTTPException(409, "代理配置已变化，请重新登录。")
                     credential = (
                         await asyncio.to_thread(window.authorize)
@@ -387,7 +406,10 @@ class BrowserLogins:
                             if attempt.phase != "checking" or not attempt.remaining:
                                 return
                         status = await self.accounts.preview_login(
-                            attempt.target, attempt.profile_id, credential
+                            attempt.target,
+                            attempt.profile_id,
+                            credential,
+                            proxy=attempt.account_proxy,
                         )
                         if attempt.phase != "checking" or not attempt.remaining:
                             return
@@ -454,6 +476,7 @@ class BrowserLogins:
                 body = {"cookie": cookie}
                 if attempt.target is None:
                     body["label"] = label
+                    body["proxy"] = attempt.account_proxy
                 key = await self.accounts.save(
                     body, attempt.target, new_id=attempt.profile_id, verified_vm=attempt.vm_id
                 )
@@ -483,13 +506,16 @@ class BrowserLogins:
                     body = await request.json()
                     target = body["target"]
                     automatic = body.get("automatic", False)
-                except (ValueError, TypeError, KeyError):
+                    account_proxy = body.get("proxy", "")
+                except (ValueError, TypeError, KeyError, AttributeError):
                     raise HTTPException(400, "请选择登录目标。") from None
                 if (target is not None and not isinstance(target, str)) or type(
                     automatic
                 ) is not bool:
                     raise HTTPException(400, "请选择登录目标。")
-                return await self.start(request, target, request.headers["origin"], automatic)
+                return await self.start(
+                    request, target, request.headers["origin"], automatic, account_proxy
+                )
             attempt = self.lookup(request)
             if action == "status":
                 return attempt.view()

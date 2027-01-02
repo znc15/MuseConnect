@@ -612,6 +612,12 @@ def create_app(
         key = await accounts.save(await _read_settings_payload(request))
         return {"id": key, "accounts": await accounts.list()}
 
+    @api.post("/account-proxy/test")
+    async def test_account_proxy(request: Request) -> dict[str, Any]:
+        body = await _read_settings_payload(request)
+        result = await accounts.test_proxy(body.get("id"), body.get("proxy"))
+        return result.model_dump(mode="json")
+
     @api.post("/accounts/{key}/{action}")
     async def manage_account(key: str, action: str, request: Request) -> dict[str, Any]:
         if action == "verify":
@@ -623,6 +629,8 @@ def create_app(
             await accounts.set_web_yolo(key, enabled)
         elif action == "rename":
             await accounts.rename(key, (await _read_settings_payload(request)).get("label"))
+        elif action == "proxy":
+            await accounts.set_proxy(key, (await _read_settings_payload(request)).get("proxy"))
         elif action == "login":
             await accounts.save(await _read_settings_payload(request), key)
         elif action == "remove":
