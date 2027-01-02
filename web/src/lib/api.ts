@@ -12,7 +12,7 @@ export const TOKEN_KEY = "muse_connect_admin_token";
 export const ACCOUNT_KEY = "muse_connect_profile";
 export const LOG_LIMIT = 1000;
 export const PRIMARY_ACCOUNT = "default";
-export type AccountAction = "verify" | "quota" | "login" | "rename" | "remove" | "yolo";
+export type AccountAction = "verify" | "quota" | "login" | "rename" | "remove" | "yolo" | "proxy";
 export type AccountResponse = { id: string; accounts: MuseAccount[] };
 export type ChatAction = "rename" | "pin" | "unpin" | "archive" | "unarchive";
 
@@ -165,15 +165,18 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     getRouting: (signal: AbortSignal) => get<AccountRouting>("/api/account-routing", signal),
     updateRouting: (body: RoutingChange) => put<AccountRouting>("/api/account-routing", body),
     loginOptions: (signal: AbortSignal) => get<LoginOptions>("/api/browser-login", signal),
-    startBrowserLogin: (target: string | null) =>
-      post<LoginProgress & { ticket: string }>("/api/browser-login/start", { target, automatic: true }),
+    startBrowserLogin: (target: string | null, proxy = "") =>
+      post<LoginProgress & { ticket: string }>("/api/browser-login/start", { target, automatic: true, proxy }),
     loginScreen: (ticket: string) => browserLogin<LoginScreenGrant>("screen", ticket),
     loginProgress: (ticket: string) => browserLogin<LoginProgress>("status", ticket),
     verifyBrowserLogin: (ticket: string) => browserLogin<LoginProgress>("verify", ticket),
     confirmBrowserLogin: (ticket: string, label: string) =>
       browserLogin<AccountResponse>("confirm", ticket, { label }),
     cancelBrowserLogin: (ticket: string) => browserLogin("cancel", ticket),
-    addAccount: (label: string, cookie: string) => post<AccountResponse>("/api/accounts", { label, cookie }),
+    addAccount: (label: string, cookie: string, proxy = "") =>
+      post<AccountResponse>("/api/accounts", { label, cookie, proxy }),
+    testAccountProxy: (id: string | null, proxy: string) =>
+      post<ProxyTestResponse>("/api/account-proxy/test", { id, proxy }),
     accountAction: (id: string, action: AccountAction, body: object = {}) =>
       post<AccountResponse>(`/api/accounts/${encodeURIComponent(id)}/${action}`, body),
     status: (signal?: AbortSignal) => get<Status>("/api/status", signal),

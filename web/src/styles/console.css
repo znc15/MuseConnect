@@ -404,6 +404,13 @@
 .account-form .remove-profile { background: var(--destructive); color: var(--background); }
 .account-form .profile-label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; font-size: 14px; font-weight: 670; }
 .account-form .profile-label input { border-radius: var(--radius-nested); border: 0.5px solid var(--border-strong); padding: 10px 12px; color: var(--foreground); background: var(--background); font-size: 14px; font-weight: 500; }
+.account-form .exit-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.account-form .exit-row button { height: auto; border-radius: var(--radius-nested); }
+.account-form .exit-field small { color: var(--muted-foreground); font-size: 12px; font-weight: 500; line-height: 1.55; }
+.account-form .exit-note { margin: 0; font-size: 13px; }
+.account-form .exit-note p { margin: 0; }
+.account-form .exit-probe { color: var(--destructive); font-size: 12px; font-weight: 500; line-height: 1.55; overflow-wrap: anywhere; }
+.account-form .exit-probe[data-ok="true"] { color: var(--success); }
 .account-form #profile-desc { margin-top: -7px; }
 .account-form #cookie-error { color: var(--destructive); margin: 0; }
 .account-form .login-methods { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; background: var(--muted); }

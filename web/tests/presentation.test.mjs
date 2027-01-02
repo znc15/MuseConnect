@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  channelLabel, cookieStatus, fileSize, sessionTitle, topupText, versionLabel,
+  channelLabel, cookieStatus, fileSize, proxyEndpoint, proxyHasCredentials, sessionTitle, topupText, versionLabel,
 } from "../src/lib/presentation.ts";
 
 test("formats versions and session titles", () => {
@@ -40,6 +40,21 @@ test("shows the top-up as a ratio with Muse's own token wording", () => {
   assert.deepEqual(topupText({ topup_balance: 1234567, topup_total: null }), { value: "1,234,567", detail: "原始值" });
   assert.deepEqual(topupText({ topup_balance: 5, topup_total: 0 }), { value: "5", detail: "原始值" });
   assert.equal(topupText({ topup_balance: null, topup_total: null }), null);
+});
+
+test("reads an account exit without exposing its credentials", () => {
+  assert.equal(proxyHasCredentials(" exit.example:1080:user:p@ss:word "), true);
+  assert.equal(proxyHasCredentials("exit.example:1080:user"), true);
+  assert.equal(proxyHasCredentials("exit.example:1080"), false);
+  assert.equal(proxyHasCredentials("[2001:db8::1]:1080"), false);
+  assert.equal(proxyHasCredentials("[2001:db8::1]:1080:user:pw"), true);
+  assert.equal(proxyHasCredentials("socks5://user:pw@exit.example:1080"), true);
+  assert.equal(proxyHasCredentials("socks5://exit.example:1080"), false);
+  assert.equal(proxyHasCredentials(""), false);
+  assert.equal(proxyEndpoint("exit.example:1080:user:***"), "exit.example:1080");
+  assert.equal(proxyEndpoint(" [2001:db8::1]:1080:user:*** "), "[2001:db8::1]:1080");
+  assert.equal(proxyEndpoint("exit.example:1080"), "exit.example:1080");
+  assert.equal(proxyEndpoint(""), "");
 });
 
 test("formats file sizes and falls back for invalid dates", () => {

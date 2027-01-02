@@ -30,6 +30,21 @@ export function cookieStatus(gateway: GatewayStatus | undefined) {
 }
 
 /**
+ * Whether an account exit, typed as `host:port:username:password`, carries credentials.
+ * Chrome cannot sign in to a proxy, so the login window stays off such an exit.
+ */
+export function proxyHasCredentials(proxy: string) {
+  const text = proxy.trim();
+  if (text.includes("://")) return /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(text);
+  return text.replace(/^\[[^\]]*\]/, "").split(":").length > 2;
+}
+
+/** `host:port` of an account exit, for places too narrow for the whole value. */
+export function proxyEndpoint(proxy: string) {
+  return /^(\[[^\]]*\]|[^:]*)(:\d+)?/.exec(proxy.trim())?.[0] ?? "";
+}
+
+/**
  * What to show for the top-up. The two numbers are in Muse's own unit, so they are
  * only shown as a ratio; the amount in tokens comes from the label Muse words itself.
  */
