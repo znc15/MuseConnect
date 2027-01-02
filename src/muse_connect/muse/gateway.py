@@ -12,13 +12,12 @@ import secrets
 import struct
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine, Iterator
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
 from typing import Any, Literal, TypeVar
 from urllib.parse import quote, unquote
 from weakref import WeakValueDictionary
@@ -87,6 +86,7 @@ from muse_connect.muse.media import (
     sniff_image_mime,
     upload_workspace_file,
 )
+from muse_connect.muse.sdk_proxy import SDK_UNSUPPORTED, sdk_route
 from muse_connect.proxy import ProxyManager, ProxyRequiredError, ProxyValidationError
 
 _LOG = logging.getLogger(__name__)
@@ -95,12 +95,6 @@ _COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]*")
 _BARE_TOKEN = re.compile(r"[^=;\s]+={0,2}")
 _COOKIE_HINT = "请提供包含有效 hatch_sess 的 Muse Cookie。"
 _AUTH_EXPIRED = "Muse 登录已失效，请更新 hatch_sess。"
-_PROXY_LOCK = Lock()
-_PROXY_ENV = tuple(
-    key for scheme in ("http", "https", "wss", "all")
-    for key in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY")
-)
-_NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
 _POLL_INTERVAL = 0.5
 _PAGE_SIZE = 50
 _MAX_POLL_PAGES = 20  # Cap backward chat.history scan per poll (~1,000 events).
@@ -231,28 +225,6 @@ def parse_cookie_input(raw: str) -> dict[str, str]:
 
 def _cookie_header(cookies: dict[str, str]) -> str:
     return "; ".join(f"{key}={value}" for key, value in cookies.items())
-
-
-@contextmanager
-def _proxy_environment(proxy: str | None, *, no_proxy: str = "") -> Iterator[None]:
-    # SDK auth and WebSocket constructors both use curl's environment proxy.
-    with _PROXY_LOCK:
-        previous = {key: os.environ.get(key) for key in (*_PROXY_ENV, *_NO_PROXY_ENV)}
-        try:
-            for key in _PROXY_ENV:
-                if proxy:
-                    os.environ[key] = proxy
-                else:
-                    os.environ.pop(key, None)
-            for key in _NO_PROXY_ENV:
-                os.environ[key] = "" if proxy else no_proxy
-            yield
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
 
 
 def _upstream_error(operation: str, exc: Exception, *, opening: bool = False) -> MuseError:
@@ -610,10 +582,16 @@ class MuseGateway(MuseClient):
         self, cookies: str, *, proxy: str | None, vm_id: str | None = None
     ) -> tuple[sdk.Gateway, str, str]:
         try:
-            with _proxy_environment(proxy):
+            with sdk_route(proxy) as route:
                 gw = _install_chunked_sender(sdk.Gateway(cookies, vm_id=vm_id))
+        except MuseError:
+            raise
         except Exception as exc:
             raise _upstream_error("连接", exc, opening=True) from None
+        if type(gw) is _SDK_GATEWAY_CLASS and route.bypassed:
+            # muse-cli connected without our pinned client: its exit is unknown.
+            gw.close()
+            raise MuseGatewayError(SDK_UNSUPPORTED)
         if self._expected_vm and self._expected_vm != gw.vm_id:
             gw.close()
             raise MuseAuthError("登录身份与已保存的 Muse 账号不符。")
@@ -767,7 +745,7 @@ class MuseGateway(MuseClient):
         if not vm_id or not cookies:
             return False
         try:
-            with _proxy_environment(proxy):
+            with sdk_route(proxy):
                 access_token = sdk.fetch_access_token(cookies)
                 status_code, _ = sdk.wake_vm(cookies, access_token, vm_id)
             return 200 <= status_code < 300
@@ -1027,7 +1005,7 @@ class MuseGateway(MuseClient):
                 self._media_cache.pop(key, None)
             def download(ref: str) -> bytes:
                 current = self._ensure_gateway()
-                with _proxy_environment(self._gateway_proxy):
+                with sdk_route(self._gateway_proxy):
                     return current.download_file(ref)
 
             try:
