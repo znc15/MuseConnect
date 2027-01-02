@@ -1,7 +1,7 @@
 import { useEffect, useState, type ClipboardEvent, type FormEvent } from "react";
 import {
-  ArrowUpRight, Braces, ChevronRight, Chrome, Ellipsis, History, KeyRound, LoaderCircle,
-  MessageSquare, Monitor, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, UserRound, X, Zap,
+  ArrowUpRight, Braces, ChevronRight, Chrome, CircleAlert, Ellipsis, History, KeyRound, LoaderCircle,
+  MessageSquare, Monitor, Pencil, Plus, RefreshCw, ShieldCheck, Trash2, UserRound, Waypoints, X, Zap,
 } from "lucide-react";
 import { Dialog, DropdownMenu } from "radix-ui";
 import { BouncyAccordion } from "@/components/motion/bouncy-accordion";
@@ -14,7 +14,7 @@ import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/con
 import { useResource } from "@/hooks/use-resource";
 import { errorText, PRIMARY_ACCOUNT, type AccountResponse, type ConsoleApi } from "@/lib/api";
 import type { MuseAccount } from "@/lib/contracts";
-import { stampLabel } from "@/lib/presentation";
+import { proxyEndpoint, proxyHasCredentials, stampLabel, topupText } from "@/lib/presentation";
 
 function Steps({ firefox }: { firefox?: boolean }) {
   return (
@@ -27,9 +27,9 @@ function Steps({ firefox }: { firefox?: boolean }) {
   );
 }
 
-type Action = "add" | "login" | "rename" | "remove";
+type Action = "add" | "login" | "rename" | "remove" | "proxy";
 type Editor = { action: Action; account?: MuseAccount };
-const titles = { add: "添加 Muse 账号", login: "更新登录", rename: "修改账号备注", remove: "移除账号？" };
+const titles = { add: "添加 Muse 账号", login: "更新登录", rename: "修改账号备注", remove: "移除账号？", proxy: "账号代理" };
 const compactTime = new Intl.DateTimeFormat("zh-CN", {
   month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 });
@@ -61,35 +61,44 @@ function Quota({ item }: { item: MuseAccount }) {
 
 function QuotaHistory({ item }: { item: MuseAccount }) {
   const rows = item.quota_history;
-  const extra = rows.some((row) => row.topup_balance !== null);
+  const extra = rows.some((row) => topupText(row));
   return <div className="quota-history" id={`history-${item.id}`}>
     <table aria-label={`${accountName(item)} 的额度历史`}>
       <thead><tr><th>同步时间</th><th>已用</th><th>剩余</th>{extra && <th>额外词元</th>}</tr></thead>
       <tbody>
-        {rows.slice().reverse().map((row) => <tr key={row.checked_at}>
-          <td><time dateTime={row.checked_at} title={stampLabel(row.checked_at)}>{sampleTime.format(new Date(row.checked_at))}</time></td>
-          <td>{Number(row.used_percent.toFixed(1))}%</td>
-          <td data-low={row.remaining_percent < 20}>{row.remaining_percent > 0 && row.remaining_percent < 0.1
-            ? "<0.1" : Number(row.remaining_percent.toFixed(1))}%</td>
-          {extra && <td>{row.topup_balance?.toLocaleString("zh-CN") ?? "—"}</td>}
-        </tr>)}
+        {rows.slice().reverse().map((row) => {
+          const topup = topupText(row);
+          return <tr key={row.checked_at}>
+            <td><time dateTime={row.checked_at} title={stampLabel(row.checked_at)}>{sampleTime.format(new Date(row.checked_at))}</time></td>
+            <td>{Number(row.used_percent.toFixed(1))}%</td>
+            <td data-low={row.remaining_percent < 20}>{row.remaining_percent > 0 && row.remaining_percent < 0.1
+              ? "<0.1" : Number(row.remaining_percent.toFixed(1))}%</td>
+            {extra && <td title={topup?.detail || undefined}>{topup?.value ?? "—"}</td>}
+          </tr>;
+        })}
       </tbody>
     </table>
   </div>;
 }
 
 function AccountDialog({ editor, close, save, api, onBound }: {
-  editor: Editor; close: () => void; save: (label: string, cookie: string) => Promise<void>;
+  editor: Editor; close: () => void; save: (label: string, cookie: string, proxy: string) => Promise<void>;
   api: ConsoleApi; onBound: (result: AccountResponse) => void;
 }) {
   const { account, action } = editor;
   const [label, setLabel] = useState(account?.label ?? "");
   const [cookie, setCookie] = useState("");
+  const [proxy, setProxy] = useState(account?.proxy ?? "");
+  const [probe, setProbe] = useState<{ ok: boolean; text: string }>();
+  const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const login = action === "login" || action === "add";
+  const exit = action === "add" || action === "proxy";
   const options = useResource(api.loginOptions, login);
   const [preferred, setPreferred] = useState<"browser" | "manual">();
+  // Chrome cannot sign in to a proxy: the login window stays off an exit with a password.
+  const offExit = action === "add" ? proxyHasCredentials(proxy) : !!account?.proxy_has_auth;
   const method = preferred ?? "browser";
   const browser = login && method === "browser";
   const maskTextarea = CSS.supports("-webkit-text-security", "disc");
@@ -100,11 +109,27 @@ function AccountDialog({ editor, close, save, api, onBound }: {
     setSaving(true);
     setError("");
     try {
-      await save(label.trim(), cookie.trim());
+      await save(label.trim(), cookie.trim(), proxy.trim());
       close();
     } catch (failure) {
       setError(errorText(failure, "操作失败，请稍后重试。"));
       setSaving(false);
+    }
+  }
+
+  async function test() {
+    setTesting(true);
+    setProbe(undefined);
+    try {
+      const result = await api.testAccountProxy(account?.id ?? null, proxy.trim());
+      const muse = result.results[0];
+      setProbe(result.ok
+        ? { ok: true, text: ["可连接 Muse", result.exit_ip && `出口 IP ${result.exit_ip}`, muse?.latency_ms && `${muse.latency_ms} ms`].filter(Boolean).join("，") }
+        : { ok: false, text: muse?.detail || "无法通过该出口连接 Muse。" });
+    } catch (failure) {
+      setProbe({ ok: false, text: errorText(failure, "检测失败，请稍后重试。") });
+    } finally {
+      setTesting(false);
     }
   }
 
@@ -154,8 +179,27 @@ function AccountDialog({ editor, close, save, api, onBound }: {
             <input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={40} readOnly={saving}
               placeholder="可选，例如工作、个人" autoComplete="off" />
           </label>}
-          {browser && options.data && <BrowserLogin api={api} options={options.data} label={label}
-            launch={action === "login" && !preferred} renewing={!!account?.cookie_present}
+          {exit && <div className="profile-label exit-field">
+            <label htmlFor="exit-input">出口代理</label>
+            <div className="exit-row">
+              <input id="exit-input" value={proxy} readOnly={saving} autoComplete="off" autoCapitalize="off" spellCheck={false}
+                placeholder="主机:端口:用户名:密码" aria-describedby="exit-hint"
+                onChange={(event) => { setProxy(event.target.value); setProbe(undefined); setError(""); }} />
+              <Button type="button" variant="outline" disabled={saving || testing} onClick={() => void test()}>
+                {testing && <LoaderCircle size={15} className="motion-safe:animate-spin" />}测试
+              </Button>
+            </div>
+            <small id="exit-hint">可选，SOCKS5 代理，无需认证时只填「主机:端口」。此账号的对话与请求只走这个出口；留空则跟随「网络代理」的 Muse 规则。</small>
+            {probe && <p className="exit-probe" data-ok={probe.ok} role="status">{probe.text}</p>}
+          </div>}
+          {browser && offExit && <div className="proxy-callout exit-note" role="note">
+            <CircleAlert size={16} aria-hidden="true" />
+            <p>网页登录过程不走此账号的代理：登录窗口无法使用带密码的代理，会按「网络代理」的 Muse 规则连接（未设置时为直连）。登录完成后，此账号的请求才走此代理。如需避免，请用「手动导入」。</p>
+          </div>}
+          {/* A new exit voids a sign-in already started through the previous one. */}
+          {browser && options.data && <BrowserLogin key={action === "add" ? proxy.trim() : ""} api={api} options={options.data} label={label}
+            proxy={action === "add" ? proxy.trim() : ""}
+            launch={action === "login" && !preferred && !offExit} renewing={!!account?.cookie_present}
             target={account?.id ?? null} saving={saving} setSaving={setSaving} onSaved={(result) => {
               onBound(result);
               close();
@@ -179,9 +223,11 @@ function AccountDialog({ editor, close, save, api, onBound }: {
           {!browser && <div className="proxy-dialog-actions">
             <Dialog.Close asChild><Button variant="outline" disabled={saving}>取消</Button></Dialog.Close>
             <Button type="submit" className={action === "remove" ? "remove-profile" : ""}
-              disabled={saving || (login && !cookie.trim()) || (action === "rename" && label.trim() === account?.label)}>
+              disabled={saving || (login && !cookie.trim()) || (action === "rename" && label.trim() === account?.label)
+                || (action === "proxy" && proxy.trim() === account?.proxy)}>
               {saving && <LoaderCircle size={16} className="motion-safe:animate-spin" />}
-              {login ? saving ? "正在验证…" : "验证并保存" : action === "rename" ? "保存备注" : "确认移除"}
+              {login ? saving ? "正在验证…" : "验证并保存" : action === "rename" ? "保存备注"
+                : action === "proxy" ? saving ? "正在切换出口…" : "保存代理" : "确认移除"}
             </Button>
           </div>}
         </form>
@@ -211,7 +257,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
     Number(b.id === api.accountId) - Number(a.id === api.accountId));
   const busy = !!accounts.switching || !!verifying || refreshAll || !!toggling;
 
-  async function save(label: string, cookie: string) {
+  async function save(label: string, cookie: string, proxy: string) {
     if (!editor) return;
     const { action, account } = editor;
     if (action === "login" && account?.id === PRIMARY_ACCOUNT) {
@@ -223,17 +269,24 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
       return;
     }
     const result = account && action !== "add"
-      ? await api.accountAction(account.id, action, action === "login" ? { cookie } : action === "rename" ? { label } : {})
-      : await api.addAccount(label, cookie);
+      ? await api.accountAction(account.id, action, action === "login" ? { cookie } : action === "rename" ? { label }
+        : action === "proxy" ? { proxy } : {})
+      : await api.addAccount(label, cookie, proxy);
     saved(result, action);
   }
 
   function saved(result: AccountResponse, action: Action) {
     accounts.update(() => result.accounts);
     if (action === "remove") onRemoved(result.id);
-    if (action === "login" && result.id === api.accountId) onUpdated();
+    if ((action === "login" || action === "proxy") && result.id === api.accountId) onUpdated();
     if (action === "login" || action === "add") void accounts.quota(result.id, true);
-    const messages = { add: "已添加账号", login: editor?.account?.cookie_present ? "已更新登录" : "已绑定账号", rename: "备注已保存", remove: "账号已移除" };
+    const row = result.accounts.find((item) => item.id === result.id);
+    if (action === "proxy" && row?.cookie_present && !row.expired && row.connected === false) {
+      // The setting is kept: an account that cannot reach its exit stays offline.
+      notify({ title: "代理已保存，但暂时无法通过该出口连接 Muse", status: "error" });
+      return;
+    }
+    const messages = { add: "已添加账号", login: editor?.account?.cookie_present ? "已更新登录" : "已绑定账号", rename: "备注已保存", remove: "账号已移除", proxy: "账号代理已保存" };
     notify({ title: messages[action], status: "success" });
   }
 
@@ -300,6 +353,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
         const assigned = item.is_service || !!routes.data && (Object.values(routes.data.channels).includes(item.id)
           || routes.data.keys.some((key) => key.account === item.id));
         const showHistory = historyId === item.id;
+        const topup = item.quota && topupText(item.quota);
         return <section key={item.id} className="panel profile-row" data-active={active} aria-label={name}>
           <div className="profile-main">
             <div className="profile-identity">
@@ -316,6 +370,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
                   {verifying === item.id ? "验证中…" : !item.cookie_present ? "未登录" : item.expired ? "登录失效"
                     : online === null ? "已保存" : online ? "在线" : "离线"}
                 </span>
+                {item.proxy && <span title={`此账号的出口代理：${item.proxy}`}>出口 {proxyEndpoint(item.proxy)}</span>}
               </div></div>
             </div>
             <Quota item={item} />
@@ -343,6 +398,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
                 <DropdownMenu.Portal>
                   <DropdownMenu.Content className="menu-surface account-menu profile-actions-menu" sideOffset={6} align="end" collisionPadding={10}>
                     <DropdownMenu.Item onSelect={() => setEditor({ action: "rename", account: item })}><Pencil size={15} />修改备注</DropdownMenu.Item>
+                    <DropdownMenu.Item disabled={loading} onSelect={() => setEditor({ action: "proxy", account: item })}><Waypoints size={15} />{item.proxy ? "修改代理" : "设置代理"}</DropdownMenu.Item>
                     {item.cookie_present && <DropdownMenu.Item onSelect={() => void verify(item.id)}><ShieldCheck size={15} />重新验证</DropdownMenu.Item>}
                     {item.cookie_present && <DropdownMenu.Item disabled={loading} onSelect={() => setEditor({ action: "login", account: item })}><KeyRound size={15} />更新登录</DropdownMenu.Item>}
                     {!primary && !active && <>
@@ -363,8 +419,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
               {toggling === item.id ? <LoaderCircle size={14} className="motion-safe:animate-spin" /> : <Zap size={14} />}
               {item.yolo_mode ? "关闭 YOLO" : "开启 YOLO"}
             </Button>
-            {item.quota && item.quota.topup_balance !== null && <span>额外词元 <strong>{item.quota.topup_balance.toLocaleString("zh-CN")}</strong>
-              {item.quota.topup_total !== null && ` / ${item.quota.topup_total.toLocaleString("zh-CN")}`}</span>}
+            {topup && <span>额外词元 <strong>{topup.value}</strong>{topup.detail && ` · ${topup.detail}`}</span>}
             {(item.quota || loading) && <span>{loading ? "正在刷新…" : `更新于 ${stampLabel(item.quota!.checked_at)}`}</span>}
             {!!item.quota_history.length && <Button variant="ghost" size="sm" className="quota-history-button"
               aria-controls={showHistory ? `history-${item.id}` : undefined} aria-expanded={showHistory}
@@ -374,6 +429,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
           </footer>}
           {showHistory && !!item.quota_history.length && <QuotaHistory item={item} />}
           {item.quota_error && <p className="field-error" role="alert">{item.quota_error}</p>}
+          {item.proxy_error && <p className="field-error" role="alert">{item.proxy_error}</p>}
         </section>;
       })}
     </div>

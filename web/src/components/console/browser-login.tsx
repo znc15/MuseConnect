@@ -6,8 +6,10 @@ import { errorText, type AccountResponse, type ConsoleApi } from "@/lib/api";
 import type { LoginOptions, LoginProgress } from "@/lib/contracts";
 import { LoginScreen } from "./login-screen";
 
-export function BrowserLogin({ api, target, options, label, saving, setSaving, onSaved, launch, renewing }: {
+export function BrowserLogin({ api, target, options, label, proxy, saving, setSaving, onSaved, launch, renewing }: {
   api: ConsoleApi; target: string | null; options: LoginOptions; label: string;
+  /** The exit a new account signs in through. A saved account always uses its saved one. */
+  proxy: string;
   launch: boolean; renewing: boolean;
   saving: boolean; setSaving: (value: boolean) => void; onSaved: (result: AccountResponse) => void;
 }) {
@@ -100,7 +102,7 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
         const result = await api.verifyBrowserLogin(ticket.current);
         if (live.current && ticket.current) setState(result);
       } else {
-        const result = await api.startBrowserLogin(target);
+        const result = await api.startBrowserLogin(target, proxy);
         ticket.current = result.ticket;
         if (!live.current) { release(); return; }
         setState(result);

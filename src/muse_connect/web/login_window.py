@@ -16,10 +16,16 @@ from urllib.request import ProxyHandler, build_opener
 from fastapi import HTTPException
 
 from muse_connect.muse.gateway import _cookie_header, parse_cookie_input
-from muse_connect.proxy import ProxyManager, ProxyRequiredError, ProxyValidationError
+from muse_connect.proxy import (
+    ProxyManager,
+    ProxyRequiredError,
+    ProxyValidationError,
+    proxy_has_auth,
+)
 from muse_connect.web.login_display import DEFAULT_DRIVER_URL
 
 MUSE_SITE = "https://muse.ai/"
+_NO_WINDOW_ROUTE = "此账号的代理带密码，登录窗口无法使用，当前也没有其他可用的线路，请改用「手动导入」。"
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SCREEN_WIDTH = 1024
 _SCREEN_HEIGHT = 768
@@ -73,15 +79,29 @@ def _loopback_ws_url(raw: str) -> str:
     return raw
 
 
-def login_proxy(manager: ProxyManager) -> str | None:
+def login_proxy(manager: ProxyManager, account_proxy: str = "") -> str | None:
+    """Where the login window connects from.
+
+    Chrome cannot authenticate to a proxy from its command line. An account exit with a
+    password is therefore left out of the window, which follows the Muse rule instead; the
+    exit still carries every connection made once the sign-in is done.
+    """
+    left_out = False
     try:
-        proxy = manager.resolve("muse", target_url=MUSE_SITE)
+        proxy = manager.resolve_account(account_proxy, target_url=MUSE_SITE)
+        if account_proxy.strip() and proxy_has_auth(proxy or ""):
+            left_out = True
+            proxy = manager.resolve("muse", target_url=MUSE_SITE)
     except (ProxyRequiredError, ProxyValidationError):
-        raise HTTPException(409, "请先检查 Muse 代理配置。") from None
+        raise HTTPException(
+            409, _NO_WINDOW_ROUTE if left_out else "请先检查 Muse 代理配置。"
+        ) from None
     if proxy:
         parts = urlsplit(proxy)
         if parts.username is not None or parts.password is not None:
-            raise HTTPException(409, "请为 Muse 选择无需密码的代理，再重新登录。")
+            raise HTTPException(
+                409, _NO_WINDOW_ROUTE if left_out else "请为 Muse 选择无需密码的代理，再重新登录。"
+            )
         proxy = proxy.replace("socks5h://", "socks5://", 1)
     return proxy
 

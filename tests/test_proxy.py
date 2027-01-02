@@ -12,7 +12,6 @@ import aiohttp
 import httpx
 import pytest
 from curl_cffi import CurlError
-from curl_cffi import requests as curl_requests
 from fastapi.testclient import TestClient
 from websockets.asyncio.server import serve
 
@@ -25,6 +24,7 @@ from muse_connect.media.tts import TTSClient
 from muse_connect.models import Attachment, AttachmentKind, ChannelType, ChatScope
 from muse_connect.muse import gateway as muse_gateway
 from muse_connect.muse.base import MuseGatewayError
+from muse_connect.muse.sdk_proxy import routed_proxy, sdk_route
 from muse_connect.proxy import (
     ALL_PROXY_SCOPES,
     PROXY_KV_KEY,
@@ -280,25 +280,24 @@ async def test_muse_proxy_only_blocks_before_sdk_and_reports_reason(
 
 
 @pytest.mark.parametrize("proxy", [None, _GLOBAL])
-def test_muse_scopes_all_proxy_env_vars_and_restores_even_on_failure(monkeypatch, proxy):
+def test_sdk_route_never_touches_the_environment_and_ends_on_failure(monkeypatch, proxy):
     monkeypatch.setenv("HTTPS_PROXY", "http://host-proxy:3128")
     monkeypatch.setenv("wss_proxy", "http://host-ws:3128")
     monkeypatch.setenv("NO_PROXY", "*")
-    monkeypatch.setenv("no_proxy", "muse.ai")
-    monkeypatch.delenv("all_proxy", raising=False)
-    monkeypatch.delenv("ALL_PROXY", raising=False)
     names = (*_PROXY_ENV_NAMES, "no_proxy", "NO_PROXY")
     before = {key: os.environ.get(key) for key in names}
     with pytest.raises(RuntimeError, match="upstream"):
-        with muse_gateway._proxy_environment(proxy, no_proxy="internal.local"):
-            assert all(os.environ.get(key) == proxy for key in _PROXY_ENV_NAMES)
-            assert (
-                os.environ["no_proxy"]
-                == os.environ["NO_PROXY"]
-                == ("" if proxy else "internal.local")
-            )
+        with sdk_route(proxy):
+            assert routed_proxy() == proxy
+            assert {key: os.environ.get(key) for key in names} == before
             raise RuntimeError("upstream")
     assert {key: os.environ.get(key) for key in names} == before
+    # Outside a route muse-cli may not open anything, with or without a host proxy.
+    with pytest.raises(RuntimeError, match="outside sdk_route"):
+        muse_gateway.sdk.rq.get("http://127.0.0.1:9/", timeout=1)
+    with pytest.raises(RuntimeError, match="outside sdk_route"):
+        muse_gateway.sdk.WebSocket().connect("ws://127.0.0.1:9/", timeout=1)
+    assert not hasattr(muse_gateway.sdk.rq, "Session")  # a session would connect unpinned
 
 
 async def test_curl_routes_through_proxy_despite_host_no_proxy_and_honors_direct(monkeypatch):
@@ -332,11 +331,11 @@ async def test_curl_routes_through_proxy_despite_host_no_proxy_and_honors_direct
             monkeypatch.setenv(name, proxy)
 
         def get(route):
-            with muse_gateway._proxy_environment(route):
-                return curl_requests.get(url, timeout=3).text
+            with sdk_route(route):
+                return muse_gateway.sdk.rq.get(url, timeout=3).text
 
         def open_wss():
-            with muse_gateway._proxy_environment(proxy):
+            with sdk_route(proxy):
                 muse_gateway.sdk.WebSocket().connect(
                     f"wss://{target}/probe", timeout=3, verify=True
                 )
@@ -346,6 +345,7 @@ async def test_curl_routes_through_proxy_despite_host_no_proxy_and_honors_direct
         assert await asyncio.to_thread(get, proxy) == "OK"
         with pytest.raises(CurlError):
             await asyncio.to_thread(open_wss)
+        # A direct route stays direct although the host environment names a proxy.
         monkeypatch.delenv("NO_PROXY", raising=False)
         monkeypatch.delenv("no_proxy", raising=False)
         assert await asyncio.to_thread(get, None) == "OK"
@@ -365,12 +365,11 @@ async def test_muse_reload_switches_wire_and_gates_media_on_current_policy(tmp_p
     handshakes = []
 
     def sdk_open(*args, **kwargs):
-        handshakes.append(os.environ["HTTPS_PROXY"])
-        assert os.environ["NO_PROXY"] == ""
+        handshakes.append(routed_proxy())
         return next(wires)
 
     def download(ref):
-        assert os.environ["wss_proxy"] == new_proxy and os.environ["NO_PROXY"] == ""
+        assert routed_proxy() == new_proxy
         return ref.encode()
 
     monkeypatch.setenv("NO_PROXY", "*")
@@ -804,7 +803,7 @@ def test_runtime_loads_saved_proxy_before_startup_and_hot_reloads_both_clients(
     handshakes = []
 
     def sdk_open(*args, **kwargs):
-        handshakes.append(os.environ.get("HTTPS_PROXY"))
+        handshakes.append(routed_proxy())
         return next(sockets)
 
     async def reply(request, proxy):

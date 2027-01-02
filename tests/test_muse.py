@@ -36,6 +36,7 @@ from muse_connect.muse.media import (
     sniff_image_mime,
 )
 from muse_connect.muse.mock import MockMuseGateway
+from muse_connect.muse.sdk_proxy import routed_proxy
 from muse_connect.muse.watcher import MuseWatcher
 from muse_connect.store import StateStore
 
@@ -189,10 +190,7 @@ async def test_gateway_initial_cookie_uses_temp_and_proxy(settings, monkeypatch)
 
     def open_gateway(cookie_header, vm_id=None):
         assert cookie_header == "hatch_sess=initial-session"
-        assert all(
-            os.environ[name] == settings.effective_proxy
-            for name in ("HTTP_PROXY", "https_proxy", "wss_proxy")
-        )
+        assert routed_proxy() == settings.effective_proxy
         return wire
 
     monkeypatch.setenv("HTTPS_PROXY", "http://previous-proxy.test:8000")

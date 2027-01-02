@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import httpx
 from pydantic import BaseModel, Field
@@ -26,10 +26,13 @@ ProxyRouteMode = Literal["default", "direct", "custom"]
 
 ALL_PROXY_SCOPES: tuple[ProxyScope, ...] = ("muse", "telegram", "stt", "tts", "onebot_media")
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+ACCOUNT_PROXY_SCHEMES = frozenset({"socks5", "socks5h"})
 DEFAULT_NO_PROXY = "localhost,127.0.0.1,::1,host.docker.internal"
 PROXY_KV_KEY = "network:proxy_config"
 _MASK_SENTINEL = "***"
 _ALWAYS_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "host.docker.internal"})
+# host:port[:username:password], the form proxy vendors hand out. A password may contain colons.
+_ACCOUNT_PROXY = re.compile(r"(\[[0-9A-Fa-f:.]+\]|[^\s:/@\[\]]+):(\d{1,5})(?::([^\s:]+):(\S+))?")
 
 
 class ProxyError(RuntimeError):
@@ -198,6 +201,59 @@ def _merge_masked_url(submitted: str, existing: str) -> str:
     return validate_proxy_url(cleaned)
 
 
+def validate_account_proxy(raw: str) -> str:
+    """Turn one account's SOCKS5 exit into its URL (empty string: follow the Muse rule).
+
+    It is typed as ``host:port:username:password`` or ``host:port``. The URL
+    this returns is accepted as well, since that is the form kept and passed on.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        match = _ACCOUNT_PROXY.fullmatch(cleaned)
+        if not match:
+            raise ProxyValidationError(
+                "代理格式应为 主机:端口:用户名:密码，无需认证时为 主机:端口。"
+            )
+        host, port, username, password = match.groups()
+        auth = "" if username is None else f"{quote(username, safe='')}:{quote(password, safe='')}@"
+        cleaned = f"socks5h://{auth}{host}:{port}"
+    cleaned = validate_proxy_url(cleaned)
+    scheme, _, rest = cleaned.partition("://")
+    if scheme.lower() not in ACCOUNT_PROXY_SCHEMES:
+        raise ProxyValidationError("账号代理目前仅支持 SOCKS5。")
+    if urlsplit(cleaned).port is None:
+        raise ProxyValidationError("代理地址缺少端口。")
+    # socks5:// makes curl resolve Muse hosts on this machine. An account's
+    # lookups belong to its exit, as its traffic does.
+    return f"socks5h://{rest}"
+
+
+def mask_account_proxy(url: str) -> str:
+    """Show an account's exit the way it is typed, with the password hidden."""
+    if not url:
+        return ""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    text = f"[{host}]:{parts.port}" if ":" in host else f"{host}:{parts.port}"
+    if parts.username is None:
+        return text
+    return f"{text}:{unquote(parts.username)}:{_MASK_SENTINEL}"
+
+
+def merge_account_proxy(submitted: str, existing: str) -> str:
+    """Like the global form: an unchanged masked value keeps the stored password."""
+    cleaned = submitted.strip()
+    if existing and cleaned == mask_account_proxy(existing):
+        return existing
+    proxy = validate_account_proxy(cleaned)
+    if unquote(urlsplit(proxy).password or "") == _MASK_SENTINEL:
+        # The masked value was edited: the mask is not the password.
+        raise ProxyValidationError("修改代理地址后，请重新填写代理密码。")
+    return proxy
+
+
 def _is_loopback_or_private(hostname: str) -> bool:
     host = hostname.strip().lower().rstrip(".")
     if host in _ALWAYS_LOCAL_HOSTS or host.endswith(".local") or host.endswith(".internal"):
@@ -350,6 +406,61 @@ def resolve_proxy_for_config(
     return validate_proxy_url(config.default_proxy) if config.default_proxy.strip() else None
 
 
+async def _probe(
+    scope: str, label: str, url: str, parse_ip: bool, proxy_url: str | None
+) -> ProxyProbeResult:
+    masked = mask_proxy_url(proxy_url or "")
+    started = time.perf_counter()
+    try:
+        async with httpx.AsyncClient(
+            proxy=proxy_url,
+            trust_env=False,
+            timeout=10.0,
+            follow_redirects=True,
+        ) as client:
+            response = await client.get(url)
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        exit_ip: str | None = None
+        if parse_ip and response.is_success:
+            try:
+                data = response.json()
+                if isinstance(data, dict) and isinstance(data.get("ip"), str):
+                    exit_ip = data["ip"]
+            except ValueError:
+                pass
+        # Any HTTP response (even 302/401/404 from API root) proves network reachability.
+        ok = response.status_code < 500
+        detail = (
+            f"HTTP {response.status_code} · 出口 IP {exit_ip}"
+            if exit_ip
+            else f"HTTP {response.status_code} · {'经由代理连通' if proxy_url else '直连连通'}"
+        )
+        return ProxyProbeResult(
+            scope=scope,
+            label=label,
+            target_url=url,
+            ok=ok,
+            via_proxy=bool(proxy_url),
+            proxy_masked=masked,
+            status_code=response.status_code,
+            latency_ms=latency_ms,
+            exit_ip=exit_ip,
+            detail=detail,
+        )
+    except Exception as exc:
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return ProxyProbeResult(
+            scope=scope,
+            label=label,
+            target_url=url,
+            ok=False,
+            via_proxy=bool(proxy_url),
+            proxy_masked=masked,
+            latency_ms=latency_ms,
+            detail=f"连接失败（{type(exc).__name__}）",
+        )
+
+
 ProxyChangeCallback = Callable[[ProxyConfig], Awaitable[None]]
 
 
@@ -495,6 +606,14 @@ class ProxyManager:
     def resolve(self, scope: ProxyScope | str, *, target_url: str | None = None) -> str | None:
         return resolve_proxy_for_config(self._config, scope, target_url=target_url)
 
+    def resolve_account(
+        self, account_proxy: str | None, *, target_url: str | None = None
+    ) -> str | None:
+        """An account's own exit wins over the Muse rule, the global proxy and the main switch."""
+        if account_proxy and account_proxy.strip():
+            return validate_account_proxy(account_proxy)
+        return self.resolve("muse", target_url=target_url)
+
     def httpx_client_kwargs(
         self,
         scope: ProxyScope | str,
@@ -597,56 +716,7 @@ class ProxyManager:
                     detail=str(exc),
                 )
 
-            masked = mask_proxy_url(proxy_url or "")
-            started = time.perf_counter()
-            try:
-                async with httpx.AsyncClient(
-                    proxy=proxy_url,
-                    trust_env=False,
-                    timeout=10.0,
-                    follow_redirects=True,
-                ) as client:
-                    response = await client.get(url)
-                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
-                exit_ip: str | None = None
-                if parse_ip and response.is_success:
-                    try:
-                        data = response.json()
-                        if isinstance(data, dict) and isinstance(data.get("ip"), str):
-                            exit_ip = data["ip"]
-                    except ValueError:
-                        pass
-                # Any HTTP response (even 302/401/404 from API root) proves network reachability.
-                ok = response.status_code < 500
-                detail = (
-                    f"HTTP {response.status_code} · 出口 IP {exit_ip}"
-                    if exit_ip
-                    else f"HTTP {response.status_code} · {'经由代理连通' if proxy_url else '直连连通'}"
-                )
-                return ProxyProbeResult(
-                    scope=scope,
-                    label=label,
-                    target_url=url,
-                    ok=ok,
-                    via_proxy=bool(proxy_url),
-                    proxy_masked=masked,
-                    status_code=response.status_code,
-                    latency_ms=latency_ms,
-                    exit_ip=exit_ip,
-                    detail=detail,
-                )
-            except Exception as exc:
-                latency_ms = max(1, int((time.perf_counter() - started) * 1000))
-                return ProxyProbeResult(
-                    scope=scope,
-                    label=label,
-                    target_url=url,
-                    ok=False,
-                    via_proxy=bool(proxy_url),
-                    proxy_masked=masked,
-                    latency_ms=latency_ms,
-                    detail=f"连接失败（{type(exc).__name__}）",
-                )
+            return await _probe(scope, label, url, parse_ip, proxy_url)
 
         results = list(
             await asyncio.gather(*(run_probe(*probe) for probe in probes))
@@ -657,5 +727,30 @@ class ProxyManager:
             ok=overall_ok,
             proxy_only=config.proxy_only,
             exit_ip=exit_ip,
+            results=results,
+        )
+
+    async def test_account(self, account_proxy: str | None) -> ProxyTestResponse:
+        """Probe Muse and the visible exit IP along one account's route."""
+        probes = [
+            ("Muse.ai 上游", "https://muse.ai/", False),
+            ("代理出口 IP 检测", "https://api.ipify.org?format=json", True),
+        ]
+
+        async def run_probe(label: str, url: str, parse_ip: bool) -> ProxyProbeResult:
+            try:
+                proxy_url = self.resolve_account(account_proxy, target_url=url)
+            except (ProxyRequiredError, ProxyValidationError) as exc:
+                return ProxyProbeResult(
+                    scope="muse", label=label, target_url=url, ok=False, via_proxy=False,
+                    detail=str(exc),
+                )
+            return await _probe("muse", label, url, parse_ip, proxy_url)
+
+        results = list(await asyncio.gather(*(run_probe(*probe) for probe in probes)))
+        return ProxyTestResponse(
+            ok=results[0].ok,
+            proxy_only=self._config.proxy_only,
+            exit_ip=results[1].exit_ip,
             results=results,
         )

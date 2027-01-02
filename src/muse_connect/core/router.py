@@ -68,6 +68,7 @@ from muse_connect.proxy import (
     ProxyManager,
     ProxyRequiredError,
     ProxyValidationError,
+    mask_account_proxy,
     mask_proxy_url,
 )
 from muse_connect.store import StateStore
@@ -1246,6 +1247,9 @@ class MessageRouter:
                 route = "已拦截"
             else:
                 route = f"代理 {mask_proxy_url(proxy)}" if proxy else "直连"
+            own = getattr(self.muse, "account_proxy", None) if scope == "muse" else None
+            if isinstance(own, str) and own:
+                route = f"账号代理 {mask_account_proxy(own)}"
             lines.append(f"{scope}：{route}")
         return "\n".join(lines), True
 

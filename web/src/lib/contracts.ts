@@ -53,8 +53,11 @@ export interface MuseQuota {
   used_percent: number;
   remaining_percent: number;
   resets_at: string | null;
+  /** In Muse's own unit, not tokens. Only the ratio to `topup_total` is meaningful. */
   topup_balance: number | null;
   topup_total: number | null;
+  /** Muse's own wording of the top-up, e.g. "1% used (30B tokens left)". Absent on samples saved before it was read. */
+  topup_label?: string;
   checked_at: string;
 }
 
@@ -73,6 +76,10 @@ export interface MuseAccount {
   quota: MuseQuota | null;
   quota_history: MuseQuota[];
   quota_error: string;
+  /** This account's own exit as `host:port:username:***`. Empty: it follows the Muse proxy rule. */
+  proxy: string;
+  proxy_has_auth: boolean;
+  proxy_error: string;
 }
 
 export type FailoverStrategy = "priority" | "least_used" | "round_robin";
