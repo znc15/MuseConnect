@@ -99,6 +99,30 @@ def test_quota_mapping(used):
     assert value["remaining_percent"] == max(0, 100 - float(used))
     assert value["resets_at"] == "2026-10-29T03:31:15+00:00"
     assert value["topup_balance"] == 0 and value["topup_total"] is None
+    assert value["topup_label"] == ""
+
+
+def test_quota_keeps_muse_wording_for_topup_tokens():
+    # The numbers are in Muse's own unit: here 1.22e9 of them are worded as 30B tokens.
+    value = decode_quota(
+        {
+            "usage": {"percent_used": 0},
+            "topup_balance": 1222907195,
+            "topup_total": 1240000000,
+            "topup_row_label": "Additional tokens",
+            "topup_row_value_label": "  1% used (30B tokens left)  ",
+        }
+    )
+    assert (value["topup_balance"], value["topup_total"]) == (1222907195, 1240000000)
+    assert value["topup_label"] == "1% used (30B tokens left)"
+
+    aliased = decode_quota(
+        {"data": {"usage": {"percentUsed": 0}, "topupRowValueLabel": "x" * 200}}
+    )
+    assert aliased["topup_label"] == "x" * 80
+    assert decode_quota({"usage": {"percent_used": 0}, "topup_row_value_label": 30})[
+        "topup_label"
+    ] == ""
 
 
 @pytest.mark.parametrize("used", [None, "", -1, True, "nan", "inf"])
@@ -173,7 +197,12 @@ def test_persistent_login_identity_and_quota(tmp_path, monkeypatch):
         assert kwargs["headers"]["Authorization"] == "Bearer test-token"
         return Mock(
             status_code=200,
-            json=lambda: {"usage": {"percent_used": 91}, "topup_balance": 0, "extra": "secret"},
+            json=lambda: {
+                "usage": {"percent_used": 91},
+                "topup_balance": 0,
+                "topup_row_value_label": "100% used (0 tokens left)",
+                "extra": "secret",
+            },
         )
 
     monkeypatch.setattr(quota.requests, "request", request)
@@ -214,6 +243,7 @@ def test_persistent_login_identity_and_quota(tmp_path, monkeypatch):
         assert len(calls) == 2
         a, b = res.json()["accounts"]
         assert a["quota"] is None and b["quota"]["remaining_percent"] == 9
+        assert b["quota"]["topup_label"] == "100% used (0 tokens left)"
         monkeypatch.setattr(quota.requests, "request", Mock(return_value=Mock(status_code=429)))
         cached = client.post(path + "/quota", headers=HEADERS).json()["accounts"][1]
         assert cached["quota"] == b["quota"] and "频繁" in cached["quota_error"]

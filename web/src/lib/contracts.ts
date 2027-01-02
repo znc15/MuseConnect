@@ -53,8 +53,11 @@ export interface MuseQuota {
   used_percent: number;
   remaining_percent: number;
   resets_at: string | null;
+  /** In Muse's own unit, not tokens. Only the ratio to `topup_total` is meaningful. */
   topup_balance: number | null;
   topup_total: number | null;
+  /** Muse's own wording of the top-up, e.g. "1% used (30B tokens left)". Absent on samples saved before it was read. */
+  topup_label?: string;
   checked_at: string;
 }
 

@@ -959,7 +959,11 @@ class AccountManager:
                                 "percent_used": 34 if key == PRIMARY else 82,
                                 "resets_at": (utc_now() + timedelta(days=3)).isoformat(),
                             },
-                            "topup_balance": 10000 if key == PRIMARY else 0,
+                            "topup_balance": 9000 if key == PRIMARY else 0,
+                            "topup_total": 10000,
+                            "topup_row_value_label": "10% used (225K tokens left)"
+                            if key == PRIMARY
+                            else "100% used (0 tokens left)",
                         }
                     )
                 else:

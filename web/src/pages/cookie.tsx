@@ -14,7 +14,7 @@ import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/con
 import { useResource } from "@/hooks/use-resource";
 import { errorText, PRIMARY_ACCOUNT, type AccountResponse, type ConsoleApi } from "@/lib/api";
 import type { MuseAccount } from "@/lib/contracts";
-import { stampLabel } from "@/lib/presentation";
+import { stampLabel, topupText } from "@/lib/presentation";
 
 function Steps({ firefox }: { firefox?: boolean }) {
   return (
@@ -61,18 +61,21 @@ function Quota({ item }: { item: MuseAccount }) {
 
 function QuotaHistory({ item }: { item: MuseAccount }) {
   const rows = item.quota_history;
-  const extra = rows.some((row) => row.topup_balance !== null);
+  const extra = rows.some((row) => topupText(row));
   return <div className="quota-history" id={`history-${item.id}`}>
     <table aria-label={`${accountName(item)} 的额度历史`}>
       <thead><tr><th>同步时间</th><th>已用</th><th>剩余</th>{extra && <th>额外词元</th>}</tr></thead>
       <tbody>
-        {rows.slice().reverse().map((row) => <tr key={row.checked_at}>
-          <td><time dateTime={row.checked_at} title={stampLabel(row.checked_at)}>{sampleTime.format(new Date(row.checked_at))}</time></td>
-          <td>{Number(row.used_percent.toFixed(1))}%</td>
-          <td data-low={row.remaining_percent < 20}>{row.remaining_percent > 0 && row.remaining_percent < 0.1
-            ? "<0.1" : Number(row.remaining_percent.toFixed(1))}%</td>
-          {extra && <td>{row.topup_balance?.toLocaleString("zh-CN") ?? "—"}</td>}
-        </tr>)}
+        {rows.slice().reverse().map((row) => {
+          const topup = topupText(row);
+          return <tr key={row.checked_at}>
+            <td><time dateTime={row.checked_at} title={stampLabel(row.checked_at)}>{sampleTime.format(new Date(row.checked_at))}</time></td>
+            <td>{Number(row.used_percent.toFixed(1))}%</td>
+            <td data-low={row.remaining_percent < 20}>{row.remaining_percent > 0 && row.remaining_percent < 0.1
+              ? "<0.1" : Number(row.remaining_percent.toFixed(1))}%</td>
+            {extra && <td title={topup?.detail || undefined}>{topup?.value ?? "—"}</td>}
+          </tr>;
+        })}
       </tbody>
     </table>
   </div>;
@@ -300,6 +303,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
         const assigned = item.is_service || !!routes.data && (Object.values(routes.data.channels).includes(item.id)
           || routes.data.keys.some((key) => key.account === item.id));
         const showHistory = historyId === item.id;
+        const topup = item.quota && topupText(item.quota);
         return <section key={item.id} className="panel profile-row" data-active={active} aria-label={name}>
           <div className="profile-main">
             <div className="profile-identity">
@@ -363,8 +367,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
               {toggling === item.id ? <LoaderCircle size={14} className="motion-safe:animate-spin" /> : <Zap size={14} />}
               {item.yolo_mode ? "关闭 YOLO" : "开启 YOLO"}
             </Button>
-            {item.quota && item.quota.topup_balance !== null && <span>额外词元 <strong>{item.quota.topup_balance.toLocaleString("zh-CN")}</strong>
-              {item.quota.topup_total !== null && ` / ${item.quota.topup_total.toLocaleString("zh-CN")}`}</span>}
+            {topup && <span>额外词元 <strong>{topup.value}</strong>{topup.detail && ` · ${topup.detail}`}</span>}
             {(item.quota || loading) && <span>{loading ? "正在刷新…" : `更新于 ${stampLabel(item.quota!.checked_at)}`}</span>}
             {!!item.quota_history.length && <Button variant="ghost" size="sm" className="quota-history-button"
               aria-controls={showHistory ? `history-${item.id}` : undefined} aria-expanded={showHistory}

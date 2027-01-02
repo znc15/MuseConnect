@@ -73,13 +73,17 @@ def decode_quota(data: dict[str, Any]) -> dict[str, Any]:
         return None
 
     plan = field("usage_row_label", "usageRowLabel")
+    topup_label = field("topup_row_value_label", "topupRowValueLabel")
     return {
         "plan": plan.strip()[:80] if isinstance(plan, str) else "",
         "used_percent": used,
         "remaining_percent": max(0.0, 100 - used),
         "resets_at": _reset_time(usage.get("resets_at", usage.get("resetsAt"))),
+        # Muse counts the top-up in its own unit, not in tokens: only the ratio of
+        # these two is meaningful. The token amount is in the label Muse words itself.
         "topup_balance": _number(field("topup_balance", "topupBalance")),
         "topup_total": _number(field("topup_total", "topupTotal")),
+        "topup_label": topup_label.strip()[:80] if isinstance(topup_label, str) else "",
         "checked_at": utc_now().isoformat(),
     }
 
